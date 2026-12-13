@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Mirrors bunfig.toml minimumReleaseAge (OWASP A03:2025). Security updates are never delayed.
+    cooldown:
+      default-days: 7
+    groups:
+      oxlint:
+        patterns:
+          - "oxlint"
+          - "@oxlint/plugins"
