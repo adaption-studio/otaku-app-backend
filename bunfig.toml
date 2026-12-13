@@ -1,0 +1,6 @@
+[install]
+saveTextLockfile = true
+
+[test]
+timeout = 10000
+coverageThreshold = { line = 0.85, function = 0.85 }

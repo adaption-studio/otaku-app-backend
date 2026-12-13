@@ -1,0 +1,82 @@
+export type LogLevel = "info" | "warn" | "error";
+
+export interface LogEntry {
+  readonly level: LogLevel;
+  readonly event: string;
+  readonly requestId?: string | undefined;
+  readonly statusCode?: number | undefined;
+  readonly durationMs?: number | undefined;
+  readonly detail?: string | undefined;
+}
+
+export interface Logger {
+  info(entry: Omit<LogEntry, "level">): void;
+  warn(entry: Omit<LogEntry, "level">): void;
+  error(entry: Omit<LogEntry, "level">): void;
+}
+
+interface SerializedLogRecord {
+  timestamp: string;
+  level: LogLevel;
+  event: string;
+  requestId?: string;
+  statusCode?: number;
+  durationMs?: number;
+  detail?: string;
+}
+
+const BEARER_REDACTION_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu;
+
+const PROTOCOL_TOKEN_PATTERN = /otaku\.[A-Za-z0-9._~+/-]+=*/giu;
+
+export function redactSensitiveText(text: string): string {
+  return text
+    .replaceAll(BEARER_REDACTION_PATTERN, "Bearer [REDACTED]")
+    .replaceAll(PROTOCOL_TOKEN_PATTERN, "otaku.[REDACTED]");
+}
+
+export class StructuredJsonLogger implements Logger {
+  readonly #sink: (serializedLine: string) => void;
+
+  constructor(sink: (serializedLine: string) => void = (line) => console.log(line)) {
+    this.#sink = sink;
+  }
+
+  info(entry: Omit<LogEntry, "level">): void {
+    this.#write({ ...entry, level: "info" });
+  }
+
+  warn(entry: Omit<LogEntry, "level">): void {
+    this.#write({ ...entry, level: "warn" });
+  }
+
+  error(entry: Omit<LogEntry, "level">): void {
+    this.#write({ ...entry, level: "error" });
+  }
+
+  #write(entry: LogEntry): void {
+    const record: SerializedLogRecord = {
+      timestamp: new Date().toISOString(),
+      level: entry.level,
+      event: entry.event,
+    };
+
+    if (entry.requestId !== undefined) {
+      record.requestId = entry.requestId;
+    }
+
+    if (entry.statusCode !== undefined) {
+      record.statusCode = entry.statusCode;
+    }
+
+    if (entry.durationMs !== undefined) {
+      record.durationMs = entry.durationMs;
+    }
+
+    if (entry.detail !== undefined) {
+      record.detail = redactSensitiveText(entry.detail);
+    }
+
+    this.#sink(JSON.stringify(record));
+  }
+}
