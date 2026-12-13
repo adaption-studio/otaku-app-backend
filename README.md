@@ -24,7 +24,7 @@
 
 ## Overview
 
-**`otaku-serverless`** is a lightweight, high-throughput financial backend engineered to run comfortably under **< 4 GB total RAM** on a single self-hosted Coolify server (6 vCPU / 8–12 GB RAM / NVMe) using **zero Node/Express/ORM bloat**.
+**`otaku-serverless`** is a lightweight, high-throughput financial backend engineered using **zero Node/Express/ORM bloat**.
 
 - **100% Non-Custodial**: Private keys, BIP-39 mnemonics, and Seed Vault signing buffers live exclusively inside the user's mobile hardware keystore (StrongBox / TEE). This backend never accepts, generates, caches, or logs private keys.
 - **100% Pure Bun**: Built directly on `Bun.serve` (HTTP + WebSockets + Pub/Sub), `Bun.SQL` (PostgreSQL 17), `Bun.RedisClient` (dual Redis 7.2+ cache/queue), `Bun.S3Client` (Cloudflare R2 / S3), `Bun.cron`, WebCrypto Ed25519/HMAC, and `bun test`.
@@ -53,24 +53,26 @@ flowchart LR
 
 ### Target Coolify Stack (< 4 GB RAM)
 
-| Component | Role | Memory Target |
-| :--- | :--- | :--- |
-| `otaku-api` (Bun) | HTTP API, RPC Proxy, WebSocket Hub & Phoenix WS Relay | ~256–512 MB |
-| `otaku-worker` (Bun) | Background jobs, webhooks & scheduled `Bun.cron` tasks | ~128–256 MB |
-| PostgreSQL 17 (`pgvector`) | Wallets, profiles, rotating auth sessions, referrals, gamification | ~1.0–1.5 GB |
-| Redis-Cache (`7.2+`) | Volatile market/quote/orderbook cache (`allkeys-lru`, diskless) | ~512 MB |
-| Redis-Queue (`7.2+`) | SIWS nonces, rate limits, `Idempotency-Key` locks, `jti` revocations (`noeviction` + AOF) | ~256–512 MB |
-| Cloudflare R2 (or Garage S3) | Direct presigned avatar storage (`user-avatar`) | External / ~128 MB |
+| Component                    | Role                                                                                      | Memory Target      |
+| :--------------------------- | :---------------------------------------------------------------------------------------- | :----------------- |
+| `otaku-api` (Bun)            | HTTP API, RPC Proxy, WebSocket Hub & Phoenix WS Relay                                     | ~256–512 MB        |
+| `otaku-worker` (Bun)         | Background jobs, webhooks & scheduled `Bun.cron` tasks                                    | ~128–256 MB        |
+| PostgreSQL 17 (`pgvector`)   | Wallets, profiles, rotating auth sessions, referrals, gamification                        | ~1.0–1.5 GB        |
+| Redis-Cache (`7.2+`)         | Volatile market/quote/orderbook cache (`allkeys-lru`, diskless)                           | ~512 MB            |
+| Redis-Queue (`7.2+`)         | SIWS nonces, rate limits, `Idempotency-Key` locks, `jti` revocations (`noeviction` + AOF) | ~256–512 MB        |
+| Cloudflare R2 (or Garage S3) | Direct presigned avatar storage (`user-avatar`)                                           | External / ~128 MB |
 
 ---
 
 ## Implemented API & Realtime Surface
 
 ### Health & Readiness
+
 - `GET /health/live` — Process liveness probe with hardened security headers.
 - `GET /health/ready` — Dependency readiness probe (`PostgreSQL`, `Redis-Cache`, `Redis-Queue`).
 
 ### Authentication & Referrals (SIWS Ed25519)
+
 - `POST /api/v1/auth/challenge` — Issues 128-bit CSPRNG, domain-bound SIWS challenge (`300s` TTL, single-use `GETDEL`).
 - `POST /api/v1/auth/verify` — Verifies Ed25519 signature; returns `404 WALLET_NOT_FOUND` for unregistered wallets.
 - `POST /api/v1/wallet/register` — Registers a new non-custodial wallet and issues a `15m` access JWT + rotating refresh token.
@@ -82,6 +84,7 @@ flowchart LR
 - `GET /api/v1/referral/me` — Authenticated user's referral code, count, and earned points.
 
 ### User Profile, Cloudflare R2 Avatars & Gamification
+
 - `GET /api/v1/user/profile` & `PATCH /api/v1/user/profile` — Profile metadata, username, locale, currency, and alert preferences.
 - `GET /api/v1/user/username/check?username=...` — Case-insensitive username availability check.
 - `POST /api/v1/user/avatar/presign` — Generates a `120s` Cloudflare R2 SigV4 `PUT` URL via native `Bun.S3Client` (`jpeg`/`png`/`webp`, `<= 5 MB`, wallet-scoped key).
@@ -89,6 +92,7 @@ flowchart LR
 - `GET /api/v1/gamification/stats`, `GET /api/v1/gamification/rank`, `GET /api/v1/gamification/leaderboard` — User points, rank, tier, and leaderboard.
 
 ### Secured Solana JSON-RPC Proxy
+
 - `GET /api/v1/wallet/rpc-url` & `POST /api/v1/rpc/token` — Exchanges a Bearer JWT for a short-lived (`300s`), HMAC-scoped RPC gateway URL without exposing upstream Helius keys.
 - `POST /api/v1/rpc` — Authenticated JSON-RPC proxy featuring:
   - Strict method allowlist (blocks `getProgramAccounts`, admin, and heavy-scan abuse with `403`).
@@ -97,11 +101,13 @@ flowchart LR
   - Automatic primary (Helius) → fallback failover with `10s` `AbortSignal.timeout`.
 
 ### Jupiter Swap v2 (`https://api.jup.ag/swap/v2`)
+
 - `POST /api/v1/token/quote` — Cached (`5s`) swap quote via `GET /swap/v2/order`.
 - `POST /api/v1/token/swap` — Builds unsigned swap transaction with `taker` derived strictly from verified JWT.
 - `POST /api/v1/token/submit-transaction` — Idempotent execution via `POST /swap/v2/execute` (or direct Solana RPC broadcast for plain transfers), pushing live `wallet.portfolio.invalidate` WebSocket events.
 
 ### Jupiter Prediction Market v1 (`https://api.jup.ag/prediction/v1`)
+
 - `GET /api/v1/prediction-markets` — Cached (`15s`) event discovery, live/trending filters, and keyword search.
 - `GET /api/v1/prediction-markets/:id` — Cached (`10s`) event/market detail with automatic event → market fallback.
 - `GET /api/v1/prediction-markets/positions` — Authenticated user positions (JWT-derived `ownerPubkey`).
@@ -110,6 +116,7 @@ flowchart LR
 - `POST /api/v1/prediction-markets/positions/:positionPubkey/close` & `/claim` — Unsigned close-position and payout-claim transactions.
 
 ### Phoenix Trade Perpetuals (`https://perp-api.phoenix.trade`)
+
 - `GET /api/v1/perps/markets` — Cached (`10s`) perpetual markets & latest stats snapshot.
 - `GET /api/v1/perps/markets/:symbol/orderbook`, `/candles`, `/funding` — Cached orderbooks (`2s`), OHLCV candles (`10s`), and funding overviews (`15s`).
 - `GET /api/v1/perps/trader/state` & `/trader/orders` — Authenticated trader positions, margin state, and paginated order history.
@@ -117,6 +124,7 @@ flowchart LR
 - `POST /api/v1/perps/orders/{market,limit,stop-loss,cancel}` — Idempotent unsigned isolated perp order & conditional order builders (`/v1/ix/*`) with JWT-enforced `authority`.
 
 ### Native Bun WebSocket Live Streams
+
 - `GET /api/v1/realtime/wallet` & `GET /api/v1/realtime/streams` — Authenticated via `Sec-WebSocket-Protocol: otaku.<jwt>` or `Authorization: Bearer <jwt>` (with `jti` revocation and CSWSH `Origin` allowlist checks prior to upgrade):
   - Raw `"ping"` / `"pong"` heartbeats.
   - `?lastEventId=...` replay from a bounded per-wallet event buffer.
@@ -128,6 +136,7 @@ flowchart LR
 ## Quick Start
 
 ### Prerequisites
+
 - [Bun](https://bun.sh) `>= 1.3.13`
 - PostgreSQL `17` (`pgvector` recommended)
 - Redis `7.2+` (one shared instance for local dev, or separate cache & queue instances in production)
@@ -175,6 +184,7 @@ bun run pre-push       # Full local gate executed automatically on git push
 ```
 
 CI ([.github/workflows/ci.yml](./.github/workflows/ci.yml)) runs SHA-pinned actions with least-privilege permissions across three parallel jobs:
+
 1. **Pure-Bun Lint, Typecheck & Coverage** (`bun install --frozen-lockfile`, `lint`, `typecheck`, `test:coverage`).
 2. **Supply-Chain & Dependency Vulnerability Scan** (`bun audit` + `dependency-review-action` with permissive license allowlist on PRs + weekly scheduled scans + Dependabot with 7-day cooldown).
 3. **Semgrep SAST & OWASP Top 10 Scan** (digest-pinned `semgrep/semgrep:1.189.0` running `p/default`, `p/owasp-top-ten`, `p/typescript`, `p/secrets`, `p/security-audit`, and custom project rules in [.semgrep.yml](./.semgrep.yml) with SARIF upload to GitHub Code Scanning).
@@ -184,6 +194,7 @@ CI ([.github/workflows/ci.yml](./.github/workflows/ci.yml)) runs SHA-pinned acti
 ## Contributing
 
 Read [AGENTS.md](./AGENTS.md) before opening a pull request. Every contribution must adhere to:
+
 - **Pure Bun** runtime primitives only.
 - **Zero TypeScript cheating** (no `any`, `unknown`, `as`, `!`, or suppression comments).
 - **Clean Code** dependency direction (`transport` → `application` → `domain` ← `infrastructure`).
