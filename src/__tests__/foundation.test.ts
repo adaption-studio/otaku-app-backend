@@ -85,10 +85,15 @@ describe("Result and Option primitives", () => {
 });
 
 describe("Environment configuration & OWASP A02/A04 secret hygiene", () => {
-  test("parses valid environment and strips wildcard CORS origins", () => {
-    const config = buildTestConfig();
+  test("parses valid environment, resolves REDIS_URL fallbacks, and strips wildcard CORS origins", () => {
+    const config = buildTestConfig({
+      REDIS_URL: "redis://shared-redis:6379/0",
+      REDIS_QUEUE_URL: "redis://dedicated-queue:6380/0",
+    });
 
     expect(config.appEnv).toBe("test");
+    expect(config.redisCacheUrl).toBe("redis://shared-redis:6379/0");
+    expect(config.redisQueueUrl).toBe("redis://dedicated-queue:6380/0");
     expect(config.corsAllowedOrigins.has("https://app.otakufinance.trade")).toBe(true);
     expect(config.corsAllowedOrigins.has("*")).toBe(false);
   });

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+echo "[otaku-hooks] Running pre-push verification (lint + typecheck + test + audit)..."
+bun run pre-push

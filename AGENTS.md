@@ -14,7 +14,7 @@ Every contributor and AI coding agent MUST read and obey these rules before writ
   - Zero hardcoded API keys, RPC URLs with embedded tokens, webhook secrets, internal IPs, or personal data anywhere in source, tests, fixtures, or commit history.
   - Every environment variable must be documented in `.env.example` with safe placeholder values and validated at startup.
   - Preserve third-party licenses and provenance notices (including `tools/oxlint/anti-slop/vendor/**` and `UPSTREAM.md`).
-- **Resource Budget**: The full Coolify stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, dual Valkey 8 instances, Garage S3, Beszel, Dozzle) must run comfortably within **< 4 GB total RAM** on a 6 vCPU / 8–12 GB RAM / 100 GB NVMe / 300 Mbit/s server.
+- **Resource Budget**: The full Coolify stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, dual Redis 7.2+ instances, Garage S3, Beszel, Dozzle) must run comfortably within **< 4 GB total RAM** on a 6 vCPU / 8–12 GB RAM / 100 GB NVMe / 300 Mbit/s server.
 
 ---
 
@@ -28,7 +28,7 @@ Every contributor and AI coding agent MUST read and obey these rules before writ
 | HTTP, Routing & SSE | `Bun.serve({ routes, fetch, error })`, `BunRequest<Path>`, `server.timeout(req, 0)` | `express`, `fastify`, `koa`, `nestjs`, `node:http` servers |
 | WebSockets & Pub/Sub | `Bun.serve({ websocket })`, `server.upgrade()`, `ServerWebSocket<T>`, `server.publish()` | `ws`, `socket.io`, `uWebSockets.js` npm wrappers |
 | PostgreSQL 17 (`pgvector`) | `Bun.SQL` (`import { SQL } from "bun"`) tagged templates & `sql.begin()` transactions | `pg`, `typeorm`, `prisma`, `sequelize`, raw string-concatenated SQL |
-| Valkey 8 (Cache, Streams, Pub/Sub) | `Bun.RedisClient` (`import { RedisClient } from "bun"`), `.duplicate()`, `.send()` | `ioredis`, `redis` (`node-redis`), `bullmq` Node socket stacks |
+| Redis 7.2+ (Cache, Streams, Pub/Sub) | `Bun.RedisClient` (`import { RedisClient } from "bun"`), `.duplicate()`, `.send()` | `ioredis`, `redis` (`node-redis`), `bullmq` Node socket stacks |
 | S3 Object Storage (Garage / MinIO / R2) | `Bun.S3Client` (`import { S3Client } from "bun"`), synchronous `.presign()` | `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, `minio` SDK |
 | Cron & Scheduled Jobs | `Bun.cron(schedule, handler, { tz: "UTC" })` (`using` `CronJob`) | `node-cron`, `cron`, external crontab wrappers |
 | Cryptography & Hashing | WebCrypto `crypto.subtle` (Ed25519, HMAC-SHA256), `Bun.CryptoHasher`, `Bun.password`, `Bun.randomUUIDv7()` | `bcrypt`, `jsonwebtoken`, `uuid`, `axios` |
@@ -96,6 +96,11 @@ Apply Robert C. Martin's Clean Code principles across every module:
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── ci.yml                   # SHA-pinned CI: tests, bun audit & Semgrep SAST
+├── .githooks/                       # Pure-Bun pre-commit (lint) & pre-push gates
+├── .semgrep.yml                     # Custom non-custodial & OWASP Top 10 Semgrep rules
 ├── AGENTS.md                        # Engineering constitution (this file)
 ├── package.json                     # Pure-Bun scripts & minimal dependencies
 ├── bun.lock                         # Text lockfile (sole lockfile)
@@ -104,7 +109,8 @@ Apply Robert C. Martin's Clean Code principles across every module:
 ├── .oxlintrc.json                   # Oxlint + anti-slop + strict-types config
 ├── .env.example                     # Documented environment contract
 ├── scripts/
-│   └── lint.mjs                     # Oxlint runner with Node TS plugin support
+│   ├── lint.ts                      # Pure-Bun Oxlint runner with Node TS plugin support
+│   └── setup-hooks.ts               # Pure-Bun Git core.hooksPath installer
 ├── tools/
 │   └── oxlint/
 │       ├── anti-slop/               # Vendored anti-slop ruleset (preserve provenance)
@@ -149,9 +155,9 @@ Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever 
   - Enforce strict Zod input validation (length caps, Base58 regex for Solana pubkeys/signatures, positive decimal bounds for token amounts) at every HTTP/WS boundary.
   - Outbound `fetch()` calls may connect **only** to configured upstream origins (Jupiter, CoinGecko, Phoenix, Solana RPC, LLM provider, Expo Push) — never fetch user-supplied URLs directly (SSRF prevention).
 - **A06:2025 Insecure Design**:
-  - Enforce sliding-window rate limits in `Valkey-Queue` per IP and per `walletId` across auth, quotes, swaps, RPC proxy, and AI streaming.
-  - Enforce `Idempotency-Key` locks (`SET key NX EX 86400`) on all mutating endpoints so mobile offline-queue replays never double-execute orders or point awards.
-  - Isolate `Valkey-Cache` (`allkeys-lru`) from `Valkey-Queue` (`noeviction` + AOF) so cache spikes cannot drop jobs, auth nonces, or rate-limit counters.
+  - Enforce fixed/sliding-window rate limits in `Redis-Queue` per IP and per `walletId` across auth, quotes, swaps, RPC proxy, and AI streaming.
+  - Enforce `Idempotency-Key` locks (`SET key value EX 86400 NX`) on all mutating endpoints so mobile offline-queue replays never double-execute orders or point awards.
+  - Isolate `Redis-Cache` (`allkeys-lru`) from `Redis-Queue` (`noeviction` + AOF) so cache spikes cannot drop jobs, auth nonces, or rate-limit counters.
 - **A07:2025 Authentication Failures**:
   - SIWS challenges use 128+ bits of CSPRNG entropy, bind domain + timestamp + expiration (`300s` TTL), and are consumed atomically on first verification (`GETDEL`).
   - Access tokens are short-lived (`15m`, `expiresIn: 900`) with `jti` revocation check; refresh tokens rotate on every `/auth/refresh` call with token-family reuse detection that revokes the entire session family on replay.
@@ -166,6 +172,18 @@ Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever 
   - Install a central HTTP & WebSocket error boundary that logs internal diagnostics privately while returning sanitized, stable `{ success: false, error, code, requestId }` envelopes — **never** expose stack traces, SQL errors, or upstream API keys to clients.
   - Always set `AbortSignal.timeout(...)` on outbound upstream `fetch()` calls and release connections/streams in `finally` blocks.
 
+### 6.1 Mandatory Post-Implementation Security Audit Protocol
+
+After **every** new feature, endpoint, adapter, or schema implementation — and **before** reporting the task as Done — the agent MUST perform an explicit **OWASP Top 10 (2025) Codebase Audit**:
+
+1. **Load & Cross-Check**: Consult [SKILL.md](file:///c:/Users/NCC/3D%20Objects/otaku-serverless/.agents/skills/owasp-top-10/SKILL.md) and the relevant normative checklists (`references/01-broken-access-control.md` through `references/10-mishandling-exceptional-conditions.md`).
+2. **Audit Every Touched File Against `A01:2025`–`A10:2025`**:
+   - Verify access control & trust boundaries (proxy headers, JWT subject ownership, CORS).
+   - Verify payload size limits before buffering, secret/entropy guards, and dependency hygiene.
+   - Verify constant-time crypto, single-use tokens/nonces, parameterized SQL, SSRF allowlists, rate-limit coverage on every route, idempotency payload binding, log redaction, and fail-closed transaction rollbacks.
+3. **Remediate & Add Regression Tests Immediately**: Fix every identified weakness and add F.I.R.S.T. security regression tests in the same turn before finishing.
+4. **Report Audit Matrix**: Include a concise `A01`–`A10` audit summary in the completion response confirming what was verified and hardened.
+
 ---
 
 ## 7. Solana Protocol Rules (`solana-dev`)
@@ -178,7 +196,7 @@ Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever 
 
 ## 8. Commands & Definition of Done
 
-A change is **Done** only when all checks pass with zero warnings, zero errors, and idempotent formatting:
+A change is **Done** only when all CLI checks pass with zero warnings/errors, formatting is idempotent, **and** the Section 6.1 OWASP Top 10 (2025) post-implementation audit passes with zero open findings:
 
 ```bash
 bun install                  # Install dependencies from bun.lock

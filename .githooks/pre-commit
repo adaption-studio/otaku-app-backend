@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+echo "[otaku-hooks] Running pre-commit lint (Oxlint + anti-slop + strict-types)..."
+bun run lint

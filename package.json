@@ -14,12 +14,17 @@
     "dev:worker": "bun --hot src/entrypoints/worker.ts",
     "start:api": "bun src/entrypoints/api.ts",
     "start:worker": "bun src/entrypoints/worker.ts",
+    "db:migrate": "bun src/entrypoints/migrate.ts",
     "lint": "bun ./scripts/lint.ts",
     "lint:fix": "bun ./scripts/lint.ts --fix",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:coverage": "bun test --coverage",
-    "check": "bun run lint && bun run typecheck && bun test"
+    "audit": "bun audit",
+    "check": "bun run lint && bun run typecheck && bun test",
+    "pre-push": "bun run lint && bun run typecheck && bun test && bun audit",
+    "hooks:install": "bun ./scripts/setup-hooks.ts",
+    "prepare": "bun ./scripts/setup-hooks.ts"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.97.0",

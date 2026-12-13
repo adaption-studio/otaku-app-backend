@@ -14,11 +14,13 @@ export interface EnvironmentVariablesInput {
   readonly PORT?: string | undefined;
   readonly HOST?: string | undefined;
   readonly PUBLIC_BASE_URL?: string | undefined;
+  readonly TRUST_PROXY_HEADERS?: string | undefined;
   readonly CORS_ALLOWED_ORIGINS?: string | undefined;
   readonly DATABASE_URL?: string | undefined;
   readonly DATABASE_MAX_CONNECTIONS?: string | undefined;
-  readonly VALKEY_CACHE_URL?: string | undefined;
-  readonly VALKEY_QUEUE_URL?: string | undefined;
+  readonly REDIS_URL?: string | undefined;
+  readonly REDIS_CACHE_URL?: string | undefined;
+  readonly REDIS_QUEUE_URL?: string | undefined;
   readonly S3_ENDPOINT?: string | undefined;
   readonly S3_REGION?: string | undefined;
   readonly S3_BUCKET?: string | undefined;
@@ -48,11 +50,13 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     PORT: Bun.env["PORT"],
     HOST: Bun.env["HOST"],
     PUBLIC_BASE_URL: Bun.env["PUBLIC_BASE_URL"],
+    TRUST_PROXY_HEADERS: Bun.env["TRUST_PROXY_HEADERS"],
     CORS_ALLOWED_ORIGINS: Bun.env["CORS_ALLOWED_ORIGINS"],
     DATABASE_URL: Bun.env["DATABASE_URL"],
     DATABASE_MAX_CONNECTIONS: Bun.env["DATABASE_MAX_CONNECTIONS"],
-    VALKEY_CACHE_URL: Bun.env["VALKEY_CACHE_URL"],
-    VALKEY_QUEUE_URL: Bun.env["VALKEY_QUEUE_URL"],
+    REDIS_URL: Bun.env["REDIS_URL"],
+    REDIS_CACHE_URL: Bun.env["REDIS_CACHE_URL"],
+    REDIS_QUEUE_URL: Bun.env["REDIS_QUEUE_URL"],
     S3_ENDPOINT: Bun.env["S3_ENDPOINT"],
     S3_REGION: Bun.env["S3_REGION"],
     S3_BUCKET: Bun.env["S3_BUCKET"],
@@ -82,30 +86,42 @@ export interface AppConfig {
   readonly port: number;
   readonly host: string;
   readonly publicBaseUrl: string;
+  readonly siwsDomain: string;
+  readonly trustProxyHeaders: boolean;
   readonly corsAllowedOrigins: ReadonlySet<string>;
   readonly maxRequestBodyBytes: number;
   readonly databaseUrl: string;
   readonly databaseMaxConnections: number;
-  readonly valkeyCacheUrl: string;
-  readonly valkeyQueueUrl: string;
+  readonly redisCacheUrl: string;
+  readonly redisQueueUrl: string;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
+  readonly accessTokenTtlSeconds: number;
+  readonly refreshTokenTtlSeconds: number;
+  readonly challengeTtlSeconds: number;
   readonly rpcTokenSecret: string;
   readonly solanaWebhookSecret: string;
   readonly coingeckoWebhookSecret: string;
 }
+
+const DEFAULT_REDIS_URL = "redis://localhost:6379/0";
 
 const rawEnvSchema = z.object({
   APP_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   HOST: z.string().trim().min(1).default("0.0.0.0"),
   PUBLIC_BASE_URL: z.url().default("http://localhost:3000"),
+  TRUST_PROXY_HEADERS: z
+    .enum(["true", "false", "1", "0"])
+    .default("false")
+    .transform((val) => val === "true" || val === "1"),
   CORS_ALLOWED_ORIGINS: z.string().default(""),
   DATABASE_URL: z.string().min(1).default("postgres://localhost:5432/otaku_db"),
   DATABASE_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(100).default(25),
-  VALKEY_CACHE_URL: z.string().min(1).default("redis://localhost:6379/0"),
-  VALKEY_QUEUE_URL: z.string().min(1).default("redis://localhost:6380/0"),
+  REDIS_URL: z.string().optional(),
+  REDIS_CACHE_URL: z.string().optional(),
+  REDIS_QUEUE_URL: z.string().optional(),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -113,6 +129,22 @@ const rawEnvSchema = z.object({
   SOLANA_WEBHOOK_SECRET: z.string().min(MIN_SECRET_LENGTH),
   COINGECKO_WEBHOOK_SECRET: z.string().min(MIN_SECRET_LENGTH),
 });
+
+function resolveRedisUrl(specificUrl: string | undefined, sharedUrl: string | undefined): string {
+  const trimmedSpecific = specificUrl?.trim() ?? "";
+
+  if (trimmedSpecific.length > 0) {
+    return trimmedSpecific;
+  }
+
+  const trimmedShared = sharedUrl?.trim() ?? "";
+
+  if (trimmedShared.length > 0) {
+    return trimmedShared;
+  }
+
+  return DEFAULT_REDIS_URL;
+}
 
 function parseOriginAllowlist(rawCsv: string): ReadonlySet<string> {
   const origins = new Set<string>();
@@ -167,20 +199,27 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     );
   }
 
+  const publicUrl = new URL(data.PUBLIC_BASE_URL);
+
   return ok({
     appEnv: data.APP_ENV,
     port: data.PORT,
     host: data.HOST,
     publicBaseUrl: data.PUBLIC_BASE_URL,
+    siwsDomain: publicUrl.host,
+    trustProxyHeaders: data.TRUST_PROXY_HEADERS,
     corsAllowedOrigins: parseOriginAllowlist(data.CORS_ALLOWED_ORIGINS),
     maxRequestBodyBytes: 2 * 1024 * 1024,
     databaseUrl: data.DATABASE_URL,
     databaseMaxConnections: data.DATABASE_MAX_CONNECTIONS,
-    valkeyCacheUrl: data.VALKEY_CACHE_URL,
-    valkeyQueueUrl: data.VALKEY_QUEUE_URL,
+    redisCacheUrl: resolveRedisUrl(data.REDIS_CACHE_URL, data.REDIS_URL),
+    redisQueueUrl: resolveRedisUrl(data.REDIS_QUEUE_URL, data.REDIS_URL),
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,
     jwtAudience: data.JWT_AUDIENCE,
+    accessTokenTtlSeconds: 900,
+    refreshTokenTtlSeconds: 30 * 24 * 60 * 60,
+    challengeTtlSeconds: 300,
     rpcTokenSecret: data.RPC_TOKEN_SECRET,
     solanaWebhookSecret: data.SOLANA_WEBHOOK_SECRET,
     coingeckoWebhookSecret: data.COINGECKO_WEBHOOK_SECRET,

@@ -1,0 +1,71 @@
+rules:
+  - id: otaku-non-custodial-no-ed25519-keygen
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      Otaku is strictly 100% non-custodial (AGENTS.md §1). Production backend
+      code must never generate Ed25519 wallet keypairs; signing keys live
+      exclusively inside the mobile device hardware keystore (StrongBox / TEE).
+    patterns:
+      - pattern: crypto.subtle.generateKey("Ed25519", ...)
+    paths:
+      include:
+        - src/
+      exclude:
+        - src/__tests__/
+
+  - id: otaku-no-bun-sql-unsafe
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      OWASP A05:2025 SQL Injection prevention: never call Bun.SQL .unsafe().
+      Use parameterized tagged template literals (sql`SELECT ... WHERE id = ${id}`).
+    patterns:
+      - pattern: $SQL.unsafe(...)
+    paths:
+      exclude:
+        # Sole sanctioned caller: executes only checksum-verified, repo-bundled
+        # multi-statement DDL files under an advisory lock (never request input).
+        - src/infrastructure/postgres/migrator.ts
+    metadata:
+      cwe:
+        - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp:
+        - "A05:2025 - Injection"
+
+  - id: otaku-no-eval-or-dynamic-function
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      OWASP A05:2025 Code Injection prevention: dynamic code evaluation via
+      eval() or new Function() is strictly prohibited.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: Function(...)
+    paths:
+      include:
+        - src/
+        - scripts/
+    metadata:
+      cwe:
+        - "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')"
+      owasp:
+        - "A05:2025 - Injection"
+
+  - id: otaku-infrastructure-fetch-requires-abort-signal
+    languages: [typescript]
+    severity: ERROR
+    message: >-
+      OWASP A10:2025 Exceptional Conditions: outbound upstream fetch() calls in
+      src/infrastructure/** must pass an explicit signal (e.g. AbortSignal.timeout(...)).
+    patterns:
+      - pattern: fetch($URL)
+    paths:
+      include:
+        - src/infrastructure/
+    metadata:
+      cwe:
+        - "CWE-400: Uncontrolled Resource Consumption"
+      owasp:
+        - "A10:2025 - Mishandling of Exceptional Conditions"
