@@ -14,7 +14,7 @@ Every contributor and AI coding agent MUST read and obey these rules before writ
   - Zero hardcoded API keys, RPC URLs with embedded tokens, webhook secrets, internal IPs, or personal data anywhere in source, tests, fixtures, or commit history.
   - Every environment variable must be documented in `.env.example` with safe placeholder values and validated at startup.
   - Preserve third-party licenses and provenance notices (including `tools/oxlint/anti-slop/vendor/**` and `UPSTREAM.md`).
-- **Resource Budget**: The full Coolify stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, dual Redis 7.2+ instances, Garage S3, Beszel, Dozzle) must run comfortably within **< 4 GB total RAM** on a 6 vCPU / 8–12 GB RAM / 100 GB NVMe / 300 Mbit/s server.
+- **Resource Budget**: The full Coolify stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, dual Redis 7.2+ instances, Cloudflare R2 / Garage S3, Beszel, Dozzle) must run comfortably within **< 4 GB total RAM** on a 6 vCPU / 8–12 GB RAM / 100 GB NVMe / 300 Mbit/s server.
 
 ---
 
@@ -97,33 +97,38 @@ Apply Robert C. Martin's Clean Code principles across every module:
 ```text
 .
 ├── .github/
+│   ├── dependabot.yml               # Weekly Bun + GitHub Actions updates (7-day cooldown)
 │   └── workflows/
-│       └── ci.yml                   # SHA-pinned CI: tests, bun audit & Semgrep SAST
-├── .githooks/                       # Pure-Bun pre-commit (lint) & pre-push gates
+│       └── ci.yml                   # SHA-pinned CI: tests, bun audit & digest-pinned Semgrep SAST
+├── .githooks/                       # Pure-Bun pre-commit (lint) & pre-push gates (LF enforced)
+├── .gitattributes                   # LF enforcement for hooks, shell scripts & SQL migrations
 ├── .semgrep.yml                     # Custom non-custodial & OWASP Top 10 Semgrep rules
 ├── AGENTS.md                        # Engineering constitution (this file)
+├── README.md                        # Public open-source documentation & API reference
+├── image/                           # Brand assets (otaku-logo.png)
 ├── package.json                     # Pure-Bun scripts & minimal dependencies
 ├── bun.lock                         # Text lockfile (sole lockfile)
-├── bunfig.toml                      # Hardened Bun runtime, install & test config
-├── tsconfig.json                    # Strict TypeScript 6/7 Bun configuration
+├── bunfig.toml                      # Hardened Bun config (7-day minimumReleaseAge, 85% coverage)
+├── tsconfig.json                    # Strict TypeScript 7 Bun configuration
 ├── .oxlintrc.json                   # Oxlint + anti-slop + strict-types config
-├── .env.example                     # Documented environment contract
+├── .env.example                     # Documented environment contract (placeholders only)
 ├── scripts/
 │   ├── lint.ts                      # Pure-Bun Oxlint runner with Node TS plugin support
-│   └── setup-hooks.ts               # Pure-Bun Git core.hooksPath installer
+│   └── setup-hooks.ts               # Pure-Bun Git core.hooksPath installer (prepare hook)
 ├── tools/
 │   └── oxlint/
 │       ├── anti-slop/               # Vendored anti-slop ruleset (preserve provenance)
 │       └── strict-types/            # Project rule banning any, unknown, casts, !, ts-ignore
 └── src/
-    ├── shared/                      # Pure result/option types, errors, clock, Branded IDs
+    ├── shared/                      # Result/Option, AppError, strict recursive JsonValue schemas
     ├── config/                      # Startup env schema decoding (sole reader of Bun.env)
-    ├── security/                    # SIWS Ed25519, JWT HMAC, rate limiters, SSRF/headers
-    ├── domain/                      # Pure business entities, value objects & port interfaces
-    ├── application/                 # Use cases orchestrating domain ports (zero I/O imports)
-    ├── infrastructure/              # Bun.SQL, Bun.RedisClient, Bun.S3Client & vendor adapters
-    ├── transport/                   # Bun.serve HTTP routes, SSE streams, WS handlers, middleware
-    └── entrypoints/                 # Composition roots: api.ts & worker.ts
+    ├── security/                    # Base58, SIWS Ed25519, JWT HS256, Scoped RPC tokens, HMAC, headers
+    ├── domain/                      # Pure ports & value objects (auth, health, perps, prediction, profile, realtime, referral, rpc, shared, swap)
+    ├── application/                 # Pure use cases orchestrating domain ports (zero I/O imports)
+    ├── infrastructure/              # Bun.SQL (postgres/), Bun.RedisClient (redis/), Bun.S3Client (storage/), Solana RPC, Jupiter, Phoenix, logging, memory/
+    ├── transport/                   # Bun.serve HTTP routes (http/) & native WebSocket hub (ws/realtimeHub.ts)
+    ├── entrypoints/                 # Composition roots: api.ts, worker.ts & migrate.ts
+    └── __tests__/                   # F.I.R.S.T. unit, contract, E2E & OWASP regression suites
 ```
 
 **Dependency Rule**: `transport` → `application` → `domain` ← `infrastructure`. `domain` and `application` depend only on `shared` and inward types — never on `infrastructure`, `transport`, or `config`.
@@ -135,17 +140,19 @@ Apply Robert C. Martin's Clean Code principles across every module:
 Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever touching auth, networking, persistence, webhooks, or error handling:
 
 - **A01:2025 Broken Access Control**:
-  - Deny by default: every `/api/v1/*` route requires verified Bearer JWT authentication unless explicitly registered in the public route table.
-  - Derive wallet ownership (`walletId`, `publicKey`) strictly from the verified JWT subject — never trust a `wallet` or `publicKey` field in body/query to access or mutate another user's chats, profile, notifications, or orders (IDOR prevention).
-  - Restrict CORS origins to explicit allowlists; reject wildcard `*` on authenticated endpoints.
+  - Deny by default: every `/api/v1/*` route and WebSocket upgrade requires verified Bearer JWT (`or otaku.<jwt>` subprotocol) authentication unless explicitly registered in the public route table.
+  - Derive wallet ownership (`walletId`, `publicKey`, `taker`, `ownerPubkey`, `authority`, and `traderState` WS subscriptions) strictly from the verified JWT subject — never trust client-supplied wallet fields in body/query (IDOR prevention).
+  - Restrict CORS origins and browser WebSocket `Origin` headers (CSWSH prevention) to explicit allowlists; reject wildcard `*` on authenticated endpoints.
+  - Keep `TRUST_PROXY_HEADERS=false` by default so spoofed `CF-Connecting-IP` / `X-Forwarded-For` headers cannot bypass IP rate limits unless explicitly enabled behind a trusted reverse proxy.
+  - Enforce an explicit Solana JSON-RPC method allowlist on `/api/v1/rpc` and wallet-scoped key prefixes (`avatars/<walletId>/...`) on S3 avatar confirmations.
 - **A02:2025 Security Misconfiguration**:
   - Apply hardened response headers on every HTTP response (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Strict-Transport-Security`, `Cache-Control: no-store` on authenticated responses, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`).
-  - Fail fast on boot if any required secret or connection URL is missing or weak (`< 32 bytes` entropy for signing keys).
-  - Enforce explicit `maxRequestBodySize` on `Bun.serve` and per-route payload caps.
+  - Fail fast on boot if any required secret or connection URL is missing, weak (`< 32 bytes` entropy for signing keys), or uses a `change_me_` placeholder in production (including S3 credentials).
+  - Enforce explicit `maxRequestBodySize` on `Bun.serve`, streaming per-route payload caps (`64 KB` JSON / `128 KB` RPC) before buffering, and bounded WebSocket frames (`4 KB` / max `16` dynamic topics per socket).
 - **A03:2025 Software Supply Chain Failures**:
   - Commit `bun.lock` and install in CI/Docker with `bun install --frozen-lockfile`.
-  - Disable untrusted lifecycle scripts by default (`trustedDependencies` explicit allowlist only).
-  - Run `bun audit` before releases; pin `oxlint` and `@oxlint/plugins` to identical exact versions.
+  - Enforce `minimumReleaseAge = 604800` (7 days) in `bunfig.toml` and Dependabot cooldowns; pin GitHub Actions to full commit SHAs and container scanners (`semgrep/semgrep`) to immutable digests.
+  - Run `bun audit` and Semgrep SAST in CI and pre-push; pin `oxlint` and `@oxlint/plugins` to identical exact versions.
 - **A04:2025 Cryptographic Failures**:
   - Verify Solana wallet ownership with WebCrypto **Ed25519** over domain-bound SIWS challenge messages.
   - Hash refresh tokens with **SHA-256 / Argon2id** (`Bun.CryptoHasher` / `Bun.password`) before PostgreSQL storage — never store raw refresh tokens.
@@ -155,18 +162,20 @@ Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever 
   - Enforce strict Zod input validation (length caps, Base58 regex for Solana pubkeys/signatures, positive decimal bounds for token amounts) at every HTTP/WS boundary.
   - Outbound `fetch()` calls may connect **only** to configured upstream origins (Jupiter, CoinGecko, Phoenix, Solana RPC, LLM provider, Expo Push) — never fetch user-supplied URLs directly (SSRF prevention).
 - **A06:2025 Insecure Design**:
-  - Enforce fixed/sliding-window rate limits in `Redis-Queue` per IP and per `walletId` across auth, quotes, swaps, RPC proxy, and AI streaming.
-  - Enforce `Idempotency-Key` locks (`SET key value EX 86400 NX`) on all mutating endpoints so mobile offline-queue replays never double-execute orders or point awards.
+  - Enforce fixed/sliding-window rate limits in `Redis-Queue` per IP and per `walletId` across every auth, profile, RPC proxy, swap, prediction, perp, and AI endpoint.
+  - Enforce payload-bound `Idempotency-Key` locks (`SET key value EX 86400 NX` bound to SHA-256 request payload hash, rejecting mismatched replays with `409 CONFLICT`) on all mutating endpoints.
   - Isolate `Redis-Cache` (`allkeys-lru`) from `Redis-Queue` (`noeviction` + AOF) so cache spikes cannot drop jobs, auth nonces, or rate-limit counters.
 - **A07:2025 Authentication Failures**:
   - SIWS challenges use 128+ bits of CSPRNG entropy, bind domain + timestamp + expiration (`300s` TTL), and are consumed atomically on first verification (`GETDEL`).
   - Access tokens are short-lived (`15m`, `expiresIn: 900`) with `jti` revocation check; refresh tokens rotate on every `/auth/refresh` call with token-family reuse detection that revokes the entire session family on replay.
+  - Scoped Solana RPC gateway tokens (`RPC_TOKEN_SECRET`, `300s` TTL) are verified in constant time and never expose upstream Helius API keys.
 - **A08:2025 Software or Data Integrity Failures**:
   - Verify cryptographic HMAC signatures and timestamp replay windows on all inbound webhooks (`/api/v1/webhooks/solana`, `/api/v1/webhooks/coingecko`) over the **raw** request bytes before JSON parsing.
+  - Verify migration SQL SHA-256 checksums under PostgreSQL advisory locks, and verify uploaded S3 avatar existence and byte size via `HEAD` before committing CDN URLs.
 - **A09:2025 Security Logging & Alerting Failures**:
   - Emit structured JSON logs with `requestId`, `timestamp`, `level`, `event`, `statusCode`, and `durationMs`.
-  - Log all auth failures, refresh-token reuse detections, webhook signature failures, and rate-limit blocks.
-  - **Redaction Rule**: Never log `Authorization` headers, `otaku.<jwt>` subprotocols, refresh tokens, push tokens, or user chat bodies.
+  - Log all auth failures (`security.access_denied`), refresh-token reuse detections, webhook signature failures, and rate-limit blocks (`security.rate_limited`).
+  - **Redaction Rule**: Never log `Authorization` headers, `otaku.<jwt>` subprotocols, `?api-key=` / `?token=` query secrets, refresh tokens, push tokens, or user chat bodies.
 - **A10:2025 Mishandling of Exceptional Conditions**:
   - Wrap all multi-step database mutations in `sql.begin()` transactions that roll back completely and fail closed on error.
   - Install a central HTTP & WebSocket error boundary that logs internal diagnostics privately while returning sanitized, stable `{ success: false, error, code, requestId }` envelopes — **never** expose stack traces, SQL errors, or upstream API keys to clients.
@@ -176,7 +185,7 @@ Consult `.agents/skills/owasp-top-10/SKILL.md` and `references/01..10` whenever 
 
 After **every** new feature, endpoint, adapter, or schema implementation — and **before** reporting the task as Done — the agent MUST perform an explicit **OWASP Top 10 (2025) Codebase Audit**:
 
-1. **Load & Cross-Check**: Consult [SKILL.md](file:///c:/Users/NCC/3D%20Objects/otaku-serverless/.agents/skills/owasp-top-10/SKILL.md) and the relevant normative checklists (`references/01-broken-access-control.md` through `references/10-mishandling-exceptional-conditions.md`).
+1. **Load & Cross-Check**: Consult [.agents/skills/owasp-top-10/SKILL.md](./.agents/skills/owasp-top-10/SKILL.md) and the relevant normative checklists (`references/01-broken-access-control.md` through `references/10-mishandling-exceptional-conditions.md`).
 2. **Audit Every Touched File Against `A01:2025`–`A10:2025`**:
    - Verify access control & trust boundaries (proxy headers, JWT subject ownership, CORS).
    - Verify payload size limits before buffering, secret/entropy guards, and dependency hygiene.
@@ -199,10 +208,13 @@ After **every** new feature, endpoint, adapter, or schema implementation — and
 A change is **Done** only when all CLI checks pass with zero warnings/errors, formatting is idempotent, **and** the Section 6.1 OWASP Top 10 (2025) post-implementation audit passes with zero open findings:
 
 ```bash
-bun install                  # Install dependencies from bun.lock
+bun install                  # Install dependencies from bun.lock & configure .githooks/
+bun run hooks:install        # Re-install pure-Bun Git pre-commit & pre-push hooks
+bun run db:migrate           # Run advisory-locked, checksum-verified PostgreSQL migrations
 bun run lint                 # Oxlint + anti-slop + strict-types check
-bun run lint:fix             # Autofix readable spacing & Verify idempotency
+bun run lint:fix             # Autofix readable spacing & verify idempotency
 bun run typecheck            # Strict TypeScript compiler verification (tsc --noEmit)
-bun test                     # F.I.R.S.T. unit & integration suite
-bun audit                    # Supply-chain vulnerability check
+bun run test:coverage        # F.I.R.S.T. unit, E2E & OWASP regression suite (>= 85% coverage)
+bun run audit                # Supply-chain vulnerability check (bun audit)
+bun run pre-push             # Full local gate executed automatically on git push
 ```
