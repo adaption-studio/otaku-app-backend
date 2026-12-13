@@ -12,6 +12,7 @@ import { ok } from "@/shared/result.ts";
 import { createAppErrorResponse, createSecuredJsonResponse } from "@/transport/http/envelope.ts";
 import {
   authenticateBearerRequest,
+  type ClientIpResolverServer,
   enforceRateLimit,
   hashRequestPayload,
   parseJsonBody,
@@ -37,7 +38,7 @@ export interface ReferralRoutesDependencies {
 export function buildReferralRoutes(deps: ReferralRoutesDependencies) {
   return {
     "/api/v1/referral/validate": {
-      POST: async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);
 
         const clientIp = resolveClientIp({

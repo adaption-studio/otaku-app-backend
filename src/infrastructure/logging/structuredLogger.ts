@@ -29,10 +29,13 @@ const BEARER_REDACTION_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu;
 
 const PROTOCOL_TOKEN_PATTERN = /otaku\.[A-Za-z0-9._~+/-]+=*/giu;
 
+const QUERY_SECRET_PATTERN = /([?&](?:api[-_]?key|token|secret)=)[^&\s]+/giu;
+
 export function redactSensitiveText(text: string): string {
   return text
     .replaceAll(BEARER_REDACTION_PATTERN, "Bearer [REDACTED]")
-    .replaceAll(PROTOCOL_TOKEN_PATTERN, "otaku.[REDACTED]");
+    .replaceAll(PROTOCOL_TOKEN_PATTERN, "otaku.[REDACTED]")
+    .replaceAll(QUERY_SECRET_PATTERN, "$1[REDACTED]");
 }
 
 export class StructuredJsonLogger implements Logger {

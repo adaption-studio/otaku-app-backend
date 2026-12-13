@@ -1,6 +1,11 @@
 import type { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import type { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
+import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
+import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
+import type { ProfileApplicationService } from "@/application/profile/profileUseCases.ts";
 import type { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
+import type { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
+import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { AppConfig } from "@/config/environment.ts";
 import type {
   AccessTokenRevocationStore,
@@ -8,6 +13,7 @@ import type {
 } from "@/domain/auth/ports.ts";
 import type { IdempotencyStore, RateLimiter } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
+import type { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
 import type { SecurityHeaderPolicy } from "@/security/securityHeaders.ts";
 import { AppError } from "@/shared/errors.ts";
 import {
@@ -16,7 +22,13 @@ import {
   createSecuredJsonResponse,
 } from "@/transport/http/envelope.ts";
 import { buildAuthRoutes } from "@/transport/http/routes/authRoutes.ts";
+import { buildPerpsRoutes } from "@/transport/http/routes/perpsRoutes.ts";
+import { buildPredictionRoutes } from "@/transport/http/routes/predictionRoutes.ts";
+import { buildProfileRoutes } from "@/transport/http/routes/profileRoutes.ts";
 import { buildReferralRoutes } from "@/transport/http/routes/referralRoutes.ts";
+import { buildRpcRoutes } from "@/transport/http/routes/rpcRoutes.ts";
+import { buildSwapRoutes } from "@/transport/http/routes/swapRoutes.ts";
+import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
 
 export interface Phase1HttpServices {
   readonly authService: AuthApplicationService;
@@ -27,16 +39,29 @@ export interface Phase1HttpServices {
   readonly idempotencyStore: IdempotencyStore;
 }
 
+export interface TradingAndWalletHttpServices {
+  readonly profileService?: ProfileApplicationService | undefined;
+  readonly rpcProxyService?: SolanaRpcProxyService | undefined;
+  readonly rpcTokenService?: ScopedRpcTokenService | undefined;
+  readonly swapService?: SwapApplicationService | undefined;
+  readonly predictionService?: PredictionMarketApplicationService | undefined;
+  readonly perpsService?: PerpsApplicationService | undefined;
+  readonly realtimeHub?: RealtimeStreamHub | undefined;
+}
+
 export interface ApiServerDependencies {
   readonly config: AppConfig;
   readonly logger: Logger;
   readonly checkReadiness: CheckReadinessUseCase;
   readonly phase1?: Phase1HttpServices | undefined;
+  readonly trading?: TradingAndWalletHttpServices | undefined;
 }
 
 const REQUEST_ID_HEADER = "x-request-id";
 
 const SAFE_REQUEST_ID_PATTERN = /^[\w-]{8,64}$/u;
+
+const REALTIME_WS_PATHS = new Set(["/api/v1/realtime/wallet", "/api/v1/realtime/streams"]);
 
 function resolveRequestId(request: Request): string {
   const incoming = request.headers.get(REQUEST_ID_HEADER);
@@ -57,9 +82,12 @@ function createHeaderPolicyBuilder(config: AppConfig): (request: Request) => Sec
   });
 }
 
-export function createApiServer(dependencies: ApiServerDependencies): Bun.Server<undefined> {
-  const { config, logger, checkReadiness, phase1 } = dependencies;
+export function createApiServer(
+  dependencies: ApiServerDependencies,
+): Bun.Server<RealtimeSocketData> {
+  const { config, logger, checkReadiness, phase1, trading } = dependencies;
   const buildHeaderPolicy = createHeaderPolicyBuilder(config);
+  const realtimeHub = trading?.realtimeHub;
 
   const healthRoutes = {
     "/health/live": {
@@ -96,7 +124,7 @@ export function createApiServer(dependencies: ApiServerDependencies): Bun.Server
     },
   };
 
-  const domainRoutes = phase1 === undefined
+  const phase1Routes = phase1 === undefined
     ? healthRoutes
     : {
         ...healthRoutes,
@@ -122,23 +150,159 @@ export function createApiServer(dependencies: ApiServerDependencies): Bun.Server
         }),
       };
 
-  return Bun.serve({
+  const profileRoutes =
+    phase1 !== undefined && trading?.profileService !== undefined
+      ? buildProfileRoutes({
+          profileService: trading.profileService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          trustProxyHeaders: config.trustProxyHeaders,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const rpcRoutes =
+    phase1 !== undefined &&
+    trading?.rpcProxyService !== undefined &&
+    trading.rpcTokenService !== undefined
+      ? buildRpcRoutes({
+          rpcProxyService: trading.rpcProxyService,
+          rpcTokenService: trading.rpcTokenService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const swapRoutes =
+    phase1 !== undefined && trading?.swapService !== undefined
+      ? buildSwapRoutes({
+          swapService: trading.swapService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const predictionRoutes =
+    phase1 !== undefined && trading?.predictionService !== undefined
+      ? buildPredictionRoutes({
+          predictionService: trading.predictionService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const perpsRoutes =
+    phase1 !== undefined && trading?.perpsService !== undefined
+      ? buildPerpsRoutes({
+          perpsService: trading.perpsService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const domainRoutes = {
+    ...phase1Routes,
+    ...profileRoutes,
+    ...rpcRoutes,
+    ...swapRoutes,
+    ...predictionRoutes,
+    ...perpsRoutes,
+  };
+
+  const server = Bun.serve<RealtimeSocketData>({
     hostname: config.host,
     port: config.port,
     idleTimeout: 30,
     maxRequestBodySize: config.maxRequestBodyBytes,
     routes: domainRoutes,
-    fetch(request: Request): Response {
+    async fetch(request: Request, activeServer: Bun.Server<RealtimeSocketData>): Promise<Response | undefined> {
       const headerPolicy = buildHeaderPolicy(request);
 
       if (request.method === "OPTIONS") {
         return createEmptyCorsResponse(headerPolicy);
       }
 
+      const pathname = new URL(request.url).pathname;
+
+      if (realtimeHub !== undefined && REALTIME_WS_PATHS.has(pathname) && request.method === "GET") {
+        const origin = request.headers.get("origin");
+
+        if (
+          origin !== null &&
+          config.corsAllowedOrigins.size > 0 &&
+          !config.corsAllowedOrigins.has(origin)
+        ) {
+          logger.warn({
+            event: "security.access_denied",
+            requestId: headerPolicy.requestId,
+            statusCode: 403,
+            detail: "ws_disallowed_origin",
+          });
+
+          return createAppErrorResponse(
+            AppError.forbidden("WebSocket origin is not allowed."),
+            headerPolicy,
+          );
+        }
+
+        const upgradeAuth = await realtimeHub.authenticateUpgrade(request, headerPolicy.requestId);
+
+        if (!upgradeAuth.ok) {
+          return createAppErrorResponse(upgradeAuth.error, headerPolicy);
+        }
+
+        const upgraded = upgradeAuth.value.negotiatedProtocol === undefined
+          ? activeServer.upgrade(request, { data: upgradeAuth.value.data })
+          : activeServer.upgrade(request, {
+              data: upgradeAuth.value.data,
+              headers: { "Sec-WebSocket-Protocol": upgradeAuth.value.negotiatedProtocol },
+            });
+
+        if (upgraded) {
+          return undefined;
+        }
+
+        return createAppErrorResponse(
+          AppError.validation("WebSocket upgrade handshake required."),
+          headerPolicy,
+        );
+      }
+
       return createAppErrorResponse(
         AppError.notFound("Endpoint not found."),
         headerPolicy,
       );
+    },
+    websocket: {
+      maxPayloadLength: 8 * 1024,
+      idleTimeout: 60,
+      open(ws) {
+        realtimeHub?.handleOpen(ws);
+      },
+      message(ws, message) {
+        realtimeHub?.handleMessage(ws, message);
+      },
+      close(ws) {
+        realtimeHub?.handleClose(ws);
+      },
     },
     error(fault): Response {
       const requestId = Bun.randomUUIDv7();
@@ -162,4 +326,8 @@ export function createApiServer(dependencies: ApiServerDependencies): Bun.Server
       });
     },
   });
+
+  realtimeHub?.attachServer(server);
+
+  return server;
 }

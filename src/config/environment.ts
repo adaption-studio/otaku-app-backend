@@ -37,11 +37,14 @@ export interface EnvironmentVariablesInput {
   readonly SOLANA_WEBHOOK_SECRET?: string | undefined;
   readonly JUPITER_API_BASE_URL?: string | undefined;
   readonly JUPITER_API_KEY?: string | undefined;
+  readonly JUPITER_REFERRAL_ACCOUNT?: string | undefined;
+  readonly JUPITER_REFERRAL_FEE_BPS?: string | undefined;
   readonly COINGECKO_API_BASE_URL?: string | undefined;
   readonly COINGECKO_API_KEY?: string | undefined;
   readonly COINGECKO_WEBHOOK_SECRET?: string | undefined;
   readonly PHOENIX_API_BASE_URL?: string | undefined;
   readonly PHOENIX_WS_URL?: string | undefined;
+  readonly PHOENIX_BUILDER_CODE?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -73,12 +76,43 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     SOLANA_WEBHOOK_SECRET: Bun.env["SOLANA_WEBHOOK_SECRET"],
     JUPITER_API_BASE_URL: Bun.env["JUPITER_API_BASE_URL"],
     JUPITER_API_KEY: Bun.env["JUPITER_API_KEY"],
+    JUPITER_REFERRAL_ACCOUNT: Bun.env["JUPITER_REFERRAL_ACCOUNT"],
+    JUPITER_REFERRAL_FEE_BPS: Bun.env["JUPITER_REFERRAL_FEE_BPS"],
     COINGECKO_API_BASE_URL: Bun.env["COINGECKO_API_BASE_URL"],
     COINGECKO_API_KEY: Bun.env["COINGECKO_API_KEY"],
     COINGECKO_WEBHOOK_SECRET: Bun.env["COINGECKO_WEBHOOK_SECRET"],
     PHOENIX_API_BASE_URL: Bun.env["PHOENIX_API_BASE_URL"],
     PHOENIX_WS_URL: Bun.env["PHOENIX_WS_URL"],
+    PHOENIX_BUILDER_CODE: Bun.env["PHOENIX_BUILDER_CODE"],
   });
+}
+
+export interface S3StorageConfig {
+  readonly endpoint: string;
+  readonly region: string;
+  readonly bucket: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly publicCdnUrl: string;
+}
+
+export interface SolanaRpcConfig {
+  readonly cluster: string;
+  readonly primaryUrl: string;
+  readonly fallbackUrl: string;
+}
+
+export interface JupiterConfig {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly referralAccount: string;
+  readonly referralFeeBps: number;
+}
+
+export interface PhoenixConfig {
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly builderCode: string;
 }
 
 export interface AppConfig {
@@ -94,6 +128,10 @@ export interface AppConfig {
   readonly databaseMaxConnections: number;
   readonly redisCacheUrl: string;
   readonly redisQueueUrl: string;
+  readonly s3: S3StorageConfig;
+  readonly solanaRpc: SolanaRpcConfig;
+  readonly jupiter: JupiterConfig;
+  readonly phoenix: PhoenixConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -122,6 +160,22 @@ const rawEnvSchema = z.object({
   REDIS_URL: z.string().optional(),
   REDIS_CACHE_URL: z.string().optional(),
   REDIS_QUEUE_URL: z.string().optional(),
+  S3_ENDPOINT: z.url().default("http://localhost:3900"),
+  S3_REGION: z.string().trim().min(1).default("auto"),
+  S3_BUCKET: z.string().trim().min(1).default("user-avatar"),
+  S3_ACCESS_KEY_ID: z.string().default("change_me_s3_access_key"),
+  S3_SECRET_ACCESS_KEY: z.string().default("change_me_s3_secret_key"),
+  S3_PUBLIC_CDN_URL: z.url().default("http://localhost:3900/user-avatar"),
+  SOLANA_CLUSTER: z.string().trim().min(1).default("mainnet-beta"),
+  SOLANA_RPC_PRIMARY_URL: z.url().default("https://api.mainnet-beta.solana.com"),
+  SOLANA_RPC_FALLBACK_URL: z.url().default("https://api.mainnet-beta.solana.com"),
+  JUPITER_API_BASE_URL: z.url().default("https://api.jup.ag"),
+  JUPITER_API_KEY: z.string().default(""),
+  JUPITER_REFERRAL_ACCOUNT: z.string().default(""),
+  JUPITER_REFERRAL_FEE_BPS: z.coerce.number().int().min(0).max(250).default(50),
+  PHOENIX_API_BASE_URL: z.url().default("https://perp-api.phoenix.trade"),
+  PHOENIX_WS_URL: z.url().default("wss://perp-api.phoenix.trade/v1/ws"),
+  PHOENIX_BUILDER_CODE: z.string().default(""),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -188,6 +242,8 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     data.RPC_TOKEN_SECRET,
     data.SOLANA_WEBHOOK_SECRET,
     data.COINGECKO_WEBHOOK_SECRET,
+    data.S3_ACCESS_KEY_ID,
+    data.S3_SECRET_ACCESS_KEY,
   ];
 
   if (data.APP_ENV === "production" && hasPlaceholderSecret(criticalSecrets)) {
@@ -214,6 +270,30 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     databaseMaxConnections: data.DATABASE_MAX_CONNECTIONS,
     redisCacheUrl: resolveRedisUrl(data.REDIS_CACHE_URL, data.REDIS_URL),
     redisQueueUrl: resolveRedisUrl(data.REDIS_QUEUE_URL, data.REDIS_URL),
+    s3: {
+      endpoint: data.S3_ENDPOINT.replace(/\/+$/u, ""),
+      region: data.S3_REGION,
+      bucket: data.S3_BUCKET,
+      accessKeyId: data.S3_ACCESS_KEY_ID,
+      secretAccessKey: data.S3_SECRET_ACCESS_KEY,
+      publicCdnUrl: data.S3_PUBLIC_CDN_URL.replace(/\/+$/u, ""),
+    },
+    solanaRpc: {
+      cluster: data.SOLANA_CLUSTER,
+      primaryUrl: data.SOLANA_RPC_PRIMARY_URL,
+      fallbackUrl: data.SOLANA_RPC_FALLBACK_URL,
+    },
+    jupiter: {
+      baseUrl: data.JUPITER_API_BASE_URL.replace(/\/+$/u, ""),
+      apiKey: data.JUPITER_API_KEY.trim(),
+      referralAccount: data.JUPITER_REFERRAL_ACCOUNT.trim(),
+      referralFeeBps: data.JUPITER_REFERRAL_FEE_BPS,
+    },
+    phoenix: {
+      baseUrl: data.PHOENIX_API_BASE_URL.replace(/\/+$/u, ""),
+      wsUrl: data.PHOENIX_WS_URL,
+      builderCode: data.PHOENIX_BUILDER_CODE.trim(),
+    },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,
     jwtAudience: data.JWT_AUDIENCE,

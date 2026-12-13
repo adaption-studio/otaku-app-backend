@@ -14,6 +14,7 @@ import type { SecurityHeaderPolicy } from "@/security/securityHeaders.ts";
 import { createAppErrorResponse, createSecuredJsonResponse } from "@/transport/http/envelope.ts";
 import {
   authenticateBearerRequest,
+  type ClientIpResolverServer,
   enforceRateLimit,
   hashRequestPayload,
   parseJsonBody,
@@ -66,7 +67,7 @@ function serializeAuthSession(session: EstablishedAuthSession, requestId: string
 export function buildAuthRoutes(deps: AuthRoutesDependencies) {
   return {
     "/api/v1/auth/challenge": {
-      POST: async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);
 
         const clientIp = resolveClientIp({
@@ -131,7 +132,7 @@ export function buildAuthRoutes(deps: AuthRoutesDependencies) {
     },
 
     "/api/v1/wallet/register": {
-      POST: async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);
 
         const clientIp = resolveClientIp({
@@ -172,7 +173,7 @@ export function buildAuthRoutes(deps: AuthRoutesDependencies) {
     },
 
     "/api/v1/auth/verify": {
-      POST: async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);
 
         const clientIp = resolveClientIp({
@@ -213,7 +214,7 @@ export function buildAuthRoutes(deps: AuthRoutesDependencies) {
     },
 
     "/api/v1/auth/refresh": {
-      POST: async (request: Request, server: Bun.Server<undefined>): Promise<Response> => {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);
 
         const clientIp = resolveClientIp({

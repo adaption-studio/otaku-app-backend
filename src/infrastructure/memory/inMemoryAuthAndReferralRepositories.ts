@@ -10,6 +10,14 @@ import type {
   WalletSummary,
 } from "@/domain/auth/ports.ts";
 import type {
+  GamificationRankRecord,
+  GamificationStatsRecord,
+  LeaderboardEntryRecord,
+  ProfileUpdatePatch,
+  UserProfileRecord,
+  UserProfileRepository,
+} from "@/domain/profile/ports.ts";
+import type {
   ApplyReferralCommand,
   ApplyReferralOutcome,
   ReferralRepository,
@@ -97,8 +105,20 @@ interface MemoryAttributionRecord {
   readonly referralCode: string;
 }
 
-export class InMemoryWalletAndReferralStore implements AuthWalletRepository, ReferralRepository {
+interface MemoryProfilePreferences {
+  language: string;
+  currency: string;
+  transactionAlerts: boolean;
+  marketAlerts: boolean;
+  securityAlerts: boolean;
+  updatedAtIso: string;
+}
+
+export class InMemoryWalletAndReferralStore
+  implements AuthWalletRepository, ReferralRepository, UserProfileRepository
+{
   readonly #walletsById = new Map<string, WalletSummary>();
+  readonly #profilePrefsByWallet = new Map<string, MemoryProfilePreferences>();
   readonly #walletIdByPubkey = new Map<string, string>();
   readonly #sessionsByHash = new Map<string, MemorySessionRecord>();
   readonly #attributionsByReferred = new Map<string, MemoryAttributionRecord>();
@@ -397,5 +417,217 @@ export class InMemoryWalletAndReferralStore implements AuthWalletRepository, Ref
       earnedPoints: this.#referralPointsByWallet.get(walletId) ?? 0,
       referredBy,
     });
+  }
+
+  #getOrDefaultPrefs(walletId: string): MemoryProfilePreferences {
+    const existing = this.#profilePrefsByWallet.get(walletId);
+
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const defaults: MemoryProfilePreferences = {
+      language: "en",
+      currency: "USD",
+      transactionAlerts: true,
+      marketAlerts: true,
+      securityAlerts: true,
+      updatedAtIso: new Date().toISOString(),
+    };
+
+    this.#profilePrefsByWallet.set(walletId, defaults);
+
+    return defaults;
+  }
+
+  async findProfileByWalletId(walletId: string): Promise<Option<UserProfileRecord>> {
+    const wallet = this.#walletsById.get(walletId);
+
+    if (wallet === undefined) {
+      return none();
+    }
+
+    const prefs = this.#getOrDefaultPrefs(walletId);
+
+    return some({
+      walletId: wallet.id,
+      publicKey: wallet.publicKey,
+      username: wallet.username,
+      displayName: wallet.displayName,
+      avatarUrl: wallet.avatarUrl,
+      language: prefs.language,
+      currency: prefs.currency,
+      transactionAlerts: prefs.transactionAlerts,
+      marketAlerts: prefs.marketAlerts,
+      securityAlerts: prefs.securityAlerts,
+      updatedAtIso: prefs.updatedAtIso,
+    });
+  }
+
+  async isUsernameAvailable(username: string, excludeWalletId?: string): Promise<boolean> {
+    const targetLower = username.toLowerCase();
+
+    for (const wallet of this.#walletsById.values()) {
+      if (wallet.id !== excludeWalletId && wallet.username.toLowerCase() === targetLower) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  async updateProfile(patch: ProfileUpdatePatch): Promise<Result<UserProfileRecord, AppError>> {
+    const wallet = this.#walletsById.get(patch.walletId);
+
+    if (wallet === undefined) {
+      return err(AppError.notFound("Wallet profile not found."));
+    }
+
+    if (
+      patch.username !== undefined &&
+      !(await this.isUsernameAvailable(patch.username, patch.walletId))
+    ) {
+      return err(AppError.conflict("Username is already taken."));
+    }
+
+    const nextWallet: WalletSummary = {
+      ...wallet,
+      username: patch.username ?? wallet.username,
+      displayName: patch.displayName ?? wallet.displayName,
+    };
+
+    this.#walletsById.set(patch.walletId, nextWallet);
+
+    const prefs = this.#getOrDefaultPrefs(patch.walletId);
+
+    const updatedPrefs: MemoryProfilePreferences = {
+      language: patch.language ?? prefs.language,
+      currency: patch.currency ?? prefs.currency,
+      transactionAlerts: patch.transactionAlerts ?? prefs.transactionAlerts,
+      marketAlerts: patch.marketAlerts ?? prefs.marketAlerts,
+      securityAlerts: patch.securityAlerts ?? prefs.securityAlerts,
+      updatedAtIso: new Date().toISOString(),
+    };
+
+    this.#profilePrefsByWallet.set(patch.walletId, updatedPrefs);
+
+    return ok({
+      walletId: nextWallet.id,
+      publicKey: nextWallet.publicKey,
+      username: nextWallet.username,
+      displayName: nextWallet.displayName,
+      avatarUrl: nextWallet.avatarUrl,
+      language: updatedPrefs.language,
+      currency: updatedPrefs.currency,
+      transactionAlerts: updatedPrefs.transactionAlerts,
+      marketAlerts: updatedPrefs.marketAlerts,
+      securityAlerts: updatedPrefs.securityAlerts,
+      updatedAtIso: updatedPrefs.updatedAtIso,
+    });
+  }
+
+  async updateAvatarUrl(
+    walletId: string,
+    avatarUrl: string,
+  ): Promise<Result<UserProfileRecord, AppError>> {
+    const wallet = this.#walletsById.get(walletId);
+
+    if (wallet === undefined) {
+      return err(AppError.notFound("Wallet profile not found."));
+    }
+
+    this.#walletsById.set(walletId, { ...wallet, avatarUrl: some(avatarUrl) });
+    const prefs = this.#getOrDefaultPrefs(walletId);
+    prefs.updatedAtIso = new Date().toISOString();
+
+    const refreshed = await this.findProfileByWalletId(walletId);
+
+    if (!refreshed.present) {
+      return err(AppError.notFound("Wallet profile not found."));
+    }
+
+    return ok(refreshed.value);
+  }
+
+  #sortedPointRankings(): readonly { readonly wallet: WalletSummary; readonly points: number }[] {
+    const entries: { readonly wallet: WalletSummary; readonly points: number }[] = [];
+
+    for (const wallet of this.#walletsById.values()) {
+      entries.push({
+        wallet,
+        points: this.#referralPointsByWallet.get(wallet.id) ?? 0,
+      });
+    }
+
+    entries.sort((left, right) => {
+      if (right.points !== left.points) {
+        return right.points - left.points;
+      }
+
+      return left.wallet.id.localeCompare(right.wallet.id);
+    });
+
+    return entries;
+  }
+
+  async getGamificationStats(walletId: string): Promise<Option<GamificationStatsRecord>> {
+    const rankings = this.#sortedPointRankings();
+    const index = rankings.findIndex((entry) => entry.wallet.id === walletId);
+
+    if (index === -1) {
+      return none();
+    }
+
+    const target = rankings[index];
+
+    if (target === undefined) {
+      return none();
+    }
+
+    return some({
+      totalPoints: target.points,
+      totalTransactions: 0,
+      rank: index + 1,
+      tier: target.points >= 500 ? "explorer" : "newcomer",
+      transactionBreakdown: {},
+      lastUpdatedMs: Date.now(),
+    });
+  }
+
+  async getGamificationRank(walletId: string): Promise<Option<GamificationRankRecord>> {
+    const rankings = this.#sortedPointRankings();
+    const index = rankings.findIndex((entry) => entry.wallet.id === walletId);
+
+    if (index === -1) {
+      return none();
+    }
+
+    return some({
+      rank: index + 1,
+      totalUsers: rankings.length,
+    });
+  }
+
+  async getLeaderboard(limit: number): Promise<readonly LeaderboardEntryRecord[]> {
+    const rankings = this.#sortedPointRankings().slice(0, limit);
+    const result: LeaderboardEntryRecord[] = [];
+
+    for (let index = 0; index < rankings.length; index += 1) {
+      const entry = rankings[index];
+
+      if (entry === undefined) {
+        continue;
+      }
+
+      result.push({
+        rank: index + 1,
+        username: entry.wallet.username,
+        avatarUrl: entry.wallet.avatarUrl,
+        totalPoints: entry.points,
+        tier: entry.points >= 500 ? "explorer" : "newcomer",
+      });
+    }
+
+    return result;
   }
 }

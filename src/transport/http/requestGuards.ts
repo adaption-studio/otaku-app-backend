@@ -24,9 +24,13 @@ const SAFE_IDEMPOTENCY_KEY_PATTERN = /^[\w.:-]{8,128}$/u;
 
 const SAFE_IP_ADDRESS_PATTERN = /^[\da-fA-F.:]{3,45}$/u;
 
+export interface ClientIpResolverServer {
+  requestIP(request: Request): { readonly address: string } | null;
+}
+
 export interface ClientIpResolutionContext {
   readonly request: Request;
-  readonly server: Bun.Server<undefined>;
+  readonly server: ClientIpResolverServer;
   readonly trustProxyHeaders: boolean;
 }
 
@@ -50,7 +54,7 @@ export function resolveClientIp(context: ClientIpResolutionContext): string {
   return socketAddress === null ? "local" : socketAddress.address;
 }
 
-async function readBoundedUtf8Body(
+export async function readBoundedUtf8Body(
   request: Request,
   maxBytes: number,
 ): Promise<Result<string, AppError>> {
