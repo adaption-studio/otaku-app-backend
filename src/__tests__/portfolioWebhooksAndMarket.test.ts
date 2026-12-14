@@ -1017,7 +1017,7 @@ describe("Helius Webhooks, Shared CoinGecko Pro Portfolio & NFTs, History, .sol 
 
       const joinedLogs = harness.logLines.join("\n");
 
-      expect(joinedLogs).toContain("coingecko.sol_price_http_error");
+      expect(joinedLogs).toContain("coingecko.core_price_http_error");
       expect(joinedLogs).toContain("coingecko.token_price_http_error");
       expect(joinedLogs).toContain("portfolio.shared_prices_upstream_degraded");
       expect(joinedLogs).not.toContain("CG-test-pro-key");

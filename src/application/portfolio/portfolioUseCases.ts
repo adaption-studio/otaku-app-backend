@@ -97,8 +97,7 @@ const DEFAULT_PORTFOLIO_TOKENS: readonly RawFungibleHolding[] = [
     mintAddress: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
     name: "Tether USD",
     symbol: "USDT",
-    iconUrl:
-      "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB/logo.png",
+    iconUrl: "https://coin-images.coingecko.com/coins/images/325/large/Tether.png",
     decimals: 6,
     balance: 0,
     fallbackUnitPriceUsd: 1,

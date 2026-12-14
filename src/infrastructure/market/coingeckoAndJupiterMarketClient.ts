@@ -199,6 +199,12 @@ function mapJupiterTokenToMarketItem(token: z.infer<typeof jupiterTokenV2Schema>
   };
 }
 
+const CORE_MINT_TO_COINGECKO_ID = new Map<string, string>([
+  [WRAPPED_SOL_MINT, "solana"],
+  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "usd-coin"],
+  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "tether"],
+]);
+
 export class CoinGeckoAndJupiterMarketClient
   implements TokenPriceGateway, NftCollectionMetadataGateway, MarketDiscoveryGateway
 {
@@ -318,30 +324,30 @@ export class CoinGeckoAndJupiterMarketClient
     }
 
     const canonicalByLower = new Map<string, string>();
-    const nonNativeMints: string[] = [];
-    let needsNativeSol = false;
+    const coreMints: string[] = [];
+    const nonCoreMints: string[] = [];
     let upstreamFailures = 0;
 
     for (const mint of mintAddresses) {
       canonicalByLower.set(mint.toLowerCase(), mint);
 
-      if (mint === WRAPPED_SOL_MINT) {
-        needsNativeSol = true;
+      if (CORE_MINT_TO_COINGECKO_ID.has(mint)) {
+        coreMints.push(mint);
       } else {
-        nonNativeMints.push(mint);
+        nonCoreMints.push(mint);
       }
     }
 
-    if (needsNativeSol) {
-      const okNative = await this.#fetchNativeSolPriceFromCoinGecko(result);
+    if (coreMints.length > 0) {
+      const okCore = await this.#fetchCoreTokenPricesFromCoinGecko(coreMints, result);
 
-      if (!okNative) {
+      if (!okCore) {
         upstreamFailures += 1;
       }
     }
 
-    for (let offset = 0; offset < nonNativeMints.length; offset += SIMPLE_TOKEN_PRICE_CHUNK_SIZE) {
-      const slice = nonNativeMints.slice(offset, offset + SIMPLE_TOKEN_PRICE_CHUNK_SIZE);
+    for (let offset = 0; offset < nonCoreMints.length; offset += SIMPLE_TOKEN_PRICE_CHUNK_SIZE) {
+      const slice = nonCoreMints.slice(offset, offset + SIMPLE_TOKEN_PRICE_CHUNK_SIZE);
       const okBatch = await this.#fetchSimpleSolanaTokenPrices(slice, canonicalByLower, result);
 
       if (!okBatch) {
@@ -587,12 +593,27 @@ export class CoinGeckoAndJupiterMarketClient
     return ok((gainers.length > 0 ? gainers : candidates.value).slice(0, limit));
   }
 
-  async #fetchNativeSolPriceFromCoinGecko(
+  async #fetchCoreTokenPricesFromCoinGecko(
+    coreMints: readonly string[],
     target: Map<string, SharedTokenMarketPrice>,
   ): Promise<boolean> {
+    const requestedIds: string[] = [];
+
+    for (const mint of coreMints) {
+      const cgId = CORE_MINT_TO_COINGECKO_ID.get(mint);
+
+      if (cgId !== undefined) {
+        requestedIds.push(cgId);
+      }
+    }
+
+    if (requestedIds.length === 0) {
+      return true;
+    }
+
     const url = this.#resolveCoinGeckoUrl("simple/price");
 
-    url.searchParams.set("ids", "solana");
+    url.searchParams.set("ids", requestedIds.join(","));
     url.searchParams.set("vs_currencies", "usd");
     url.searchParams.set("include_24hr_change", "true");
     url.searchParams.set("include_market_cap", "true");
@@ -606,9 +627,9 @@ export class CoinGeckoAndJupiterMarketClient
 
       if (!response.ok) {
         this.#logger.warn({
-          event: "coingecko.sol_price_http_error",
+          event: "coingecko.core_price_http_error",
           statusCode: response.status,
-          detail: "CoinGecko /simple/price?ids=solana returned non-OK status; falling back to onchain.",
+          detail: `ids=${requestedIds.join(",")} falling_back_to_onchain`,
         });
 
         return false;
@@ -618,28 +639,31 @@ export class CoinGeckoAndJupiterMarketClient
 
       if (!parsed.success) {
         this.#logger.warn({
-          event: "coingecko.sol_price_schema_mismatch",
+          event: "coingecko.core_price_schema_mismatch",
           detail: parsed.error.issues.map((issue) => issue.message).join("; "),
         });
 
         return false;
       }
 
-      const sol = parsed.data["solana"];
+      for (const mint of coreMints) {
+        const cgId = CORE_MINT_TO_COINGECKO_ID.get(mint);
+        const entry = cgId === undefined ? undefined : parsed.data[cgId];
 
-      if (sol?.usd !== undefined && sol.usd > 0) {
-        target.set(WRAPPED_SOL_MINT, {
-          mintAddress: WRAPPED_SOL_MINT,
-          priceUsd: sol.usd,
-          priceChange24hPct: sol.usd_24h_change ?? 0,
-          marketCapUsd: sol.usd_market_cap ?? 0,
-        });
+        if (entry?.usd !== undefined && entry.usd > 0) {
+          target.set(mint, {
+            mintAddress: mint,
+            priceUsd: entry.usd,
+            priceChange24hPct: entry.usd_24h_change ?? 0,
+            marketCapUsd: entry.usd_market_cap ?? 0,
+          });
+        }
       }
 
       return true;
     } catch (error) {
       this.#logger.warn({
-        event: "coingecko.sol_price_network_error",
+        event: "coingecko.core_price_network_error",
         detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
       });
 
