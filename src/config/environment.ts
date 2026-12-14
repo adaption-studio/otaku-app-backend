@@ -337,6 +337,10 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
   }
 
   const publicUrl = new URL(data.PUBLIC_BASE_URL);
+  const allowedOrigins = new Set<string>(parseOriginAllowlist(data.CORS_ALLOWED_ORIGINS));
+
+  // Same-origin WebSocket upgrades (e.g. React Native sending Origin = PUBLIC_BASE_URL) are never CSWSH.
+  allowedOrigins.add(publicUrl.origin);
 
   return ok({
     appEnv: data.APP_ENV,
@@ -345,7 +349,7 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     publicBaseUrl: data.PUBLIC_BASE_URL,
     siwsDomain: publicUrl.host,
     trustProxyHeaders: data.TRUST_PROXY_HEADERS,
-    corsAllowedOrigins: parseOriginAllowlist(data.CORS_ALLOWED_ORIGINS),
+    corsAllowedOrigins: allowedOrigins,
     maxRequestBodyBytes: 2 * 1024 * 1024,
     databaseUrl: data.DATABASE_URL,
     databaseMaxConnections: data.DATABASE_MAX_CONNECTIONS,

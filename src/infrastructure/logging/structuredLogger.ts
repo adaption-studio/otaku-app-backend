@@ -19,6 +19,7 @@ interface SerializedLogRecord {
   timestamp: string;
   level: LogLevel;
   event: string;
+  message: string;
   requestId?: string;
   statusCode?: number;
   durationMs?: number;
@@ -58,10 +59,13 @@ export class StructuredJsonLogger implements Logger {
   }
 
   #write(entry: LogEntry): void {
+    const redactedDetail = entry.detail !== undefined ? redactSensitiveText(entry.detail) : undefined;
+
     const record: SerializedLogRecord = {
       timestamp: new Date().toISOString(),
       level: entry.level,
       event: entry.event,
+      message: redactedDetail !== undefined ? `${entry.event}: ${redactedDetail}` : entry.event,
     };
 
     if (entry.requestId !== undefined) {
@@ -76,8 +80,8 @@ export class StructuredJsonLogger implements Logger {
       record.durationMs = entry.durationMs;
     }
 
-    if (entry.detail !== undefined) {
-      record.detail = redactSensitiveText(entry.detail);
+    if (redactedDetail !== undefined) {
+      record.detail = redactedDetail;
     }
 
     this.#sink(JSON.stringify(record));
