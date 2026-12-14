@@ -665,7 +665,7 @@ describe("Helius Webhooks, Shared CoinGecko Pro Portfolio & NFTs, History, .sol 
 
       await harness.webhookSync.syncNow();
 
-      const updateCall = harness.webhookCalls.find(
+      const updateCall = harness.webhookCalls.findLast(
         (call) => call.method === "PUT" && call.path === "/v0/webhooks/wh_helius_shard_0",
       );
 

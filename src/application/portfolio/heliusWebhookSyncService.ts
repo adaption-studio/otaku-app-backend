@@ -28,7 +28,7 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
   readonly #logger: Logger;
   readonly #debounceMs: number;
   #debounceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
-  #syncInProgress = false;
+  #activeSyncPromise: Promise<void> | undefined = undefined;
   #resyncRequested = false;
 
   constructor(deps: HeliusWebhookSyncDependencies) {
@@ -76,14 +76,28 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
       return;
     }
 
-    if (this.#syncInProgress) {
+    if (this.#activeSyncPromise !== undefined) {
       this.#resyncRequested = true;
+      await this.#activeSyncPromise;
 
       return;
     }
 
-    this.#syncInProgress = true;
+    this.#activeSyncPromise = this.#executeSyncLoop().finally(() => {
+      this.#activeSyncPromise = undefined;
+    });
 
+    await this.#activeSyncPromise;
+  }
+
+  async #executeSyncLoop(): Promise<void> {
+    do {
+      this.#resyncRequested = false;
+      await this.#runSingleSyncPass();
+    } while (this.#resyncRequested);
+  }
+
+  async #runSingleSyncPass(): Promise<void> {
     try {
       const allAddresses = await this.#registry.listAllWalletPublicKeys();
       const existingShards = await this.#registry.listWebhookShards();
@@ -158,13 +172,6 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
         event: "helius.webhook_sync_fault",
         detail: error instanceof Error ? error.message : "unknown_sync_fault",
       });
-    } finally {
-      this.#syncInProgress = false;
-
-      if (this.#resyncRequested) {
-        this.#resyncRequested = false;
-        this.scheduleSync();
-      }
     }
   }
 }

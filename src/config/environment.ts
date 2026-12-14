@@ -48,6 +48,10 @@ export interface EnvironmentVariablesInput {
   readonly PHOENIX_BUILDER_CODE?: string | undefined;
   readonly EXPO_PUSH_API_URL?: string | undefined;
   readonly EXPO_ACCESS_TOKEN?: string | undefined;
+  readonly AZURE_AI_ENDPOINT?: string | undefined;
+  readonly AZURE_AI_API_KEY?: string | undefined;
+  readonly AI_MODEL_ID?: string | undefined;
+  readonly AI_CHAT_MAX_STEPS?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -90,6 +94,10 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     PHOENIX_BUILDER_CODE: Bun.env["PHOENIX_BUILDER_CODE"],
     EXPO_PUSH_API_URL: Bun.env["EXPO_PUSH_API_URL"],
     EXPO_ACCESS_TOKEN: Bun.env["EXPO_ACCESS_TOKEN"],
+    AZURE_AI_ENDPOINT: Bun.env["AZURE_AI_ENDPOINT"],
+    AZURE_AI_API_KEY: Bun.env["AZURE_AI_API_KEY"],
+    AI_MODEL_ID: Bun.env["AI_MODEL_ID"],
+    AI_CHAT_MAX_STEPS: Bun.env["AI_CHAT_MAX_STEPS"],
   });
 }
 
@@ -139,6 +147,13 @@ export interface ExpoPushConfig {
   readonly accessToken: string;
 }
 
+export interface AzureAiConfig {
+  readonly endpoint: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly maxSteps: number;
+}
+
 export interface AppConfig {
   readonly appEnv: RuntimeEnvironment;
   readonly port: number;
@@ -159,6 +174,7 @@ export interface AppConfig {
   readonly coingecko: CoingeckoConfig;
   readonly phoenix: PhoenixConfig;
   readonly expoPush: ExpoPushConfig;
+  readonly ai: AzureAiConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -208,6 +224,10 @@ const rawEnvSchema = z.object({
   PHOENIX_BUILDER_CODE: z.string().default(""),
   EXPO_PUSH_API_URL: z.url().default("https://exp.host/--/api/v2/push/send"),
   EXPO_ACCESS_TOKEN: z.string().default(""),
+  AZURE_AI_ENDPOINT: z.url().default("https://change-me.services.ai.azure.com/openai/v1"),
+  AZURE_AI_API_KEY: z.string().default(""),
+  AI_MODEL_ID: z.string().trim().min(1).default("deepseek-v4-pro"),
+  AI_CHAT_MAX_STEPS: z.coerce.number().int().min(1).max(10).default(5),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -368,6 +388,12 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     expoPush: {
       apiUrl: data.EXPO_PUSH_API_URL,
       accessToken: data.EXPO_ACCESS_TOKEN.trim(),
+    },
+    ai: {
+      endpoint: data.AZURE_AI_ENDPOINT.replace(/\/+$/u, ""),
+      apiKey: data.AZURE_AI_API_KEY.trim(),
+      modelId: data.AI_MODEL_ID,
+      maxSteps: data.AI_CHAT_MAX_STEPS,
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,

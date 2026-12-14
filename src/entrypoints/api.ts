@@ -1,3 +1,4 @@
+import { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
@@ -13,6 +14,8 @@ import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
+import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
@@ -20,6 +23,10 @@ import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingec
 import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { PhoenixWebSocketRelay } from "@/infrastructure/phoenix/phoenixWsRelay.ts";
 import { createSqlClient, PostgresHealthProbe } from "@/infrastructure/postgres/createSqlClient.ts";
+import {
+  PostgresAiMemoryRepository,
+  PostgresChatHistoryRepository,
+} from "@/infrastructure/postgres/postgresAiRepositories.ts";
 import { PostgresAuthWalletRepository } from "@/infrastructure/postgres/postgresAuthWalletRepository.ts";
 import {
   PostgresDappVisitRepository,
@@ -233,6 +240,23 @@ function bootApi(): void {
     profileRepository,
   });
 
+  const aiChatService = new AiChatApplicationService({
+    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+    maxSteps: config.ai.maxSteps,
+    chatRepository: new PostgresChatHistoryRepository(sql),
+    memoryRepository: new PostgresAiMemoryRepository(sql),
+    portfolioService,
+    marketService,
+    tokenIntelligence: new CoinGeckoHeliusTokenIntelligenceClient(
+      config.coingecko,
+      config.jupiter,
+      solanaRpcUpstream,
+      logger,
+    ),
+    clock,
+    logger,
+  });
+
   const swapService = new SwapApplicationService({
     jupiterGateway: new HttpJupiterSwapGateway(config.jupiter),
     transactionBroadcaster: rpcProxyService,
@@ -270,6 +294,7 @@ function bootApi(): void {
       marketService,
       dappService,
       pushService,
+      aiChatService,
       rpcProxyService,
       rpcTokenService,
       swapService,

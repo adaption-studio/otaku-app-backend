@@ -1,0 +1,388 @@
+import { Output, stepCountIs, streamText, type ModelMessage, type UserContent } from "ai";
+
+import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
+import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import type {
+  AiLanguageModelProvider,
+  AiMemoryRepository,
+  ChatHistoryPage,
+  ChatHistoryRepository,
+  ChatSessionRecord,
+  ChatSessionsPage,
+  SyncChatMessageInput,
+  SyncedChatMessageOutcome,
+  TokenIntelligenceGateway,
+} from "@/domain/ai/ports.ts";
+import {
+  incomingChatPartSchema,
+  otakuAgentResponseSchema,
+  type IncomingChatMessage,
+} from "@/domain/ai/schemas.ts";
+import type { Clock } from "@/domain/shared/ports.ts";
+import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
+import { AppError } from "@/shared/errors.ts";
+import type { JsonObject, JsonValue } from "@/shared/json.ts";
+import { err, ok, type Result } from "@/shared/result.ts";
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+const SAFE_MEMORY_KEY_PATTERN = /^[\w.:-]{1,120}$/u;
+
+export interface AiChatServiceDependencies {
+  readonly modelProvider: AiLanguageModelProvider;
+  readonly maxSteps: number;
+  readonly chatRepository: ChatHistoryRepository;
+  readonly memoryRepository: AiMemoryRepository;
+  readonly portfolioService: PortfolioApplicationService;
+  readonly marketService: MarketDiscoveryApplicationService;
+  readonly tokenIntelligence: TokenIntelligenceGateway;
+  readonly clock: Clock;
+  readonly logger: Logger;
+}
+
+function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): string {
+  const memoryEntries = Object.entries(savedMemory);
+
+  const memoryBlock =
+    memoryEntries.length > 0
+      ? `\n\nSaved User Memory:\n${JSON.stringify(savedMemory).slice(0, 2_000)}`
+      : "";
+
+  return [
+    "You are Otaku Sensei, the non-custodial Solana AI assistant built into the Otaku Seeker mobile wallet.",
+    `Authenticated user wallet public key: ${publicKey}.`,
+    "Security Rules:",
+    "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
+    "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter, SNS) for live prices, token audits, wallet balances, and transaction history instead of guessing.",
+    "- Output Rules: Respond strictly in the structured JSON schema:",
+    "  * Use type='token_info' with the populated token object when giving a deep dive on a single token.",
+    "  * Use type='token_list' with the populated tokens array when presenting discovery lists or search results.",
+    "  * Use type='chat' (token=null, tokens=null) for general answers, wallet analysis, or explanations.",
+    "  * Always put your concise, helpful user-facing markdown response inside the 'content' field.",
+    memoryBlock,
+  ].join("\n");
+}
+
+function extractMessageText(message: IncomingChatMessage): string {
+  if (message.parts !== undefined && message.parts.length > 0) {
+    const chunks: string[] = [];
+
+    for (const rawPart of message.parts) {
+      const parsed = incomingChatPartSchema.safeParse(rawPart);
+
+      if (parsed.success && parsed.data.type === "text") {
+        chunks.push(parsed.data.text);
+      }
+    }
+
+    if (chunks.length > 0) {
+      return chunks.join("");
+    }
+  }
+
+  return message.content ?? "";
+}
+
+function convertIncomingToModelMessages(messages: readonly IncomingChatMessage[]): ModelMessage[] {
+  const modelMessages: ModelMessage[] = [];
+
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    const msg = messages[idx];
+
+    if (msg === undefined) {
+      continue;
+    }
+
+    const isLatestTurn = idx === messages.length - 1;
+
+    if (msg.role === "user" && isLatestTurn && msg.parts !== undefined && msg.parts.length > 0) {
+      const contentParts: Exclude<UserContent, string> = [];
+
+      for (const rawPart of msg.parts) {
+        const parsed = incomingChatPartSchema.safeParse(rawPart);
+
+        if (!parsed.success) {
+          continue;
+        }
+
+        if (parsed.data.type === "text") {
+          contentParts.push({ type: "text", text: parsed.data.text });
+        } else if (
+          parsed.data.mediaType.startsWith("image/") &&
+          (parsed.data.url.startsWith("data:image/") || parsed.data.url.startsWith("https://"))
+        ) {
+          contentParts.push({
+            type: "image",
+            image: parsed.data.url,
+            mediaType: parsed.data.mediaType,
+          });
+        }
+      }
+
+      if (contentParts.length > 0) {
+        modelMessages.push({ role: "user", content: contentParts });
+        continue;
+      }
+    }
+
+    const text = extractMessageText(msg).trim();
+
+    if (text.length === 0) {
+      continue;
+    }
+
+    if (msg.role === "assistant") {
+      modelMessages.push({ role: "assistant", content: text });
+    } else if (msg.role === "system") {
+      modelMessages.push({ role: "system", content: text });
+    } else {
+      modelMessages.push({ role: "user", content: text });
+    }
+  }
+
+  return modelMessages;
+}
+
+export class AiChatApplicationService {
+  readonly #modelProvider: AiLanguageModelProvider;
+  readonly #maxSteps: number;
+  readonly #chatRepository: ChatHistoryRepository;
+  readonly #memoryRepository: AiMemoryRepository;
+  readonly #portfolioService: PortfolioApplicationService;
+  readonly #marketService: MarketDiscoveryApplicationService;
+  readonly #tokenIntelligence: TokenIntelligenceGateway;
+  readonly #clock: Clock;
+  readonly #logger: Logger;
+
+  constructor(deps: AiChatServiceDependencies) {
+    this.#modelProvider = deps.modelProvider;
+    this.#maxSteps = deps.maxSteps;
+    this.#chatRepository = deps.chatRepository;
+    this.#memoryRepository = deps.memoryRepository;
+    this.#portfolioService = deps.portfolioService;
+    this.#marketService = deps.marketService;
+    this.#tokenIntelligence = deps.tokenIntelligence;
+    this.#clock = deps.clock;
+    this.#logger = deps.logger;
+  }
+
+  async streamChat(input: {
+    readonly walletId: string;
+    readonly publicKey: string;
+    readonly messages: readonly IncomingChatMessage[];
+    readonly requestId: string;
+  }): Promise<Result<Response, AppError>> {
+    const modelMessages = convertIncomingToModelMessages(input.messages);
+
+    if (modelMessages.length === 0) {
+      return err(AppError.validation("At least one non-empty chat message is required."));
+    }
+
+    const modelResult = await this.#modelProvider.resolveModel();
+
+    if (!modelResult.ok) {
+      return modelResult;
+    }
+
+    const savedMemory = await this.#memoryRepository.getAll(input.walletId);
+    const systemPrompt = buildOtakuSystemPrompt(input.publicKey, savedMemory);
+
+    const tools = createOtakuAiTools({
+      walletId: input.walletId,
+      publicKey: input.publicKey,
+      memoryRepository: this.#memoryRepository,
+      portfolioService: this.#portfolioService,
+      marketService: this.#marketService,
+      tokenIntelligence: this.#tokenIntelligence,
+      clock: this.#clock,
+      logger: this.#logger,
+    });
+
+    const startedAtMs = this.#clock.nowMs();
+
+    try {
+      const result = streamText({
+        model: modelResult.value,
+        system: systemPrompt,
+        messages: modelMessages,
+        tools,
+        stopWhen: stepCountIs(this.#maxSteps),
+        output: Output.object({
+          schema: otakuAgentResponseSchema,
+        }),
+        onFinish: ({ finishReason, steps }) => {
+          this.#logger.info({
+            event: "ai.chat_completed",
+            requestId: input.requestId,
+            durationMs: this.#clock.nowMs() - startedAtMs,
+            detail: `walletId=${input.walletId} finishReason=${finishReason} steps=${steps.length}`,
+          });
+        },
+        onError: ({ error }) => {
+          this.#logger.error({
+            event: "ai.chat_stream_error",
+            requestId: input.requestId,
+            detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+          });
+        },
+      });
+
+      return ok(result.toUIMessageStreamResponse());
+    } catch (error) {
+      this.#logger.error({
+        event: "ai.chat_init_failed",
+        requestId: input.requestId,
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("AI assistant failed to initialize response stream."));
+    }
+  }
+
+  async createChatSession(input: {
+    readonly walletId: string;
+    readonly title?: string | undefined;
+  }): Promise<ChatSessionRecord> {
+    const cleanTitle = (input.title?.trim() ?? "").slice(0, 120) || "New Chat";
+
+    return await this.#chatRepository.createSession({
+      id: Bun.randomUUIDv7(),
+      walletId: input.walletId,
+      title: cleanTitle,
+      now: this.#clock.nowDate(),
+    });
+  }
+
+  async listChatSessions(input: {
+    readonly walletId: string;
+    readonly limit: number;
+    readonly cursor?: string | undefined;
+  }): Promise<Result<ChatSessionsPage, AppError>> {
+    const boundedLimit = Math.max(1, Math.min(50, Math.trunc(input.limit)));
+    let beforeUpdatedAt: Date | undefined = undefined;
+
+    if (input.cursor !== undefined && input.cursor.trim().length > 0) {
+      const parsedDate = new Date(input.cursor.trim());
+
+      if (Number.isNaN(parsedDate.getTime())) {
+        return err(AppError.validation("Invalid chat pagination cursor."));
+      }
+
+      beforeUpdatedAt = parsedDate;
+    }
+
+    const page = await this.#chatRepository.listSessions({
+      walletId: input.walletId,
+      limit: boundedLimit,
+      beforeUpdatedAt,
+    });
+
+    return ok(page);
+  }
+
+  async getChatHistory(input: {
+    readonly walletId: string;
+    readonly chatId: string;
+    readonly limit: number;
+    readonly cursor?: string | undefined;
+  }): Promise<Result<ChatHistoryPage, AppError>> {
+    if (!UUID_PATTERN.test(input.chatId)) {
+      return err(AppError.validation("Invalid chat session id."));
+    }
+
+    const boundedLimit = Math.max(1, Math.min(100, Math.trunc(input.limit)));
+    let beforeCreatedAt: Date | undefined = undefined;
+
+    if (input.cursor !== undefined && input.cursor.trim().length > 0) {
+      const parsedDate = new Date(input.cursor.trim());
+
+      if (Number.isNaN(parsedDate.getTime())) {
+        return err(AppError.validation("Invalid message pagination cursor."));
+      }
+
+      beforeCreatedAt = parsedDate;
+    }
+
+    const page = await this.#chatRepository.getSessionHistory({
+      walletId: input.walletId,
+      chatId: input.chatId,
+      limit: boundedLimit,
+      beforeCreatedAt,
+    });
+
+    if (!page.present) {
+      return err(AppError.notFound("Chat session not found."));
+    }
+
+    return ok(page.value);
+  }
+
+  async syncChatMessages(input: {
+    readonly walletId: string;
+    readonly chatId: string;
+    readonly messages: readonly SyncChatMessageInput[];
+  }): Promise<Result<readonly SyncedChatMessageOutcome[], AppError>> {
+    if (!UUID_PATTERN.test(input.chatId)) {
+      return err(AppError.validation("Invalid chat session id."));
+    }
+
+    const synced = await this.#chatRepository.syncMessages({
+      walletId: input.walletId,
+      chatId: input.chatId,
+      messages: input.messages,
+      now: this.#clock.nowDate(),
+    });
+
+    if (!synced.present) {
+      return err(AppError.notFound("Chat session not found."));
+    }
+
+    return ok(synced.value);
+  }
+
+  async deleteChatSession(walletId: string, chatId: string): Promise<Result<true, AppError>> {
+    if (!UUID_PATTERN.test(chatId)) {
+      return err(AppError.validation("Invalid chat session id."));
+    }
+
+    const deleted = await this.#chatRepository.deleteSession(walletId, chatId);
+
+    if (!deleted) {
+      return err(AppError.notFound("Chat session not found."));
+    }
+
+    return ok(true);
+  }
+
+  async getMemory(walletId: string): Promise<JsonObject> {
+    return await this.#memoryRepository.getAll(walletId);
+  }
+
+  async putMemoryKey(input: {
+    readonly walletId: string;
+    readonly key: string;
+    readonly value: JsonValue;
+  }): Promise<Result<JsonObject, AppError>> {
+    const trimmed = input.key.trim();
+
+    if (!SAFE_MEMORY_KEY_PATTERN.test(trimmed)) {
+      return err(AppError.validation("Invalid AI memory key format."));
+    }
+
+    await this.#memoryRepository.setKey(input.walletId, trimmed, input.value, this.#clock.nowDate());
+
+    return ok(await this.#memoryRepository.getAll(input.walletId));
+  }
+
+  async clearMemory(walletId: string, key?: string): Promise<void> {
+    if (key !== undefined && key.trim().length > 0 && key.trim() !== "all") {
+      await this.#memoryRepository.deleteKey(walletId, key.trim());
+
+      return;
+    }
+
+    await this.#memoryRepository.clearAll(walletId);
+  }
+}

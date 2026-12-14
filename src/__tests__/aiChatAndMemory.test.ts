@@ -1,0 +1,582 @@
+import { describe, expect, test } from "bun:test";
+import { simulateReadableStream } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { z } from "zod";
+
+import { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
+import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
+import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
+import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
+import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
+import { parseEnvironment } from "@/config/environment.ts";
+import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
+import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
+import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
+import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import {
+  InMemoryAiMemoryRepository,
+  InMemoryChatHistoryRepository,
+} from "@/infrastructure/memory/inMemoryAiStores.ts";
+import {
+  InMemoryAccessTokenRevocationStore,
+  InMemoryChallengeNonceStore,
+  InMemoryWalletAndReferralStore,
+} from "@/infrastructure/memory/inMemoryAuthAndReferralRepositories.ts";
+import {
+  InMemoryIdempotencyStore,
+  InMemoryKeyValueCache,
+  InMemoryRateLimiter,
+  ManualClock,
+} from "@/infrastructure/memory/inMemoryStores.ts";
+import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
+import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
+import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
+import { encodeBase58 } from "@/security/base58.ts";
+import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
+import { JwtAccessService } from "@/security/jwtService.ts";
+import { CryptoTokenMaterialGenerator } from "@/security/tokenGenerator.ts";
+import { jsonValueSchema } from "@/shared/json.ts";
+import { ok } from "@/shared/result.ts";
+import { createApiServer } from "@/transport/http/createApiServer.ts";
+
+const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+
+const authSessionSchema = z.object({
+  success: z.literal(true),
+  accessToken: z.string(),
+  wallet: z.object({ id: z.string(), publicKey: z.string() }),
+});
+
+const challengeSchema = z.object({
+  success: z.literal(true),
+  challenge: z.object({ nonce: z.string(), message: z.string() }),
+});
+
+async function registerWallet(baseUrl: URL) {
+  const keyPair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+
+  if (!("publicKey" in keyPair)) {
+    throw new Error("Expected Ed25519 key pair");
+  }
+
+  const publicKey = encodeBase58(new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey)));
+
+  const challengeRes = await fetch(new URL("/api/v1/auth/challenge", baseUrl), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ publicKey }),
+  });
+
+  const challenge = challengeSchema.parse(await challengeRes.json()).challenge;
+
+  const sigBytes = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, keyPair.privateKey, new TextEncoder().encode(challenge.message)),
+  );
+
+  const registerRes = await fetch(new URL("/api/v1/wallet/register", baseUrl), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ publicKey, signature: encodeBase58(sigBytes), nonce: challenge.nonce }),
+  });
+
+  return authSessionSchema.parse(await registerRes.json());
+}
+
+function createAiHarness() {
+  const logLines: string[] = [];
+
+  const mockUpstreams = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const url = new URL(request.url);
+
+      if (url.pathname.includes("/onchain/networks/solana/tokens/")) {
+        return Response.json({
+          data: {
+            attributes: {
+              address: BONK_MINT,
+              name: "Bonk",
+              symbol: "BONK",
+              image_url: "https://cdn.example/bonk.png",
+              price_usd: "0.000025",
+              market_cap_usd: "1800000000",
+              total_reserve_in_usd: "15000000",
+              volume_usd: { h24: "120000000" },
+            },
+          },
+          included: [
+            {
+              attributes: {
+                price_change_percentage: { h24: "8.4" },
+                reserve_in_usd: "15000000",
+              },
+            },
+          ],
+        });
+      }
+
+      if (url.pathname.endsWith("/tokens/v2/search")) {
+        return Response.json([
+          {
+            id: BONK_MINT,
+            name: "Bonk",
+            symbol: "BONK",
+            icon: "https://cdn.example/bonk.png",
+            usdPrice: 0.000025,
+            mcap: 1_800_000_000,
+            stats24h: { priceChange: 8.4, buyVolume: 60_000_000, sellVolume: 60_000_000 },
+          },
+        ]);
+      }
+
+      if (url.pathname.endsWith("/onchain/networks/solana/trending_pools")) {
+        return Response.json({
+          data: [
+            {
+              attributes: {
+                name: "BONK / SOL",
+                base_token_price_usd: "0.000025",
+                market_cap_usd: "1800000000",
+                price_change_percentage: { h24: "8.4" },
+                volume_usd: { h24: "120000000" },
+              },
+              relationships: { base_token: { data: { id: `solana_${BONK_MINT}` } } },
+            },
+          ],
+          included: [
+            {
+              id: `solana_${BONK_MINT}`,
+              attributes: {
+                address: BONK_MINT,
+                name: "Bonk",
+                symbol: "BONK",
+                image_url: "https://cdn.example/bonk.png",
+              },
+            },
+          ],
+        });
+      }
+
+      if (request.method === "POST") {
+        const rpc = z.object({ method: z.string(), params: jsonValueSchema.optional() }).safeParse(
+          await request.json(),
+        );
+
+        if (rpc.success && rpc.data.method === "getAsset") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              content: {
+                metadata: { name: "Bonk", symbol: "BONK", description: "Community dog coin on Solana." },
+                links: { image: "https://cdn.example/bonk.png", external_url: "https://bonkcoin.com" },
+              },
+              token_info: { mint_authority: null, freeze_authority: null },
+            },
+          });
+        }
+
+        if (rpc.success && rpc.data.method === "getTokenSupply") {
+          return Response.json({ jsonrpc: "2.0", id: "1", result: { value: { uiAmount: 1_000_000 } } });
+        }
+
+        if (rpc.success && rpc.data.method === "getTokenLargestAccounts") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: { value: [{ uiAmount: 120_000 }, { uiAmount: 80_000 }] },
+          });
+        }
+
+        if (rpc.success && rpc.data.method === "getAssetsByOwner") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              nativeBalance: { lamports: 1_500_000_000, price_per_sol: 200 },
+              items: [],
+            },
+          });
+        }
+      }
+
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  const baseHref = mockUpstreams.url.href.replace(/\/+$/u, "");
+
+  const configResult = parseEnvironment({
+    APP_ENV: "test",
+    PORT: "0",
+    HOST: "127.0.0.1",
+    PUBLIC_BASE_URL: "http://127.0.0.1:3000",
+    SOLANA_RPC_PRIMARY_URL: baseHref,
+    SOLANA_RPC_FALLBACK_URL: baseHref,
+    COINGECKO_API_BASE_URL: `${baseHref}/api/v3`,
+    COINGECKO_API_KEY: "CG-ai-test-key",
+    JUPITER_API_BASE_URL: baseHref,
+    JWT_ACCESS_SECRET: "ai_chat_jwt_secret_minimum_32_characters_long_key",
+    RPC_TOKEN_SECRET: "ai_chat_rpc_secret_minimum_32_characters_long_key",
+    SOLANA_WEBHOOK_SECRET: "ai_chat_sol_secret_minimum_32_characters_long_key",
+    AZURE_AI_ENDPOINT: "https://example.services.ai.azure.com/openai/v1",
+    AZURE_AI_API_KEY: "azure_test_api_key_secret",
+    AI_MODEL_ID: "deepseek-v4-pro",
+  });
+
+  if (!configResult.ok) {
+    throw configResult.error;
+  }
+
+  const config = configResult.value;
+  const clock = new ManualClock();
+  const cache = new InMemoryKeyValueCache(clock);
+  const store = new InMemoryWalletAndReferralStore();
+  const revocationStore = new InMemoryAccessTokenRevocationStore(clock);
+  const chatRepository = new InMemoryChatHistoryRepository();
+  const memoryRepository = new InMemoryAiMemoryRepository();
+
+  const logger = new StructuredJsonLogger((line) => {
+    logLines.push(line);
+  });
+
+  const accessTokenService = new JwtAccessService(
+    {
+      secret: config.jwtAccessSecret,
+      issuer: config.jwtIssuer,
+      audience: config.jwtAudience,
+      ttlSeconds: config.accessTokenTtlSeconds,
+    },
+    clock,
+  );
+
+  const authService = new AuthApplicationService({
+    policy: {
+      siwsDomain: config.siwsDomain,
+      publicBaseUrl: config.publicBaseUrl,
+      challengeTtlSeconds: config.challengeTtlSeconds,
+      refreshTokenTtlSeconds: config.refreshTokenTtlSeconds,
+    },
+    clock,
+    nonceStore: new InMemoryChallengeNonceStore(clock),
+    revocationStore,
+    walletRepository: store,
+    signatureVerifier: new WebCryptoEd25519Verifier(),
+    accessTokenService,
+    tokenMaterial: new CryptoTokenMaterialGenerator(),
+    auditSink: { onAuthFailure() {}, onRefreshTokenReuseDetected() {} },
+  });
+
+  const rpcUpstream = new HttpSolanaRpcUpstream(config.solanaRpc, logger);
+  const heliusClient = new HeliusDasAndWebhookClient(config.solanaRpc, config.heliusWebhook, logger);
+  const marketClient = new CoinGeckoAndJupiterMarketClient(config.coingecko, config.jupiter, logger);
+
+  const portfolioService = new PortfolioApplicationService({
+    holdingsGateway: heliusClient,
+    priceGateway: marketClient,
+    nftCollectionGateway: marketClient,
+    historyGateway: heliusClient,
+    domainResolver: new OnChainSnsDomainResolver(rpcUpstream, logger),
+    snapshotRepository: store,
+    webhookRegistry: store,
+    cache,
+    clock,
+    logger,
+    profileRepository: store,
+  });
+
+  const marketService = new MarketDiscoveryApplicationService({
+    gateway: marketClient,
+    cache,
+    logger,
+    fxRateResolver: portfolioService,
+  });
+
+  const tokenIntelligence = new CoinGeckoHeliusTokenIntelligenceClient(
+    config.coingecko,
+    config.jupiter,
+    rpcUpstream,
+    logger,
+  );
+
+  const structuredReply = JSON.stringify({
+    type: "chat",
+    content: "SOL is looking strong today and your wallet is safe.",
+    token: null,
+    tokens: null,
+  });
+
+  const mockLanguageModel = new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: "text-start", id: "txt-1" },
+          { type: "text-delta", id: "txt-1", delta: structuredReply },
+          { type: "text-end", id: "txt-1" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: {
+              inputTokens: { total: 42, noCache: 42, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 24, text: 24, reasoning: 0 },
+            },
+          },
+        ],
+      }),
+    }),
+  });
+
+  const aiChatService = new AiChatApplicationService({
+    modelProvider: {
+      async resolveModel() {
+        return ok(mockLanguageModel);
+      },
+    },
+    maxSteps: 5,
+    chatRepository,
+    memoryRepository,
+    portfolioService,
+    marketService,
+    tokenIntelligence,
+    clock,
+    logger,
+  });
+
+  const server = createApiServer({
+    config,
+    logger,
+    checkReadiness: new CheckReadinessUseCase([]),
+    phase1: {
+      authService,
+      referralService: new ReferralApplicationService({ referralRepository: store, cache }),
+      accessTokenService,
+      revocationStore,
+      rateLimiter: new InMemoryRateLimiter(clock),
+      idempotencyStore: new InMemoryIdempotencyStore(clock),
+    },
+    trading: {
+      portfolioService,
+      marketService,
+      aiChatService,
+    },
+  });
+
+  return {
+    server,
+    config,
+    clock,
+    logger,
+    memoryRepository,
+    portfolioService,
+    marketService,
+    tokenIntelligence,
+    logLines,
+    async stopAll() {
+      await server.stop();
+      await mockUpstreams.stop();
+    },
+  };
+}
+
+describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent Memory", () => {
+  test("manages chat sessions, message sync, persistent memory, and blocks cross-wallet IDOR (OWASP A01)", async () => {
+    const harness = createAiHarness();
+
+    try {
+      const userA = await registerWallet(harness.server.url);
+      const userB = await registerWallet(harness.server.url);
+
+      const headersA = {
+        Authorization: `Bearer ${userA.accessToken}`,
+        "Content-Type": "application/json",
+      };
+
+      const headersB = {
+        Authorization: `Bearer ${userB.accessToken}`,
+        "Content-Type": "application/json",
+      };
+
+      // Create chat session
+      const createRes = await fetch(new URL("/api/v1/chats", harness.server.url), {
+        method: "POST",
+        headers: headersA,
+        body: JSON.stringify({ title: "BONK Research" }),
+      });
+
+      expect(createRes.status).toBe(201);
+
+      const created = z
+        .object({ chat: z.object({ id: z.string(), title: z.literal("BONK Research") }) })
+        .parse(await createRes.json());
+
+      // Sync messages
+      const syncRes = await fetch(
+        new URL(`/api/v1/chats/${created.chat.id}/sync`, harness.server.url),
+        {
+          method: "POST",
+          headers: headersA,
+          body: JSON.stringify({
+            messages: [
+              {
+                local_id: "msg_local_1",
+                role: "user",
+                content: { text: "Check BONK safety", parts: [{ type: "text", text: "Check BONK safety" }] },
+              },
+            ],
+          }),
+        },
+      );
+
+      expect(syncRes.status).toBe(200);
+
+      // Fetch history as User A
+      const historyRes = await fetch(new URL(`/api/v1/chats/${created.chat.id}`, harness.server.url), {
+        headers: headersA,
+      });
+
+      expect(historyRes.status).toBe(200);
+
+      const historyBody = z
+        .object({
+          chat_id: z.literal(created.chat.id),
+          messages: z.array(z.object({ role: z.string(), content: z.object({ text: z.string() }) })),
+        })
+        .parse(await historyRes.json());
+
+      expect(historyBody.messages.length).toBe(1);
+      expect(historyBody.messages[0]?.content.text).toBe("Check BONK safety");
+
+      // User B cannot read or delete User A's chat session (OWASP A01 IDOR)
+      expect(
+        (await fetch(new URL(`/api/v1/chats/${created.chat.id}`, harness.server.url), { headers: headersB })).status,
+      ).toBe(404);
+      expect(
+        (
+          await fetch(new URL(`/api/v1/chats/${created.chat.id}`, harness.server.url), {
+            method: "DELETE",
+            headers: headersB,
+          })
+        ).status,
+      ).toBe(404);
+
+      // Persistent memory PUT -> GET -> DELETE
+      const putMem = await fetch(new URL("/api/v1/ai/memory", harness.server.url), {
+        method: "PUT",
+        headers: headersA,
+        body: JSON.stringify({ key: "risk_profile", value: "conservative" }),
+      });
+
+      expect(putMem.status).toBe(200);
+
+      const getMem = await fetch(new URL("/api/v1/ai/memory", harness.server.url), {
+        headers: headersA,
+      });
+
+      expect(
+        z.object({ count: z.literal(1), memory: z.object({ risk_profile: z.literal("conservative") }) }).parse(
+          await getMem.json(),
+        ).count,
+      ).toBe(1);
+
+      const delMem = await fetch(new URL("/api/v1/ai/memory", harness.server.url), {
+        method: "DELETE",
+        headers: headersA,
+      });
+
+      expect(delMem.status).toBe(200);
+
+      // Delete chat session as User A
+      expect(
+        (
+          await fetch(new URL(`/api/v1/chats/${created.chat.id}`, harness.server.url), {
+            method: "DELETE",
+            headers: headersA,
+          })
+        ).status,
+      ).toBe(200);
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("streams structured Output.object UIMessageStream over /api/v1/chat and executes CoinGecko/Helius AI tools", async () => {
+    const harness = createAiHarness();
+
+    try {
+      const user = await registerWallet(harness.server.url);
+
+      const streamRes = await fetch(new URL("/api/v1/chat", harness.server.url), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${user.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messages: [
+            {
+              id: "m1",
+              role: "user",
+              parts: [{ type: "text", text: "How is SOL looking?" }],
+            },
+          ],
+        }),
+      });
+
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const streamTextBody = await streamRes.text();
+
+      expect(streamTextBody).toContain("SOL is looking strong today");
+
+      // Execute rebuilt CoinGecko Pro + Helius DAS + Jupiter + Memory tools directly
+      const tools = createOtakuAiTools({
+        walletId: user.wallet.id,
+        publicKey: user.wallet.publicKey,
+        memoryRepository: harness.memoryRepository,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        clock: harness.clock,
+        logger: harness.logger,
+      });
+
+      const details = await harness.tokenIntelligence.fetchTokenDetails(BONK_MINT);
+
+      expect(details.ok).toBe(true);
+
+      if (details.ok) {
+        expect(details.value.symbol).toBe("BONK");
+        expect(details.value.audit).toBe("pass");
+        expect(details.value.topHolders).toBe("20.00%");
+      }
+
+      const search = await harness.tokenIntelligence.searchTokens("bonk", 5);
+
+      expect(search.ok).toBe(true);
+
+      if (search.ok) {
+        expect(search.value[0]?.symbol).toBe("BONK");
+      }
+
+      expect(Object.keys(tools).length).toBe(9);
+
+      // Verify AzureOpenAiModelProvider resolves model with API key and fails closed without it
+      const configuredProvider = new AzureOpenAiModelProvider(harness.config.ai, harness.logger);
+
+      expect((await configuredProvider.resolveModel()).ok).toBe(true);
+
+      const unconfiguredProvider = new AzureOpenAiModelProvider(
+        { ...harness.config.ai, apiKey: "" },
+        harness.logger,
+      );
+
+      expect((await unconfiguredProvider.resolveModel()).ok).toBe(false);
+    } finally {
+      await harness.stopAll();
+    }
+  });
+});

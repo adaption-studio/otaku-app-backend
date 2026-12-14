@@ -1,3 +1,4 @@
+import type { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
 import type { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import type { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
 import type { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
@@ -25,6 +26,7 @@ import {
   createEmptyCorsResponse,
   createSecuredJsonResponse,
 } from "@/transport/http/envelope.ts";
+import { buildAiRoutes } from "@/transport/http/routes/aiRoutes.ts";
 import { buildAuthRoutes } from "@/transport/http/routes/authRoutes.ts";
 import { buildDappRoutes } from "@/transport/http/routes/dappRoutes.ts";
 import { buildMarketRoutes } from "@/transport/http/routes/marketRoutes.ts";
@@ -54,6 +56,7 @@ export interface TradingAndWalletHttpServices {
   readonly marketService?: MarketDiscoveryApplicationService | undefined;
   readonly dappService?: DappDirectoryApplicationService | undefined;
   readonly pushService?: PushNotificationApplicationService | undefined;
+  readonly aiChatService?: AiChatApplicationService | undefined;
   readonly rpcProxyService?: SolanaRpcProxyService | undefined;
   readonly rpcTokenService?: ScopedRpcTokenService | undefined;
   readonly swapService?: SwapApplicationService | undefined;
@@ -290,6 +293,18 @@ export function createApiServer(
         })
       : undefined;
 
+  const aiRoutes =
+    phase1 !== undefined && trading?.aiChatService !== undefined
+      ? buildAiRoutes({
+          aiChatService: trading.aiChatService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const domainRoutes = {
     ...phase1Routes,
     ...profileRoutes,
@@ -302,6 +317,7 @@ export function createApiServer(
     ...webhookRoutes,
     ...dappRoutes,
     ...pushRoutes,
+    ...aiRoutes,
   };
 
   const server = Bun.serve<RealtimeSocketData>({

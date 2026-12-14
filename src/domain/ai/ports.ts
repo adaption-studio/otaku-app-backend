@@ -1,0 +1,103 @@
+import type { LanguageModel } from "ai";
+
+import type { TokenInfoContract, TokenSummaryContract } from "@/domain/ai/schemas.ts";
+import type { AppError } from "@/shared/errors.ts";
+import type { JsonObject, JsonValue } from "@/shared/json.ts";
+import type { Option, Result } from "@/shared/result.ts";
+
+export interface ChatSessionRecord {
+  readonly id: string;
+  readonly walletId: string;
+  readonly title: string;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+export interface ChatMessageRecord {
+  readonly id: string;
+  readonly chatId: string;
+  readonly localId: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly contentText: string;
+  readonly contentParts: readonly JsonValue[];
+  readonly createdAt: Date;
+}
+
+export interface SyncChatMessageInput {
+  readonly localId: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly contentText: string;
+  readonly contentParts: readonly JsonValue[];
+}
+
+export interface SyncedChatMessageOutcome {
+  readonly localId: string;
+  readonly serverId: string;
+  readonly createdAt: Date;
+}
+
+export interface ChatHistoryPage {
+  readonly session: ChatSessionRecord;
+  readonly messages: readonly ChatMessageRecord[];
+  readonly nextCursor: Option<string>;
+  readonly hasMore: boolean;
+}
+
+export interface ChatSessionsPage {
+  readonly sessions: readonly ChatSessionRecord[];
+  readonly nextCursor: Option<string>;
+  readonly hasMore: boolean;
+}
+
+export interface ChatHistoryRepository {
+  createSession(input: {
+    readonly id: string;
+    readonly walletId: string;
+    readonly title: string;
+    readonly now: Date;
+  }): Promise<ChatSessionRecord>;
+  listSessions(input: {
+    readonly walletId: string;
+    readonly limit: number;
+    readonly beforeUpdatedAt?: Date | undefined;
+  }): Promise<ChatSessionsPage>;
+  getSessionHistory(input: {
+    readonly walletId: string;
+    readonly chatId: string;
+    readonly limit: number;
+    readonly beforeCreatedAt?: Date | undefined;
+  }): Promise<Option<ChatHistoryPage>>;
+  syncMessages(input: {
+    readonly walletId: string;
+    readonly chatId: string;
+    readonly messages: readonly SyncChatMessageInput[];
+    readonly now: Date;
+  }): Promise<Option<readonly SyncedChatMessageOutcome[]>>;
+  deleteSession(walletId: string, chatId: string): Promise<boolean>;
+}
+
+export interface AiMemoryRepository {
+  getAll(walletId: string): Promise<JsonObject>;
+  setKey(walletId: string, key: string, value: JsonValue, now: Date): Promise<void>;
+  deleteKey(walletId: string, key: string): Promise<boolean>;
+  clearAll(walletId: string): Promise<void>;
+}
+
+export interface OnChainTokenSafetyReport {
+  readonly mint: string;
+  readonly audit: "pass" | "warn";
+  readonly mintAuthorityRevoked: boolean;
+  readonly freezeAuthorityRevoked: boolean;
+  readonly top10HoldersPct: number | null;
+  readonly warnings: readonly string[];
+}
+
+export interface TokenIntelligenceGateway {
+  fetchTokenDetails(mint: string): Promise<Result<TokenInfoContract, AppError>>;
+  searchTokens(query: string, limit: number): Promise<Result<readonly TokenSummaryContract[], AppError>>;
+  checkTokenSafety(mint: string): Promise<Result<OnChainTokenSafetyReport, AppError>>;
+}
+
+export interface AiLanguageModelProvider {
+  resolveModel(): Promise<Result<LanguageModel, AppError>>;
+}

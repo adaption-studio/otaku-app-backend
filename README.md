@@ -109,6 +109,12 @@ flowchart LR
 - `GET /api/v1/dapps/explore`, `GET /api/v1/dapps/list`, `GET /api/v1/dapps/categories`, `POST /api/v1/dapps/visit` — 46-dApp curated Solana catalog with category filtering, search, and visit-ranked discovery (strictly allowlisted catalog domains).
 - `POST /api/v1/push/register` & `POST /api/v1/push/unregister` — Authenticated Expo Push device token management with automatic `DeviceNotRegistered` pruning and `transactionAlerts` preference enforcement via `otaku-worker` (`Redis Streams` + `Bun.cron`).
 
+### AI Assistant, Structured Output Tool Calling, Chat History & Memory (Vercel AI SDK + Azure AI Foundry)
+
+- `POST /api/v1/chat` — Authenticated SSE streaming assistant (`ai` + `@ai-sdk/openai` targeting Azure AI Foundry OpenAI v1 `/openai/v1` with `deepseek-v4-pro`). Streams structured `Output.object({ schema: otakuAgentResponseSchema })` envelopes (`chat`, `token_info`, `token_list`) and executes 9 non-custodial tools powered by CoinGecko Pro, Helius DAS, Jupiter Tokens v2, and Bonfida SNS (`agentMemory`, `getMarketData`, `getTokenDetails`, `searchTokens`, `checkTokenSafety`, `analyzeWallet`, `getWalletTransactionHistory`, `resolveSolanaDomain`, `getNftCollection`).
+- `GET / POST /api/v1/chats`, `GET / DELETE /api/v1/chats/:id`, `POST /api/v1/chats/:id/sync` — Persistent per-wallet chat sessions and UI message history in PostgreSQL.
+- `GET / PUT / DELETE /api/v1/ai/memory` — Persistent per-wallet AI memory namespace.
+
 ### Docker Deployment (Render, Railway, Coolify, Fly.io, or Any Container Host)
 
 This repository ships a single, platform-agnostic multi-stage [Dockerfile](./Dockerfile) (`oven/bun:1.3.13-slim`, non-root `bun` user). Deploy `otaku-api` and `otaku-worker` as independent services with your managed PostgreSQL 17 and Redis 7.2+ databases:
