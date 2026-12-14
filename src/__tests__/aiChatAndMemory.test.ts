@@ -224,7 +224,8 @@ function createAiHarness() {
     SOLANA_WEBHOOK_SECRET: "ai_chat_sol_secret_minimum_32_characters_long_key",
     AZURE_AI_ENDPOINT: "https://example.services.ai.azure.com/openai/v1",
     AZURE_AI_API_KEY: "azure_test_api_key_secret",
-    AI_MODEL_ID: "deepseek-v4-pro",
+    AI_MODEL_ID: "gpt-4o-mini",
+    AI_TITLE_MODEL_ID: "gpt-4o-mini",
   });
 
   if (!configResult.ok) {
@@ -310,6 +311,15 @@ function createAiHarness() {
   });
 
   const mockLanguageModel = new MockLanguageModelV3({
+    doGenerate: async () => ({
+      content: [{ type: "text", text: "BONK Safety Audit" }],
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 15, noCache: 15, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 4, text: 4, reasoning: 0 },
+      },
+      warnings: [],
+    }),
     doStream: async () => ({
       stream: simulateReadableStream({
         chunks: [
@@ -399,20 +409,20 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         "Content-Type": "application/json",
       };
 
-      // Create chat session
+      // Create untitled chat session -> first synced user message auto-generates title
       const createRes = await fetch(new URL("/api/v1/chats", harness.server.url), {
         method: "POST",
         headers: headersA,
-        body: JSON.stringify({ title: "BONK Research" }),
+        body: JSON.stringify({ title: "Untitled Chat" }),
       });
 
       expect(createRes.status).toBe(201);
 
       const created = z
-        .object({ chat: z.object({ id: z.string(), title: z.literal("BONK Research") }) })
+        .object({ chat: z.object({ id: z.string(), title: z.literal("Untitled Chat") }) })
         .parse(await createRes.json());
 
-      // Sync messages
+      // Sync messages -> title generator upgrades "Untitled Chat" -> "BONK Safety Audit"
       const syncRes = await fetch(
         new URL(`/api/v1/chats/${created.chat.id}/sync`, harness.server.url),
         {
@@ -431,6 +441,9 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       );
 
       expect(syncRes.status).toBe(200);
+      expect(z.object({ title: z.string().optional() }).parse(await syncRes.json()).title).toBe(
+        "BONK Safety Audit",
+      );
 
       // Fetch history as User A
       const historyRes = await fetch(new URL(`/api/v1/chats/${created.chat.id}`, harness.server.url), {

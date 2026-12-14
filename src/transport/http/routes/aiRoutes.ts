@@ -450,7 +450,8 @@ export function buildAiRoutes(deps: AiRoutesDependencies) {
           status: 200,
           body: {
             success: true,
-            synced_messages: synced.value.map((item) => ({
+            title: synced.value.title,
+            synced_messages: synced.value.syncedMessages.map((item) => ({
               local_id: item.localId,
               server_id: item.serverId,
               created_at: item.createdAt.toISOString(),

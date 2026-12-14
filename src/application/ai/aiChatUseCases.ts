@@ -1,4 +1,4 @@
-import { Output, stepCountIs, streamText, type ModelMessage, type UserContent } from "ai";
+import { generateText, Output, stepCountIs, streamText, type ModelMessage, type UserContent } from "ai";
 
 import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -40,6 +40,27 @@ export interface AiChatServiceDependencies {
   readonly tokenIntelligence: TokenIntelligenceGateway;
   readonly clock: Clock;
   readonly logger: Logger;
+}
+
+const DEFAULT_UNTITLED_NAMES = new Set(["", "new chat", "untitled chat"]);
+
+function isDefaultUntitledTitle(rawTitle: string): boolean {
+  return DEFAULT_UNTITLED_NAMES.has(rawTitle.trim().toLowerCase());
+}
+
+function sanitizeGeneratedTitle(raw: string, fallbackPrompt: string): string {
+  const cleaned = raw
+    .replace(/^["'`#\s]+|["'`.\s]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+
+  if (cleaned.length >= 2 && cleaned.length <= 60) {
+    return cleaned;
+  }
+
+  const fallback = fallbackPrompt.replace(/\s+/gu, " ").trim().slice(0, 42);
+
+  return fallback.length > 0 ? fallback : "New Chat";
 }
 
 function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): string {
@@ -323,7 +344,15 @@ export class AiChatApplicationService {
     readonly walletId: string;
     readonly chatId: string;
     readonly messages: readonly SyncChatMessageInput[];
-  }): Promise<Result<readonly SyncedChatMessageOutcome[], AppError>> {
+  }): Promise<
+    Result<
+      {
+        readonly syncedMessages: readonly SyncedChatMessageOutcome[];
+        readonly title?: string | undefined;
+      },
+      AppError
+    >
+  > {
     if (!UUID_PATTERN.test(input.chatId)) {
       return err(AppError.validation("Invalid chat session id."));
     }
@@ -339,7 +368,66 @@ export class AiChatApplicationService {
       return err(AppError.notFound("Chat session not found."));
     }
 
-    return ok(synced.value);
+    let updatedTitle: string | undefined = undefined;
+
+    const firstUserMessage = input.messages.find(
+      (msg) => msg.role === "user" && msg.contentText.trim().length > 0,
+    );
+
+    if (firstUserMessage !== undefined) {
+      const history = await this.#chatRepository.getSessionHistory({
+        walletId: input.walletId,
+        chatId: input.chatId,
+        limit: 1,
+      });
+
+      if (history.present && isDefaultUntitledTitle(history.value.session.title)) {
+        updatedTitle = await this.#generateChatTitle(firstUserMessage.contentText.trim());
+        await this.#chatRepository.updateSessionTitle(
+          input.walletId,
+          input.chatId,
+          updatedTitle,
+          this.#clock.nowDate(),
+        );
+      }
+    }
+
+    return ok({
+      syncedMessages: synced.value,
+      title: updatedTitle,
+    });
+  }
+
+  async #generateChatTitle(userPrompt: string): Promise<string> {
+    const snippet = userPrompt.slice(0, 300);
+
+    try {
+      const modelResult =
+        this.#modelProvider.resolveTitleModel !== undefined
+          ? await this.#modelProvider.resolveTitleModel()
+          : await this.#modelProvider.resolveModel();
+
+      if (!modelResult.ok) {
+        return sanitizeGeneratedTitle("", snippet);
+      }
+
+      const generated = await generateText({
+        model: modelResult.value,
+        system:
+          "Generate a concise 2 to 5 word title for this Solana wallet chat. Return ONLY the plain title with no quotes, no markdown, and no punctuation.",
+        prompt: snippet,
+        maxOutputTokens: 20,
+      });
+
+      return sanitizeGeneratedTitle(generated.text, snippet);
+    } catch (error) {
+      this.#logger.warn({
+        event: "ai.chat_title_generation_fallback",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+
+      return sanitizeGeneratedTitle("", snippet);
+    }
   }
 
   async deleteChatSession(walletId: string, chatId: string): Promise<Result<true, AppError>> {

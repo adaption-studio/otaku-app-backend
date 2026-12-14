@@ -167,6 +167,21 @@ export class InMemoryChatHistoryRepository implements ChatHistoryRepository {
     return some(outcomes);
   }
 
+  async updateSessionTitle(
+    walletId: string,
+    chatId: string,
+    title: string,
+    now: Date,
+  ): Promise<void> {
+    const session = this.#sessions.get(chatId);
+
+    if (session === undefined || session.walletId !== walletId) {
+      return;
+    }
+
+    this.#sessions.set(chatId, { ...session, title, updatedAt: now });
+  }
+
   async deleteSession(walletId: string, chatId: string): Promise<boolean> {
     const session = this.#sessions.get(chatId);
 

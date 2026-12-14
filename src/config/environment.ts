@@ -51,6 +51,7 @@ export interface EnvironmentVariablesInput {
   readonly AZURE_AI_ENDPOINT?: string | undefined;
   readonly AZURE_AI_API_KEY?: string | undefined;
   readonly AI_MODEL_ID?: string | undefined;
+  readonly AI_TITLE_MODEL_ID?: string | undefined;
   readonly AI_CHAT_MAX_STEPS?: string | undefined;
 }
 
@@ -97,6 +98,7 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     AZURE_AI_ENDPOINT: Bun.env["AZURE_AI_ENDPOINT"],
     AZURE_AI_API_KEY: Bun.env["AZURE_AI_API_KEY"],
     AI_MODEL_ID: Bun.env["AI_MODEL_ID"],
+    AI_TITLE_MODEL_ID: Bun.env["AI_TITLE_MODEL_ID"],
     AI_CHAT_MAX_STEPS: Bun.env["AI_CHAT_MAX_STEPS"],
   });
 }
@@ -151,6 +153,7 @@ export interface AzureAiConfig {
   readonly endpoint: string;
   readonly apiKey: string;
   readonly modelId: string;
+  readonly titleModelId: string;
   readonly maxSteps: number;
 }
 
@@ -226,7 +229,8 @@ const rawEnvSchema = z.object({
   EXPO_ACCESS_TOKEN: z.string().default(""),
   AZURE_AI_ENDPOINT: z.url().default("https://change-me.services.ai.azure.com/openai/v1"),
   AZURE_AI_API_KEY: z.string().default(""),
-  AI_MODEL_ID: z.string().trim().min(1).default("deepseek-v4-pro"),
+  AI_MODEL_ID: z.string().trim().min(1).default("gpt-4o-mini"),
+  AI_TITLE_MODEL_ID: z.string().trim().min(1).default("gpt-4o-mini"),
   AI_CHAT_MAX_STEPS: z.coerce.number().int().min(1).max(10).default(5),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
@@ -397,6 +401,7 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       endpoint: data.AZURE_AI_ENDPOINT.replace(/\/+$/u, ""),
       apiKey: data.AZURE_AI_API_KEY.trim(),
       modelId: data.AI_MODEL_ID,
+      titleModelId: data.AI_TITLE_MODEL_ID,
       maxSteps: data.AI_CHAT_MAX_STEPS,
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,

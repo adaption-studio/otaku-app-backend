@@ -291,6 +291,22 @@ export class PostgresChatHistoryRepository implements ChatHistoryRepository {
     return some(outcomes);
   }
 
+  async updateSessionTitle(
+    walletId: string,
+    chatId: string,
+    title: string,
+    now: Date,
+  ): Promise<void> {
+    const sql = this.#sql;
+
+    await sql`
+      update ai_chat_sessions
+      set title = ${title}, updated_at = ${now}
+      where id = ${chatId}
+        and wallet_id = ${walletId}
+    `;
+  }
+
   async deleteSession(walletId: string, chatId: string): Promise<boolean> {
     const sql = this.#sql;
 

@@ -73,6 +73,7 @@ export interface ChatHistoryRepository {
     readonly messages: readonly SyncChatMessageInput[];
     readonly now: Date;
   }): Promise<Option<readonly SyncedChatMessageOutcome[]>>;
+  updateSessionTitle(walletId: string, chatId: string, title: string, now: Date): Promise<void>;
   deleteSession(walletId: string, chatId: string): Promise<boolean>;
 }
 
@@ -100,4 +101,5 @@ export interface TokenIntelligenceGateway {
 
 export interface AiLanguageModelProvider {
   resolveModel(): Promise<Result<LanguageModel, AppError>>;
+  resolveTitleModel?(): Promise<Result<LanguageModel, AppError>>;
 }

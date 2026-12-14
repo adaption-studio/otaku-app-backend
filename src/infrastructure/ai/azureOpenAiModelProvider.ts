@@ -17,6 +17,14 @@ export class AzureOpenAiModelProvider implements AiLanguageModelProvider {
   }
 
   async resolveModel(): Promise<Result<LanguageModel, AppError>> {
+    return this.#resolveByDeployment(this.#config.modelId);
+  }
+
+  async resolveTitleModel(): Promise<Result<LanguageModel, AppError>> {
+    return this.#resolveByDeployment(this.#config.titleModelId);
+  }
+
+  #resolveByDeployment(deploymentId: string): Result<LanguageModel, AppError> {
     if (this.#config.apiKey.length === 0) {
       this.#logger.error({
         event: "ai.azure_api_key_missing",
@@ -32,6 +40,6 @@ export class AzureOpenAiModelProvider implements AiLanguageModelProvider {
       headers: { "api-key": this.#config.apiKey },
     });
 
-    return ok(provider.chat(this.#config.modelId));
+    return ok(provider.chat(deploymentId));
   }
 }
