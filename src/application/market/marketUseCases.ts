@@ -5,6 +5,9 @@ import type {
   MarketDiscoverTab,
   MarketDiscoveryGateway,
   MarketTokenItem,
+  TokenDetailsGateway,
+  TokenDetailsTimeframe,
+  TokenDetailsView,
 } from "@/domain/market/ports.ts";
 import {
   type DisplayCurrencyCode,
@@ -12,8 +15,52 @@ import {
 } from "@/domain/shared/currencies.ts";
 import type { KeyValueCache } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
-import type { AppError } from "@/shared/errors.ts";
-import { ok, type Result } from "@/shared/result.ts";
+import { AppError } from "@/shared/errors.ts";
+import { err, ok, type Result } from "@/shared/result.ts";
+
+const SOLANA_MINT_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/u;
+
+const TOKEN_DETAIL_FRESH_TTL_SECONDS = 60;
+
+const TOKEN_DETAIL_LONG_TTL_SECONDS = 300;
+
+const cachedTokenDetailsSchema = z.object({
+  mint: z.string(),
+  name: z.string(),
+  symbol: z.string(),
+  icon: z.string(),
+  priceUsd: z.number(),
+  changePercent: z.number(),
+  changeAmountUsd: z.number(),
+  marketCapUsd: z.number(),
+  liquidityUsd: z.number(),
+  volume24hUsd: z.number(),
+  holders: z.number().nullable(),
+  top10HoldersPct: z.number().nullable(),
+  riskLevel: z.enum(["Low", "Medium", "High"]),
+  isVerified: z.boolean(),
+  mintAuthorityRevoked: z.boolean(),
+  freezeAuthorityRevoked: z.boolean(),
+  description: z.string(),
+  quickAiReview: z.string(),
+  socials: z.object({
+    website: z.string().optional(),
+    telegram: z.string().optional(),
+    discord: z.string().optional(),
+    x: z.string().optional(),
+  }),
+  timeframe: z.enum(["1H", "6H", "12H", "24H", "7D", "30D", "ALL"]),
+  candles: z.array(
+    z.object({
+      timestamp: z.number(),
+      open: z.number(),
+      high: z.number(),
+      low: z.number(),
+      close: z.number(),
+    }),
+  ),
+  prices: z.array(z.number()),
+});
 
 const STALE_BACKUP_TTL_SECONDS = 900;
 
@@ -51,6 +98,7 @@ export interface DisplayCurrencyRateResolver {
 
 export interface MarketServiceDependencies {
   readonly gateway: MarketDiscoveryGateway;
+  readonly tokenDetailsGateway?: TokenDetailsGateway | undefined;
   readonly cache: KeyValueCache;
   readonly logger: Logger;
   readonly fxRateResolver?: DisplayCurrencyRateResolver | undefined;
@@ -98,6 +146,7 @@ function applyFxRateToMarketTokens(
 
 export class MarketDiscoveryApplicationService {
   readonly #gateway: MarketDiscoveryGateway;
+  readonly #tokenDetailsGateway: TokenDetailsGateway | undefined;
   readonly #cache: KeyValueCache;
   readonly #logger: Logger;
   readonly #fxRateResolver: DisplayCurrencyRateResolver | undefined;
@@ -105,9 +154,11 @@ export class MarketDiscoveryApplicationService {
     string,
     Promise<Result<readonly MarketTokenItem[], AppError>>
   >();
+  readonly #inFlightTokenDetails = new Map<string, Promise<Result<TokenDetailsView, AppError>>>();
 
   constructor(deps: MarketServiceDependencies) {
     this.#gateway = deps.gateway;
+    this.#tokenDetailsGateway = deps.tokenDetailsGateway;
     this.#cache = deps.cache;
     this.#logger = deps.logger;
     this.#fxRateResolver = deps.fxRateResolver;
@@ -237,6 +288,66 @@ export class MarketDiscoveryApplicationService {
         });
         await this.#cache.remove(staleKey);
       }
+    }
+
+    return result;
+  }
+
+  async getTokenDetails(input: {
+    readonly mint: string;
+    readonly timeframe: TokenDetailsTimeframe;
+  }): Promise<Result<TokenDetailsView, AppError>> {
+    const cleanMint = input.mint.trim();
+
+    if (!SOLANA_MINT_PATTERN.test(cleanMint)) {
+      return err(AppError.validation("Invalid Solana token mint address."));
+    }
+
+    if (this.#tokenDetailsGateway === undefined) {
+      return err(AppError.upstream("Token details provider is not configured."));
+    }
+
+    const cacheKey = `market:token_detail:v1:${cleanMint}:${input.timeframe}`;
+    const cached = await this.#cache.readString(cacheKey);
+
+    if (cached.present) {
+      try {
+        const parsed = cachedTokenDetailsSchema.safeParse(JSON.parse(cached.value));
+
+        if (parsed.success) {
+          return ok(parsed.data);
+        }
+
+        await this.#cache.remove(cacheKey);
+      } catch {
+        await this.#cache.remove(cacheKey);
+      }
+    }
+
+    let inFlight = this.#inFlightTokenDetails.get(cacheKey);
+
+    if (inFlight === undefined) {
+      const gateway = this.#tokenDetailsGateway;
+
+      inFlight = gateway.fetchTokenDetailView(cleanMint, input.timeframe).finally(() => {
+        this.#inFlightTokenDetails.delete(cacheKey);
+      });
+      this.#inFlightTokenDetails.set(cacheKey, inFlight);
+    }
+
+    const result = await inFlight;
+
+    if (result.ok) {
+      const ttlSeconds =
+        input.timeframe === "7D" || input.timeframe === "30D" || input.timeframe === "ALL"
+          ? TOKEN_DETAIL_LONG_TTL_SECONDS
+          : TOKEN_DETAIL_FRESH_TTL_SECONDS;
+
+      await this.#cache.writeString({
+        key: cacheKey,
+        value: JSON.stringify(result.value),
+        ttlSeconds,
+      });
     }
 
     return result;

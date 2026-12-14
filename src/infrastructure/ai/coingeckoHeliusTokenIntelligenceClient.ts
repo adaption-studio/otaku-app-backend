@@ -3,6 +3,13 @@ import { z } from "zod";
 import type { CoingeckoConfig, JupiterConfig } from "@/config/environment.ts";
 import type { OnChainTokenSafetyReport, TokenIntelligenceGateway } from "@/domain/ai/ports.ts";
 import type { TokenInfoContract, TokenSummaryContract } from "@/domain/ai/schemas.ts";
+import type {
+  TokenCandlePoint,
+  TokenDetailsGateway,
+  TokenDetailsTimeframe,
+  TokenDetailsView,
+  TokenSocialLinksRecord,
+} from "@/domain/market/ports.ts";
 import type { SolanaRpcUpstream } from "@/domain/rpc/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { AppError } from "@/shared/errors.ts";
@@ -31,8 +38,10 @@ const cgOnchainTokenReplySchema = z.object({
   included: z
     .array(
       z.object({
+        id: z.string().optional(),
         attributes: z
           .object({
+            address: z.string().optional(),
             price_change_percentage: z
               .object({
                 h24: z.union([z.string(), z.number()]).nullable().optional(),
@@ -46,6 +55,27 @@ const cgOnchainTokenReplySchema = z.object({
     .optional(),
 });
 
+const cgOnchainTokenInfoSchema = z.object({
+  data: z.object({
+    attributes: z.object({
+      description: z.string().nullable().optional(),
+      websites: z.array(z.string()).nullable().optional(),
+      twitter_handle: z.string().nullable().optional(),
+      telegram_handle: z.string().nullable().optional(),
+      discord_url: z.string().nullable().optional(),
+      image_url: z.string().nullable().optional(),
+    }),
+  }),
+});
+
+const cgOhlcvResponseSchema = z.object({
+  data: z.object({
+    attributes: z.object({
+      ohlcv_list: z.array(z.tuple([z.number(), z.number(), z.number(), z.number(), z.number(), z.number()])),
+    }),
+  }),
+});
+
 const jupiterSearchTokenSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -54,9 +84,12 @@ const jupiterSearchTokenSchema = z.object({
   usdPrice: z.number().nullable().optional(),
   mcap: z.number().nullable().optional(),
   fdv: z.number().nullable().optional(),
+  holderCount: z.number().nullable().optional(),
+  isVerified: z.boolean().nullable().optional(),
   audit: z
     .object({
       isSus: z.boolean().optional(),
+      topHoldersPercentage: z.number().nullable().optional(),
     })
     .optional(),
   stats24h: z
@@ -130,7 +163,128 @@ function toNullableNumber(raw: string | number | null | undefined): number | nul
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export class CoinGeckoHeliusTokenIntelligenceClient implements TokenIntelligenceGateway {
+function sanitizeHttpsUrl(raw: string | null | undefined): string | undefined {
+  if (raw === null || raw === undefined) {
+    return undefined;
+  }
+
+  const trimmed = raw.trim();
+
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+
+    return parsed.protocol === "https:" ? parsed.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildHandleUrl(base: string, handle: string | null | undefined): string | undefined {
+  if (handle === null || handle === undefined) {
+    return undefined;
+  }
+
+  const clean = handle.trim().replace(/^@+/u, "");
+
+  if (clean.length === 0 || clean.length > 64 || !/^[\w.-]+$/u.test(clean)) {
+    return undefined;
+  }
+
+  return `${base}${clean}`;
+}
+
+interface OhlcvQueryParams {
+  readonly bucket: "minute" | "hour" | "day";
+  readonly aggregate: number;
+  readonly limit: number;
+}
+
+function resolveOhlcvParams(timeframe: TokenDetailsTimeframe): OhlcvQueryParams {
+  switch (timeframe) {
+    case "1H":
+      return { bucket: "minute", aggregate: 1, limit: 60 };
+    case "6H":
+      return { bucket: "minute", aggregate: 15, limit: 24 };
+    case "12H":
+      return { bucket: "minute", aggregate: 15, limit: 48 };
+    case "24H":
+      return { bucket: "hour", aggregate: 1, limit: 24 };
+    case "7D":
+      return { bucket: "hour", aggregate: 4, limit: 42 };
+    case "30D":
+      return { bucket: "day", aggregate: 1, limit: 30 };
+    case "ALL":
+      return { bucket: "day", aggregate: 1, limit: 90 };
+  }
+}
+
+function deriveRiskLevel(input: {
+  readonly mintRevoked: boolean;
+  readonly freezeRevoked: boolean;
+  readonly top10Pct: number | null;
+  readonly liquidityUsd: number;
+  readonly isVerified: boolean;
+}): "Low" | "Medium" | "High" {
+  if (input.isVerified && input.mintRevoked && input.freezeRevoked && input.liquidityUsd >= 250_000) {
+    return "Low";
+  }
+
+  if (!input.mintRevoked || !input.freezeRevoked || (input.top10Pct !== null && input.top10Pct > 55)) {
+    return "High";
+  }
+
+  if (input.liquidityUsd < 50_000 || (input.top10Pct !== null && input.top10Pct > 35)) {
+    return "Medium";
+  }
+
+  return "Low";
+}
+
+function buildQuickAiReview(input: {
+  readonly symbol: string;
+  readonly riskLevel: "Low" | "Medium" | "High";
+  readonly liquidityUsd: number;
+  readonly volume24hUsd: number;
+  readonly mintRevoked: boolean;
+  readonly freezeRevoked: boolean;
+  readonly isVerified: boolean;
+}): string {
+  const parts: string[] = [];
+
+  if (input.isVerified) {
+    parts.push(`${input.symbol} is a verified Solana token`);
+  } else {
+    parts.push(`${input.symbol} is an unverified Solana SPL token`);
+  }
+
+  if (input.liquidityUsd >= 1_000_000) {
+    parts.push("with deep DEX liquidity");
+  } else if (input.liquidityUsd >= 100_000) {
+    parts.push("with moderate DEX liquidity");
+  } else if (input.liquidityUsd > 0) {
+    parts.push("with thin DEX liquidity (higher slippage risk)");
+  }
+
+  if (input.mintRevoked && input.freezeRevoked) {
+    parts.push("and both mint and freeze authorities revoked.");
+  } else {
+    parts.push("— review active mint/freeze authorities before trading.");
+  }
+
+  if (input.volume24hUsd >= 1_000_000) {
+    parts.push("Strong 24h trading activity.");
+  }
+
+  return `${parts.join(" ")} Risk profile: ${input.riskLevel}.`;
+}
+
+export class CoinGeckoHeliusTokenIntelligenceClient
+  implements TokenIntelligenceGateway, TokenDetailsGateway
+{
   readonly #coingecko: CoingeckoConfig;
   readonly #jupiter: JupiterConfig;
   readonly #rpcUpstream: SolanaRpcUpstream;
@@ -470,6 +624,271 @@ export class CoinGeckoHeliusTokenIntelligenceClient implements TokenIntelligence
         imageUrl: content.links?.image,
         websiteUrl: content.links?.external_url,
       };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async fetchTokenDetailView(
+    mint: string,
+    timeframe: TokenDetailsTimeframe,
+  ): Promise<Result<TokenDetailsView, AppError>> {
+    const [cgResult, infoMeta, jupMatch, safetyResult, assetMeta] = await Promise.all([
+      this.#fetchCoinGeckoToken(mint),
+      this.#fetchCoinGeckoTokenInfo(mint),
+      this.#fetchJupiterTokenByMint(mint),
+      this.checkTokenSafety(mint),
+      this.#fetchHeliusAssetMetadata(mint),
+    ]);
+
+    if (!cgResult.ok && jupMatch === undefined && assetMeta === undefined) {
+      return cgResult;
+    }
+
+    const attrs = cgResult.ok ? cgResult.value.data.attributes : undefined;
+    const topPoolEntry = cgResult.ok ? cgResult.value.included?.[0] : undefined;
+    const topPool = topPoolEntry?.attributes;
+    const safety = safetyResult.ok ? safetyResult.value : undefined;
+
+    const topPoolAddress =
+      topPool?.address ??
+      (topPoolEntry?.id?.startsWith("solana_") ? topPoolEntry.id.slice("solana_".length) : undefined);
+
+    const candles =
+      topPoolAddress !== undefined && topPoolAddress.length >= 32
+        ? await this.#fetchPoolOhlcv(topPoolAddress, timeframe)
+        : [];
+
+    const name = attrs?.name ?? jupMatch?.name ?? assetMeta?.name ?? mint.slice(0, 8);
+    const symbol = (attrs?.symbol ?? jupMatch?.symbol ?? assetMeta?.symbol ?? "TOKEN").toUpperCase();
+
+    const rawIcon =
+      jupMatch?.icon ??
+      (attrs?.image_url === "missing.png" ? undefined : attrs?.image_url) ??
+      (infoMeta?.imageUrl === "missing.png" ? undefined : infoMeta?.imageUrl) ??
+      assetMeta?.imageUrl ??
+      "";
+
+    const icon = sanitizeHttpsUrl(rawIcon) ?? "";
+    const priceUsd = toNullableNumber(attrs?.price_usd) ?? jupMatch?.usdPrice ?? 0;
+
+    const changePercent =
+      toNullableNumber(topPool?.price_change_percentage?.h24) ??
+      jupMatch?.stats24h?.priceChange ??
+      0;
+
+    const priorPrice = changePercent !== -100 ? priceUsd / (1 + changePercent / 100) : priceUsd;
+    const changeAmountUsd = Number.isFinite(priorPrice) ? priceUsd - priorPrice : 0;
+
+    const marketCapUsd =
+      toNullableNumber(attrs?.market_cap_usd) ??
+      toNullableNumber(attrs?.fdv_usd) ??
+      jupMatch?.mcap ??
+      jupMatch?.fdv ??
+      0;
+
+    const liquidityUsd =
+      toNullableNumber(attrs?.total_reserve_in_usd) ??
+      toNullableNumber(topPool?.reserve_in_usd) ??
+      0;
+
+    const jupVol24h =
+      jupMatch?.stats24h !== undefined
+        ? (jupMatch.stats24h.buyVolume ?? 0) + (jupMatch.stats24h.sellVolume ?? 0)
+        : 0;
+
+    const volume24hUsd = toNullableNumber(attrs?.volume_usd?.h24) ?? jupVol24h;
+    const holders = jupMatch?.holderCount ?? null;
+    const top10HoldersPct = safety?.top10HoldersPct ?? jupMatch?.audit?.topHoldersPercentage ?? null;
+    const isVerified = jupMatch?.isVerified === true;
+    const mintAuthorityRevoked = safety?.mintAuthorityRevoked ?? true;
+    const freezeAuthorityRevoked = safety?.freezeAuthorityRevoked ?? true;
+
+    const riskLevel = deriveRiskLevel({
+      mintRevoked: mintAuthorityRevoked,
+      freezeRevoked: freezeAuthorityRevoked,
+      top10Pct: top10HoldersPct,
+      liquidityUsd,
+      isVerified,
+    });
+
+    const socials: TokenSocialLinksRecord = {
+      website: sanitizeHttpsUrl(infoMeta?.website ?? assetMeta?.websiteUrl),
+      x: buildHandleUrl("https://x.com/", infoMeta?.twitterHandle),
+      telegram: buildHandleUrl("https://t.me/", infoMeta?.telegramHandle),
+      discord: sanitizeHttpsUrl(infoMeta?.discordUrl),
+    };
+
+    const description =
+      infoMeta?.description?.trim() ||
+      assetMeta?.description?.trim() ||
+      `${name} ($${symbol}) is an SPL token on the Solana blockchain.`;
+
+    const prices: number[] = [];
+
+    for (const candle of candles) {
+      prices.push(candle.close);
+    }
+
+    if (prices.length === 0 && priceUsd > 0) {
+      prices.push(priorPrice > 0 ? priorPrice : priceUsd, priceUsd);
+    }
+
+    return ok({
+      mint,
+      name,
+      symbol,
+      icon,
+      priceUsd,
+      changePercent,
+      changeAmountUsd,
+      marketCapUsd,
+      liquidityUsd,
+      volume24hUsd,
+      holders,
+      top10HoldersPct,
+      riskLevel,
+      isVerified,
+      mintAuthorityRevoked,
+      freezeAuthorityRevoked,
+      description,
+      quickAiReview: buildQuickAiReview({
+        symbol,
+        riskLevel,
+        liquidityUsd,
+        volume24hUsd,
+        mintRevoked: mintAuthorityRevoked,
+        freezeRevoked: freezeAuthorityRevoked,
+        isVerified,
+      }),
+      socials,
+      timeframe,
+      candles,
+      prices,
+    });
+  }
+
+  async #fetchCoinGeckoTokenInfo(mint: string): Promise<
+    | {
+        readonly description?: string | undefined;
+        readonly website?: string | undefined;
+        readonly twitterHandle?: string | undefined;
+        readonly telegramHandle?: string | undefined;
+        readonly discordUrl?: string | undefined;
+        readonly imageUrl?: string | undefined;
+      }
+    | undefined
+  > {
+    const url = new URL(`${this.#coingecko.baseUrl}/onchain/networks/solana/tokens/${encodeURIComponent(mint)}/info`);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildCoinGeckoHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        return undefined;
+      }
+
+      const parsed = cgOnchainTokenInfoSchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        return undefined;
+      }
+
+      const attrs = parsed.data.data.attributes;
+
+      return {
+        description: attrs.description ?? undefined,
+        website: attrs.websites?.[0],
+        twitterHandle: attrs.twitter_handle ?? undefined,
+        telegramHandle: attrs.telegram_handle ?? undefined,
+        discordUrl: attrs.discord_url ?? undefined,
+        imageUrl: attrs.image_url ?? undefined,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #fetchPoolOhlcv(
+    poolAddress: string,
+    timeframe: TokenDetailsTimeframe,
+  ): Promise<readonly TokenCandlePoint[]> {
+    const { bucket, aggregate, limit } = resolveOhlcvParams(timeframe);
+
+    const url = new URL(
+      `${this.#coingecko.baseUrl}/onchain/networks/solana/pools/${encodeURIComponent(poolAddress)}/ohlcv/${bucket}`,
+    );
+
+    url.searchParams.set("aggregate", String(aggregate));
+    url.searchParams.set("limit", String(limit));
+    url.searchParams.set("currency", "usd");
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildCoinGeckoHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        return [];
+      }
+
+      const parsed = cgOhlcvResponseSchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        return [];
+      }
+
+      const points: TokenCandlePoint[] = [];
+
+      for (const row of parsed.data.data.attributes.ohlcv_list) {
+        points.push({
+          timestamp: row[0],
+          open: row[1],
+          high: row[2],
+          low: row[3],
+          close: row[4],
+        });
+      }
+
+      points.sort((left, right) => left.timestamp - right.timestamp);
+
+      return points;
+    } catch {
+      return [];
+    }
+  }
+
+  async #fetchJupiterTokenByMint(
+    mint: string,
+  ): Promise<z.infer<typeof jupiterSearchTokenSchema> | undefined> {
+    const url = new URL(`${this.#jupiter.baseUrl}/tokens/v2/search`);
+
+    url.searchParams.set("query", mint);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildJupiterHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        return undefined;
+      }
+
+      const parsed = z.array(jupiterSearchTokenSchema).safeParse(await response.json());
+
+      if (!parsed.success) {
+        return undefined;
+      }
+
+      return parsed.data.find((token) => token.id === mint);
     } catch {
       return undefined;
     }

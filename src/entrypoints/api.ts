@@ -220,8 +220,16 @@ function bootApi(): void {
     pushQueue,
   });
 
+  const tokenIntelligenceClient = new CoinGeckoHeliusTokenIntelligenceClient(
+    config.coingecko,
+    config.jupiter,
+    solanaRpcUpstream,
+    logger,
+  );
+
   const marketService = new MarketDiscoveryApplicationService({
     gateway: coingeckoMarketClient,
+    tokenDetailsGateway: tokenIntelligenceClient,
     cache,
     logger,
     fxRateResolver: portfolioService,
@@ -247,12 +255,7 @@ function bootApi(): void {
     memoryRepository: new PostgresAiMemoryRepository(sql),
     portfolioService,
     marketService,
-    tokenIntelligence: new CoinGeckoHeliusTokenIntelligenceClient(
-      config.coingecko,
-      config.jupiter,
-      solanaRpcUpstream,
-      logger,
-    ),
+    tokenIntelligence: tokenIntelligenceClient,
     clock,
     logger,
   });
