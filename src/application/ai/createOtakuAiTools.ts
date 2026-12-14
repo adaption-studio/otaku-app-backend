@@ -41,173 +41,223 @@ function mapCategoryToMarketTab(
   }
 }
 
+function formatToolError(error: Error | string): string {
+  return error instanceof Error ? error.message : error;
+}
+
 export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
   return {
     agentMemory: tool({
       description:
-        "Manage persistent user memory (trading preferences, watchlists, notes). Keyed by logical names.",
+        "Save, load, or clear persistent per-user memory (trading style, watchlists, preferences). Pass valueJson as a JSON-encoded string when saving, or null otherwise.",
+      strict: true,
       inputSchema: z.object({
-        action: z.enum(["save", "load", "clear"]),
-        key: z.string().trim().min(1).max(120),
-        value: jsonValueSchema.optional(),
+        action: z.enum(["save", "load", "clear"]).describe("Memory operation to perform."),
+        key: z.string().min(1).max(120).describe("Logical memory key, or 'all' when clearing everything."),
+        valueJson: z
+          .string()
+          .nullable()
+          .describe("JSON-encoded value to save when action is 'save'; null for load/clear."),
       }),
-      execute: async ({ action, key, value }) => {
-        if (action === "save") {
-          if (value === undefined) {
-            return { success: false, error: "value is required when action is save." };
+      execute: async ({ action, key, valueJson }) => {
+        try {
+          const cleanKey = key.trim();
+
+          if (action === "save") {
+            if (valueJson === null || valueJson.trim().length === 0) {
+              return { ok: false, error: "valueJson is required when action is 'save'." };
+            }
+
+            let parsedValue = jsonValueSchema.safeParse(valueJson);
+
+            try {
+              parsedValue = jsonValueSchema.safeParse(JSON.parse(valueJson));
+            } catch {
+              parsedValue = jsonValueSchema.safeParse(valueJson);
+            }
+
+            if (!parsedValue.success) {
+              return { ok: false, error: "valueJson must be valid JSON or a plain string." };
+            }
+
+            await deps.memoryRepository.setKey(
+              deps.walletId,
+              cleanKey,
+              parsedValue.data,
+              deps.clock.nowDate(),
+            );
+
+            return { ok: true, message: `Saved memory key '${cleanKey}'.` };
           }
 
-          await deps.memoryRepository.setKey(deps.walletId, key, value, deps.clock.nowDate());
+          if (action === "load") {
+            const all = await deps.memoryRepository.getAll(deps.walletId);
+            const entry = all[cleanKey];
 
-          return { success: true, message: `Saved memory key '${key}'.` };
+            return {
+              ok: true,
+              key: cleanKey,
+              exists: entry !== undefined,
+              data: entry ?? null,
+            };
+          }
+
+          if (cleanKey === "all") {
+            await deps.memoryRepository.clearAll(deps.walletId);
+
+            return { ok: true, message: "Cleared all user memory." };
+          }
+
+          const removed = await deps.memoryRepository.deleteKey(deps.walletId, cleanKey);
+
+          return { ok: true, removed, key: cleanKey };
+        } catch (error) {
+          deps.logger.error({
+            event: "ai.tool.agent_memory_error",
+            detail: formatToolError(error instanceof Error ? error : String(error)),
+          });
+
+          return { ok: false, error: "Memory operation failed." };
         }
-
-        if (action === "load") {
-          const all = await deps.memoryRepository.getAll(deps.walletId);
-          const entry = all[key];
-
-          return {
-            success: true,
-            key,
-            exists: entry !== undefined,
-            data: entry ?? null,
-          };
-        }
-
-        if (key === "all") {
-          await deps.memoryRepository.clearAll(deps.walletId);
-
-          return { success: true, message: "Cleared all memory." };
-        }
-
-        const removed = await deps.memoryRepository.deleteKey(deps.walletId, key);
-
-        return { success: true, removed, key };
       },
     }),
 
     getMarketData: tool({
       description:
-        "Fetch Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter.",
+        "Fetch live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter. Use when the user asks what is trending, top gainers, or new tokens.",
+      strict: true,
       inputSchema: z.object({
-        category: z.enum([
-          "trending",
-          "new_pairs",
-          "market_cap",
-          "volume",
-          "top_picks",
-          "gainers",
-          "stocks",
-        ]),
-        limit: z.number().int().min(1).max(25).default(10),
+        category: z
+          .enum(["trending", "new_pairs", "market_cap", "volume", "top_picks", "gainers", "stocks"])
+          .describe("Discovery category to fetch."),
+        limit: z.number().int().min(1).max(25).describe("Number of tokens to return (e.g. 5 or 10)."),
       }),
       execute: async ({ category, limit }) => {
-        const tab = mapCategoryToMarketTab(category);
+        try {
+          const tab = mapCategoryToMarketTab(category);
 
-        const result = await deps.marketService.listTokens({
-          tab,
-          limit,
-          walletId: deps.walletId,
-        });
-
-        if (!result.ok) {
-          deps.logger.warn({
-            event: "ai.tool.get_market_data_failed",
-            detail: `category=${category} reason=${result.error.message}`,
+          const result = await deps.marketService.listTokens({
+            tab,
+            limit,
+            walletId: deps.walletId,
           });
 
-          return { error: result.error.message };
+          if (!result.ok) {
+            deps.logger.warn({
+              event: "ai.tool.get_market_data_failed",
+              detail: `category=${category} reason=${result.error.message}`,
+            });
+
+            return { ok: false, error: result.error.message };
+          }
+
+          const tokens = result.value.items.map((item) => ({
+            name: item.name,
+            symbol: item.symbol,
+            address: item.mint,
+            iconUrl: item.icon,
+            price: item.price,
+            priceChange: item.priceChange,
+            marketCap: item.marketCap,
+            volume: item.volume,
+          }));
+
+          return {
+            ok: true,
+            category,
+            currency: result.value.currency,
+            tokens,
+          };
+        } catch (error) {
+          return { ok: false, error: formatToolError(error instanceof Error ? error : String(error)) };
         }
-
-        const tokens = result.value.items.map((item) => ({
-          name: item.name,
-          symbol: item.symbol,
-          address: item.mint,
-          iconUrl: item.icon,
-          price: item.price,
-          priceChange: item.priceChange,
-          marketCap: item.marketCap,
-          volume: item.volume,
-        }));
-
-        return {
-          category,
-          currency: result.value.currency,
-          tokens,
-        };
       },
     }),
 
     getTokenDetails: tool({
       description:
-        "Deep dive on a single Solana token mint using CoinGecko Pro + Helius DAS + on-chain holder/authority checks.",
+        "Deep dive on a single Solana token mint address using CoinGecko Pro + Helius DAS + on-chain holder/authority audit. Always call searchTokens first if you only have a symbol like 'BONK' or 'JUP'.",
+      strict: true,
       inputSchema: z.object({
-        mint: z.string().trim().min(32).max(44),
+        mint: z.string().min(32).max(44).describe("Base58 Solana token mint address."),
       }),
       execute: async ({ mint }) => {
-        if (!decodeSolanaPublicKey(mint).ok) {
-          return { error: "Invalid Solana token mint address." };
+        const cleanMint = mint.trim();
+
+        if (!decodeSolanaPublicKey(cleanMint).ok) {
+          return { ok: false, error: "Invalid Solana token mint address. Call searchTokens first to get a valid mint." };
         }
 
-        const result = await deps.tokenIntelligence.fetchTokenDetails(mint);
+        const result = await deps.tokenIntelligence.fetchTokenDetails(cleanMint);
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
-        return { token: result.value };
+        return { ok: true, token: result.value };
       },
     }),
 
     searchTokens: tool({
-      description: "Search verified Solana tokens by name, ticker symbol, or mint address.",
+      description:
+        "Search verified Solana tokens by name, ticker symbol (e.g. 'SOL', 'BONK', 'JUP'), or mint address. Filters out flagged scam tokens.",
+      strict: true,
       inputSchema: z.object({
-        query: z.string().trim().min(1).max(120),
-        limit: z.number().int().min(1).max(10).default(5),
+        query: z.string().min(1).max(120).describe("Token symbol, name, or mint address to search."),
+        limit: z.number().int().min(1).max(10).describe("Maximum number of results (e.g. 5)."),
       }),
       execute: async ({ query, limit }) => {
-        const result = await deps.tokenIntelligence.searchTokens(query, limit);
+        const result = await deps.tokenIntelligence.searchTokens(query.trim(), limit);
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
-        return { tokens: result.value };
+        return { ok: true, tokens: result.value };
       },
     }),
 
     checkTokenSafety: tool({
       description:
-        "On-chain Solana token safety audit via Helius DAS and RPC (mint authority, freeze authority, top-10 holder concentration).",
+        "Run an on-chain Solana token safety audit via Helius DAS and RPC (checks mint authority, freeze authority, and top-10 holder concentration).",
+      strict: true,
       inputSchema: z.object({
-        mint: z.string().trim().min(32).max(44),
+        mint: z.string().min(32).max(44).describe("Base58 Solana token mint address."),
       }),
       execute: async ({ mint }) => {
-        if (!decodeSolanaPublicKey(mint).ok) {
-          return { error: "Invalid Solana token mint address." };
+        const cleanMint = mint.trim();
+
+        if (!decodeSolanaPublicKey(cleanMint).ok) {
+          return { ok: false, error: "Invalid Solana token mint address." };
         }
 
-        const result = await deps.tokenIntelligence.checkTokenSafety(mint);
+        const result = await deps.tokenIntelligence.checkTokenSafety(cleanMint);
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
-        return { report: result.value };
+        return { ok: true, report: result.value };
       },
     }),
 
     analyzeWallet: tool({
       description:
-        "Summarize token balances, total portfolio value, and NFT count for the user's wallet or any Solana address (Helius DAS + CoinGecko Pro).",
+        "Summarize token balances, total portfolio value, and NFT count for the authenticated user's wallet (pass address=null) or any specific Solana wallet address.",
+      strict: true,
       inputSchema: z.object({
-        address: z.string().trim().min(32).max(44).optional(),
+        address: z
+          .string()
+          .min(32)
+          .max(44)
+          .nullable()
+          .describe("Base58 Solana wallet address, or null to inspect the authenticated user's own wallet."),
       }),
       execute: async ({ address }) => {
-        const target = address ?? deps.publicKey;
+        const target = address !== null ? address.trim() : deps.publicKey;
 
         if (!decodeSolanaPublicKey(target).ok) {
-          return { error: "Invalid Solana wallet address." };
+          return { ok: false, error: "Invalid Solana wallet address." };
         }
 
         const portfolio = await deps.portfolioService.getUnifiedPortfolio({
@@ -217,10 +267,11 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         });
 
         if (!portfolio.ok) {
-          return { error: portfolio.error.message };
+          return { ok: false, error: portfolio.error.message };
         }
 
         return {
+          ok: true,
           wallet: target,
           currency: portfolio.value.currency,
           totalBalance: portfolio.value.totalBalance,
@@ -234,16 +285,22 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     getWalletTransactionHistory: tool({
       description:
-        "Fetch recent decoded Solana transactions (swaps, transfers) via Helius Parsed Events for the user's wallet or a specified address.",
+        "Fetch recent decoded Solana transactions (swaps, transfers) via Helius Parsed Events. Pass address=null for the authenticated user's own wallet.",
+      strict: true,
       inputSchema: z.object({
-        address: z.string().trim().min(32).max(44).optional(),
-        limit: z.number().int().min(1).max(25).default(10),
+        address: z
+          .string()
+          .min(32)
+          .max(44)
+          .nullable()
+          .describe("Base58 Solana wallet address, or null for the authenticated user's wallet."),
+        limit: z.number().int().min(1).max(25).describe("Number of recent transactions (e.g. 10)."),
       }),
       execute: async ({ address, limit }) => {
-        const target = address ?? deps.publicKey;
+        const target = address !== null ? address.trim() : deps.publicKey;
 
         if (!decodeSolanaPublicKey(target).ok) {
-          return { error: "Invalid Solana wallet address." };
+          return { ok: false, error: "Invalid Solana wallet address." };
         }
 
         const result = await deps.portfolioService.getTransactionHistory({
@@ -252,10 +309,11 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         });
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
         return {
+          ok: true,
           wallet: target,
           transactions: result.value.items,
           nextCursor: result.value.nextCursor.present ? result.value.nextCursor.value : null,
@@ -264,35 +322,41 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
     }),
 
     resolveSolanaDomain: tool({
-      description: "Resolve a .sol Bonfida SNS domain name to its Solana wallet address.",
+      description: "Resolve a .sol Bonfida SNS domain name (e.g. 'toly.sol') to its Solana wallet address.",
+      strict: true,
       inputSchema: z.object({
-        domain: z.string().trim().min(5).max(128),
+        domain: z.string().min(5).max(128).describe("The .sol domain name to resolve."),
       }),
       execute: async ({ domain }) => {
-        const result = await deps.portfolioService.resolveSolanaDomain(domain);
+        const result = await deps.portfolioService.resolveSolanaDomain(domain.trim());
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
-        return { domain, address: result.value };
+        return { ok: true, domain: domain.trim(), address: result.value };
       },
     }),
 
     getNftCollection: tool({
       description:
         "Get Solana NFT collection floor price, 24h volume, market cap, and links from CoinGecko Pro.",
+      strict: true,
       inputSchema: z.object({
-        collectionId: z.string().trim().min(2).max(100),
+        collectionId: z
+          .string()
+          .min(2)
+          .max(100)
+          .describe("CoinGecko NFT collection slug id (e.g. 'mad-lads')."),
       }),
       execute: async ({ collectionId }) => {
-        const result = await deps.portfolioService.getNftCollectionStats(collectionId);
+        const result = await deps.portfolioService.getNftCollectionStats(collectionId.trim());
 
         if (!result.ok) {
-          return { error: result.error.message };
+          return { ok: false, error: result.error.message };
         }
 
-        return { collection: result.value };
+        return { ok: true, collection: result.value };
       },
     }),
   };
