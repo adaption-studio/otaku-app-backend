@@ -23,7 +23,6 @@ const VALID_TEST_ENV: EnvironmentVariablesInput = {
   JWT_ACCESS_SECRET: "test_jwt_secret_with_at_least_32_characters_entropy",
   RPC_TOKEN_SECRET: "test_rpc_secret_with_at_least_32_characters_entropy",
   SOLANA_WEBHOOK_SECRET: "test_sol_secret_with_at_least_32_characters_entropy",
-  COINGECKO_WEBHOOK_SECRET: "test_cge_secret_with_at_least_32_characters_entropy",
   S3_ACCESS_KEY_ID: "test_s3_access_key_id_non_placeholder",
   S3_SECRET_ACCESS_KEY: "test_s3_secret_access_key_non_placeholder_entropy",
 };
@@ -207,7 +206,7 @@ describe("Pure Bun.serve HTTP transport, readiness probes & security headers", (
     const checkReadiness = new CheckReadinessUseCase([]);
 
     const server = createApiServer({
-      config: buildTestConfig({ APP_ENV: "production", JWT_ACCESS_SECRET: "prod_jwt_secret_with_at_least_32_characters_entropy", RPC_TOKEN_SECRET: "prod_rpc_secret_with_at_least_32_characters_entropy", SOLANA_WEBHOOK_SECRET: "prod_sol_secret_with_at_least_32_characters_entropy", COINGECKO_WEBHOOK_SECRET: "prod_cge_secret_with_at_least_32_characters_entropy" }),
+      config: buildTestConfig({ APP_ENV: "production", JWT_ACCESS_SECRET: "prod_jwt_secret_with_at_least_32_characters_entropy", RPC_TOKEN_SECRET: "prod_rpc_secret_with_at_least_32_characters_entropy", SOLANA_WEBHOOK_SECRET: "prod_sol_secret_with_at_least_32_characters_entropy" }),
       logger,
       checkReadiness,
     });

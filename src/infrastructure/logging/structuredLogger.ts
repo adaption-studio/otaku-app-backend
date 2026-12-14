@@ -29,7 +29,7 @@ const BEARER_REDACTION_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu;
 
 const PROTOCOL_TOKEN_PATTERN = /otaku\.[A-Za-z0-9._~+/-]+=*/giu;
 
-const QUERY_SECRET_PATTERN = /([?&](?:api[-_]?key|token|secret)=)[^&\s]+/giu;
+const QUERY_SECRET_PATTERN = /([?&](?:[\w-]*api[-_]?key|token|secret)=)[^&\s]+/giu;
 
 export function redactSensitiveText(text: string): string {
   return text

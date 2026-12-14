@@ -200,7 +200,6 @@ function startTradingHarness() {
     JWT_ACCESS_SECRET: "trading_jwt_secret_minimum_32_characters_long_key",
     RPC_TOKEN_SECRET: "trading_rpc_secret_minimum_32_characters_long_key",
     SOLANA_WEBHOOK_SECRET: "trading_sol_secret_minimum_32_characters_long_key",
-    COINGECKO_WEBHOOK_SECRET: "trading_cge_secret_minimum_32_characters_long_key",
   });
 
   if (!configResult.ok) {

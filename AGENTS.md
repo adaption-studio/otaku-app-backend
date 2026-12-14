@@ -14,7 +14,7 @@ Every contributor and AI coding agent MUST read and obey these rules before writ
   - Zero hardcoded API keys, RPC URLs with embedded tokens, webhook secrets, internal IPs, or personal data anywhere in source, tests, fixtures, or commit history.
   - Every environment variable must be documented in `.env.example` with safe placeholder values and validated at startup.
   - Preserve third-party licenses and provenance notices (including `tools/oxlint/anti-slop/vendor/**` and `UPSTREAM.md`).
-- **Resource Budget**: The full Coolify stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, dual Redis 7.2+ instances, Cloudflare R2 / Garage S3, Beszel, Dozzle) must run comfortably within **< 4 GB total RAM** on a 6 vCPU / 8–12 GB RAM / 100 GB NVMe / 300 Mbit/s server.
+- **Resource Budget**: The full production stack (`otaku-api`, `otaku-worker`, PostgreSQL 17, Redis 7.2+, and S3-compatible object storage) must remain platform-agnostic (deployable via Docker on Render, Railway, Coolify, Fly.io, or any container host) and run comfortably within **< 4 GB total RAM**.
 
 ---
 

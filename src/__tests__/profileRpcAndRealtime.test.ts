@@ -181,7 +181,6 @@ function createHarness() {
     JWT_ACCESS_SECRET: "phase2_jwt_secret_minimum_32_characters_long_key",
     RPC_TOKEN_SECRET: "phase2_rpc_secret_minimum_32_characters_long_key",
     SOLANA_WEBHOOK_SECRET: "phase2_sol_secret_minimum_32_characters_long_key",
-    COINGECKO_WEBHOOK_SECRET: "phase2_cge_secret_minimum_32_characters_long_key",
   });
 
   if (!configResult.ok) {
@@ -295,7 +294,7 @@ describe("User Profile, Cloudflare R2 S3 Avatar Upload, Secured RPC Proxy & Real
         body: JSON.stringify({
           username: "satoshi_sol",
           displayName: "Satoshi",
-          language: "ja",
+          language: "ko",
           currency: "EUR",
           transactionAlerts: false,
         }),
@@ -305,7 +304,7 @@ describe("User Profile, Cloudflare R2 S3 Avatar Upload, Secured RPC Proxy & Real
       const updated = profileEnvelopeSchema.parse(await patchRes.json());
 
       expect(updated.data.username).toBe("satoshi_sol");
-      expect(updated.data.language).toBe("ja");
+      expect(updated.data.language).toBe("ko");
       expect(updated.data.currency).toBe("EUR");
       expect(updated.data.transactionAlerts).toBe(false);
 

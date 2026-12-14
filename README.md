@@ -51,7 +51,7 @@ flowchart LR
   API -->|REST + Shared WS Relay| Phoenix["Phoenix Trade Perps\n(perp-api.phoenix.trade)"]
 ```
 
-### Target Coolify Stack (< 4 GB RAM)
+### Target Production Stack (< 4 GB RAM, Platform-Agnostic)
 
 | Component                    | Role                                                                                      | Memory Target      |
 | :--------------------------- | :---------------------------------------------------------------------------------------- | :----------------- |
@@ -90,6 +90,45 @@ flowchart LR
 - `POST /api/v1/user/avatar/presign` — Generates a `120s` Cloudflare R2 SigV4 `PUT` URL via native `Bun.S3Client` (`jpeg`/`png`/`webp`, `<= 5 MB`, wallet-scoped key).
 - `POST /api/v1/user/avatar/confirm` — Verifies wallet ownership & S3 object size via `HEAD`, saves public URL, and removes replaced avatars.
 - `GET /api/v1/gamification/stats`, `GET /api/v1/gamification/rank`, `GET /api/v1/gamification/leaderboard` — User points, rank, tier, and leaderboard.
+
+### Zero-Polling Portfolio, NFTs, Wallet History, `.sol` Domains & Helius Webhooks
+
+- `GET /api/v1/portfolio` (`?no_cache=true`) — Fetches wallet token & NFT/cNFT holdings via Helius DAS `getAssetsByOwner` (`60m` cache invalidated automatically on transaction webhooks), values tokens from **shared CoinGecko Pro Redis cache** (`90s` TTL, up to `500` mints/batch + Onchain DEX fallback), and enriches Solana NFT collections with CoinGecko `/nfts/{id}` floor prices (`1h` cache).
+- `GET /api/v1/portfolio/balance-history` — 7-day portfolio USD time series recorded via zero-RPC-cost write-behind snapshots.
+- `GET /api/v1/nfts/collections/:id` — CoinGecko Pro Solana NFT collection floor price, 24h volume, market cap, banner, and social links.
+- `GET /api/v1/wallet/transactions` (`?limit=20&before=<cursor>`) — Decoded SOL & SPL transfer history via Helius Parsed Events (`POST /v1/parsed-events/transaction-history`).
+- `GET /api/v1/wallet/resolve-domain` (`?domain=vitalik.sol`) — Pure-Bun on-chain Bonfida SNS Name Registry PDA derivation & resolution (`24h` cache).
+- `POST /api/v1/webhooks/solana` — Constant-time authenticated Helius Enhanced Webhook receiver (auto-synced on wallet signup/deletion across `100,000`-address shards) that evicts stale wallet caches and pushes `wallet.portfolio.invalidate` over WebSockets.
+
+### Market Discovery & Token Lists (CoinGecko Pro + Jupiter Tokens v2)
+
+- `GET /api/v1/market/trending`, `/gainers`, `/volume`, `/stocks`, `/market-cap`, and `GET /api/v1/new-tokens` — Global `Redis-Cache` backed (`60s–180s` TTL + `15m` stale-on-error fallback) Solana token discovery with `audit.isSus` scam-token filtering and automatic 11-currency conversion (`USD`, `SOL`, `EUR`, `GBP`, `JPY`, `NGN`, `INR`, `BRL`, `VND`, `PHP`, `PKR`).
+
+### Curated Solana dApp Directory & Expo Push Notifications
+
+- `GET /api/v1/dapps/explore`, `GET /api/v1/dapps/list`, `GET /api/v1/dapps/categories`, `POST /api/v1/dapps/visit` — 46-dApp curated Solana catalog with category filtering, search, and visit-ranked discovery (strictly allowlisted catalog domains).
+- `POST /api/v1/push/register` & `POST /api/v1/push/unregister` — Authenticated Expo Push device token management with automatic `DeviceNotRegistered` pruning and `transactionAlerts` preference enforcement via `otaku-worker` (`Redis Streams` + `Bun.cron`).
+
+### Docker Deployment (Render, Railway, Coolify, Fly.io, or Any Container Host)
+
+This repository ships a single, platform-agnostic multi-stage [Dockerfile](./Dockerfile) (`oven/bun:1.3.13-slim`, non-root `bun` user). Deploy `otaku-api` and `otaku-worker` as independent services with your managed PostgreSQL 17 and Redis 7.2+ databases:
+
+```bash
+# Build once
+docker build -t otaku-serverless .
+
+# Run database migrations (release / pre-deploy command)
+docker run --rm --env-file .env otaku-serverless bun src/entrypoints/migrate.ts
+
+# Run API service (default CMD, honors $PORT)
+docker run -p 3000:3000 --env-file .env otaku-serverless
+
+# Run Background Worker service (separate container / service)
+docker run --env-file .env otaku-serverless bun src/entrypoints/worker.ts
+```
+
+- **Render / Railway / Coolify**: Point your API service at `Dockerfile` (default command), your Worker service at the same `Dockerfile` with start command `bun src/entrypoints/worker.ts`, and set `bun src/entrypoints/migrate.ts` as your pre-deploy / release command.
+- **Single vs. Split Redis**: Setting only `REDIS_URL` works out of the box on Render/Railway; optionally set `REDIS_CACHE_URL` (`allkeys-lru`) and `REDIS_QUEUE_URL` (`noeviction` + AOF) to isolate cache from queues.
 
 ### Secured Solana JSON-RPC Proxy
 

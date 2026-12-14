@@ -25,6 +25,11 @@ export interface SecurityAuditSink {
   onRefreshTokenReuseDetected(walletId: string, familyId: string): void;
 }
 
+export interface WalletLifecycleHook {
+  onWalletRegistered(publicKey: string): void;
+  onWalletDeleted(publicKey: string): void;
+}
+
 export interface AuthUseCaseDependencies {
   readonly policy: AuthPolicyConfig;
   readonly clock: Clock;
@@ -35,6 +40,7 @@ export interface AuthUseCaseDependencies {
   readonly accessTokenService: AccessTokenService;
   readonly tokenMaterial: TokenMaterialGenerator;
   readonly auditSink: SecurityAuditSink;
+  readonly walletLifecycleHook?: WalletLifecycleHook | undefined;
 }
 
 export interface SignedChallengeProof {
@@ -188,6 +194,8 @@ export class AuthApplicationService {
       publicKey: wallet.publicKey,
     });
 
+    this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
+
     return ok({
       accessToken: issuedAccess.accessToken,
       refreshToken: rawRefreshToken,
@@ -233,6 +241,8 @@ export class AuthApplicationService {
       walletId: wallet.id,
       publicKey: wallet.publicKey,
     });
+
+    this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
 
     return ok({
       accessToken: issuedAccess.accessToken,
@@ -341,6 +351,8 @@ export class AuthApplicationService {
       command.claims.tokenId,
       remainingAccessTtl,
     );
+
+    this.#deps.walletLifecycleHook?.onWalletDeleted(command.claims.publicKey);
 
     return ok(true);
   }

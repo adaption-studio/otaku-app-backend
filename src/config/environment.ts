@@ -14,6 +14,7 @@ export interface EnvironmentVariablesInput {
   readonly PORT?: string | undefined;
   readonly HOST?: string | undefined;
   readonly PUBLIC_BASE_URL?: string | undefined;
+  readonly WEBHOOK_PUBLIC_BASE_URL?: string | undefined;
   readonly TRUST_PROXY_HEADERS?: string | undefined;
   readonly CORS_ALLOWED_ORIGINS?: string | undefined;
   readonly DATABASE_URL?: string | undefined;
@@ -35,16 +36,18 @@ export interface EnvironmentVariablesInput {
   readonly SOLANA_RPC_PRIMARY_URL?: string | undefined;
   readonly SOLANA_RPC_FALLBACK_URL?: string | undefined;
   readonly SOLANA_WEBHOOK_SECRET?: string | undefined;
+  readonly HELIUS_API_KEY?: string | undefined;
   readonly JUPITER_API_BASE_URL?: string | undefined;
   readonly JUPITER_API_KEY?: string | undefined;
   readonly JUPITER_REFERRAL_ACCOUNT?: string | undefined;
   readonly JUPITER_REFERRAL_FEE_BPS?: string | undefined;
   readonly COINGECKO_API_BASE_URL?: string | undefined;
   readonly COINGECKO_API_KEY?: string | undefined;
-  readonly COINGECKO_WEBHOOK_SECRET?: string | undefined;
   readonly PHOENIX_API_BASE_URL?: string | undefined;
   readonly PHOENIX_WS_URL?: string | undefined;
   readonly PHOENIX_BUILDER_CODE?: string | undefined;
+  readonly EXPO_PUSH_API_URL?: string | undefined;
+  readonly EXPO_ACCESS_TOKEN?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -53,6 +56,7 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     PORT: Bun.env["PORT"],
     HOST: Bun.env["HOST"],
     PUBLIC_BASE_URL: Bun.env["PUBLIC_BASE_URL"],
+    WEBHOOK_PUBLIC_BASE_URL: Bun.env["WEBHOOK_PUBLIC_BASE_URL"],
     TRUST_PROXY_HEADERS: Bun.env["TRUST_PROXY_HEADERS"],
     CORS_ALLOWED_ORIGINS: Bun.env["CORS_ALLOWED_ORIGINS"],
     DATABASE_URL: Bun.env["DATABASE_URL"],
@@ -74,16 +78,18 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     SOLANA_RPC_PRIMARY_URL: Bun.env["SOLANA_RPC_PRIMARY_URL"],
     SOLANA_RPC_FALLBACK_URL: Bun.env["SOLANA_RPC_FALLBACK_URL"],
     SOLANA_WEBHOOK_SECRET: Bun.env["SOLANA_WEBHOOK_SECRET"],
+    HELIUS_API_KEY: Bun.env["HELIUS_API_KEY"],
     JUPITER_API_BASE_URL: Bun.env["JUPITER_API_BASE_URL"],
     JUPITER_API_KEY: Bun.env["JUPITER_API_KEY"],
     JUPITER_REFERRAL_ACCOUNT: Bun.env["JUPITER_REFERRAL_ACCOUNT"],
     JUPITER_REFERRAL_FEE_BPS: Bun.env["JUPITER_REFERRAL_FEE_BPS"],
     COINGECKO_API_BASE_URL: Bun.env["COINGECKO_API_BASE_URL"],
     COINGECKO_API_KEY: Bun.env["COINGECKO_API_KEY"],
-    COINGECKO_WEBHOOK_SECRET: Bun.env["COINGECKO_WEBHOOK_SECRET"],
     PHOENIX_API_BASE_URL: Bun.env["PHOENIX_API_BASE_URL"],
     PHOENIX_WS_URL: Bun.env["PHOENIX_WS_URL"],
     PHOENIX_BUILDER_CODE: Bun.env["PHOENIX_BUILDER_CODE"],
+    EXPO_PUSH_API_URL: Bun.env["EXPO_PUSH_API_URL"],
+    EXPO_ACCESS_TOKEN: Bun.env["EXPO_ACCESS_TOKEN"],
   });
 }
 
@@ -109,10 +115,28 @@ export interface JupiterConfig {
   readonly referralFeeBps: number;
 }
 
+export interface CoingeckoConfig {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly isPro: boolean;
+}
+
+export interface HeliusWebhookConfig {
+  readonly enabled: boolean;
+  readonly apiBaseUrl: string;
+  readonly apiKey: string;
+  readonly targetWebhookUrl: string;
+}
+
 export interface PhoenixConfig {
   readonly baseUrl: string;
   readonly wsUrl: string;
   readonly builderCode: string;
+}
+
+export interface ExpoPushConfig {
+  readonly apiUrl: string;
+  readonly accessToken: string;
 }
 
 export interface AppConfig {
@@ -130,8 +154,11 @@ export interface AppConfig {
   readonly redisQueueUrl: string;
   readonly s3: S3StorageConfig;
   readonly solanaRpc: SolanaRpcConfig;
+  readonly heliusWebhook: HeliusWebhookConfig;
   readonly jupiter: JupiterConfig;
+  readonly coingecko: CoingeckoConfig;
   readonly phoenix: PhoenixConfig;
+  readonly expoPush: ExpoPushConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -140,7 +167,6 @@ export interface AppConfig {
   readonly challengeTtlSeconds: number;
   readonly rpcTokenSecret: string;
   readonly solanaWebhookSecret: string;
-  readonly coingeckoWebhookSecret: string;
 }
 
 const DEFAULT_REDIS_URL = "redis://localhost:6379/0";
@@ -150,6 +176,7 @@ const rawEnvSchema = z.object({
   PORT: z.coerce.number().int().min(0).max(65535).default(3000),
   HOST: z.string().trim().min(1).default("0.0.0.0"),
   PUBLIC_BASE_URL: z.url().default("http://localhost:3000"),
+  WEBHOOK_PUBLIC_BASE_URL: z.url().optional(),
   TRUST_PROXY_HEADERS: z
     .enum(["true", "false", "1", "0"])
     .default("false")
@@ -169,19 +196,23 @@ const rawEnvSchema = z.object({
   SOLANA_CLUSTER: z.string().trim().min(1).default("mainnet-beta"),
   SOLANA_RPC_PRIMARY_URL: z.url().default("https://api.mainnet-beta.solana.com"),
   SOLANA_RPC_FALLBACK_URL: z.url().default("https://api.mainnet-beta.solana.com"),
+  HELIUS_API_KEY: z.string().default(""),
   JUPITER_API_BASE_URL: z.url().default("https://api.jup.ag"),
   JUPITER_API_KEY: z.string().default(""),
   JUPITER_REFERRAL_ACCOUNT: z.string().default(""),
   JUPITER_REFERRAL_FEE_BPS: z.coerce.number().int().min(0).max(250).default(50),
+  COINGECKO_API_BASE_URL: z.url().default("https://pro-api.coingecko.com/api/v3"),
+  COINGECKO_API_KEY: z.string().default(""),
   PHOENIX_API_BASE_URL: z.url().default("https://perp-api.phoenix.trade"),
   PHOENIX_WS_URL: z.url().default("wss://perp-api.phoenix.trade/v1/ws"),
   PHOENIX_BUILDER_CODE: z.string().default(""),
+  EXPO_PUSH_API_URL: z.url().default("https://exp.host/--/api/v2/push/send"),
+  EXPO_ACCESS_TOKEN: z.string().default(""),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
   RPC_TOKEN_SECRET: z.string().min(MIN_SECRET_LENGTH),
   SOLANA_WEBHOOK_SECRET: z.string().min(MIN_SECRET_LENGTH),
-  COINGECKO_WEBHOOK_SECRET: z.string().min(MIN_SECRET_LENGTH),
 });
 
 function resolveRedisUrl(specificUrl: string | undefined, sharedUrl: string | undefined): string {
@@ -224,6 +255,37 @@ function hasPlaceholderSecret(secrets: readonly string[]): boolean {
   return false;
 }
 
+function resolveHeliusWebhookConfig(input: {
+  readonly primaryRpcUrl: string;
+  readonly explicitHeliusKey: string;
+  readonly webhookBaseUrl: string;
+}): HeliusWebhookConfig {
+  const rpcParsed = new URL(input.primaryRpcUrl);
+
+  const keyFromRpc = rpcParsed.hostname.endsWith("helius-rpc.com")
+    ? (rpcParsed.searchParams.get("api-key")?.trim() ?? "")
+    : "";
+
+  const apiKey = input.explicitHeliusKey.trim().length > 0
+    ? input.explicitHeliusKey.trim()
+    : keyFromRpc;
+
+  const apiBaseUrl = rpcParsed.hostname.endsWith("helius-rpc.com")
+    ? `${rpcParsed.protocol}//${rpcParsed.host}`
+    : "https://mainnet.helius-rpc.com";
+
+  const normalizedBase = input.webhookBaseUrl.replace(/\/+$/u, "");
+  const targetWebhookUrl = `${normalizedBase}/api/v1/webhooks/solana`;
+  const enabled = apiKey.length > 0 && normalizedBase.startsWith("https://");
+
+  return {
+    enabled,
+    apiBaseUrl,
+    apiKey,
+    targetWebhookUrl,
+  };
+}
+
 export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppConfig, AppError> {
   const parsed = rawEnvSchema.safeParse(source);
 
@@ -241,7 +303,6 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     data.JWT_ACCESS_SECRET,
     data.RPC_TOKEN_SECRET,
     data.SOLANA_WEBHOOK_SECRET,
-    data.COINGECKO_WEBHOOK_SECRET,
     data.S3_ACCESS_KEY_ID,
     data.S3_SECRET_ACCESS_KEY,
   ];
@@ -283,16 +344,30 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       primaryUrl: data.SOLANA_RPC_PRIMARY_URL,
       fallbackUrl: data.SOLANA_RPC_FALLBACK_URL,
     },
+    heliusWebhook: resolveHeliusWebhookConfig({
+      primaryRpcUrl: data.SOLANA_RPC_PRIMARY_URL,
+      explicitHeliusKey: data.HELIUS_API_KEY,
+      webhookBaseUrl: data.WEBHOOK_PUBLIC_BASE_URL ?? data.PUBLIC_BASE_URL,
+    }),
     jupiter: {
       baseUrl: data.JUPITER_API_BASE_URL.replace(/\/+$/u, ""),
       apiKey: data.JUPITER_API_KEY.trim(),
       referralAccount: data.JUPITER_REFERRAL_ACCOUNT.trim(),
       referralFeeBps: data.JUPITER_REFERRAL_FEE_BPS,
     },
+    coingecko: {
+      baseUrl: data.COINGECKO_API_BASE_URL.replace(/\/+$/u, ""),
+      apiKey: data.COINGECKO_API_KEY.trim(),
+      isPro: new URL(data.COINGECKO_API_BASE_URL).hostname.startsWith("pro-api."),
+    },
     phoenix: {
       baseUrl: data.PHOENIX_API_BASE_URL.replace(/\/+$/u, ""),
       wsUrl: data.PHOENIX_WS_URL,
       builderCode: data.PHOENIX_BUILDER_CODE.trim(),
+    },
+    expoPush: {
+      apiUrl: data.EXPO_PUSH_API_URL,
+      accessToken: data.EXPO_ACCESS_TOKEN.trim(),
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,
@@ -302,6 +377,5 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     challengeTtlSeconds: 300,
     rpcTokenSecret: data.RPC_TOKEN_SECRET,
     solanaWebhookSecret: data.SOLANA_WEBHOOK_SECRET,
-    coingeckoWebhookSecret: data.COINGECKO_WEBHOOK_SECRET,
   });
 }

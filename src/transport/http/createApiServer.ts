@@ -1,8 +1,12 @@
 import type { AuthApplicationService } from "@/application/auth/authUseCases.ts";
+import type { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
 import type { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
+import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
+import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { ProfileApplicationService } from "@/application/profile/profileUseCases.ts";
+import type { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import type { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import type { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
@@ -22,12 +26,17 @@ import {
   createSecuredJsonResponse,
 } from "@/transport/http/envelope.ts";
 import { buildAuthRoutes } from "@/transport/http/routes/authRoutes.ts";
+import { buildDappRoutes } from "@/transport/http/routes/dappRoutes.ts";
+import { buildMarketRoutes } from "@/transport/http/routes/marketRoutes.ts";
 import { buildPerpsRoutes } from "@/transport/http/routes/perpsRoutes.ts";
+import { buildPortfolioAndWalletRoutes } from "@/transport/http/routes/portfolioAndWalletRoutes.ts";
 import { buildPredictionRoutes } from "@/transport/http/routes/predictionRoutes.ts";
 import { buildProfileRoutes } from "@/transport/http/routes/profileRoutes.ts";
+import { buildPushRoutes } from "@/transport/http/routes/pushRoutes.ts";
 import { buildReferralRoutes } from "@/transport/http/routes/referralRoutes.ts";
 import { buildRpcRoutes } from "@/transport/http/routes/rpcRoutes.ts";
 import { buildSwapRoutes } from "@/transport/http/routes/swapRoutes.ts";
+import { buildWebhookRoutes } from "@/transport/http/routes/webhookRoutes.ts";
 import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
 
 export interface Phase1HttpServices {
@@ -41,6 +50,10 @@ export interface Phase1HttpServices {
 
 export interface TradingAndWalletHttpServices {
   readonly profileService?: ProfileApplicationService | undefined;
+  readonly portfolioService?: PortfolioApplicationService | undefined;
+  readonly marketService?: MarketDiscoveryApplicationService | undefined;
+  readonly dappService?: DappDirectoryApplicationService | undefined;
+  readonly pushService?: PushNotificationApplicationService | undefined;
   readonly rpcProxyService?: SolanaRpcProxyService | undefined;
   readonly rpcTokenService?: ScopedRpcTokenService | undefined;
   readonly swapService?: SwapApplicationService | undefined;
@@ -218,6 +231,65 @@ export function createApiServer(
         })
       : undefined;
 
+  const portfolioRoutes =
+    phase1 !== undefined && trading?.portfolioService !== undefined
+      ? buildPortfolioAndWalletRoutes({
+          portfolioService: trading.portfolioService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const marketRoutes =
+    phase1 !== undefined && trading?.marketService !== undefined
+      ? buildMarketRoutes({
+          marketService: trading.marketService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const webhookRoutes =
+    phase1 !== undefined && trading?.portfolioService !== undefined
+      ? buildWebhookRoutes({
+          portfolioService: trading.portfolioService,
+          solanaWebhookSecret: config.solanaWebhookSecret,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          trustProxyHeaders: config.trustProxyHeaders,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const dappRoutes =
+    phase1 !== undefined && trading?.dappService !== undefined
+      ? buildDappRoutes({
+          dappService: trading.dappService,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          trustProxyHeaders: config.trustProxyHeaders,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
+  const pushRoutes =
+    phase1 !== undefined && trading?.pushService !== undefined
+      ? buildPushRoutes({
+          pushService: trading.pushService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const domainRoutes = {
     ...phase1Routes,
     ...profileRoutes,
@@ -225,6 +297,11 @@ export function createApiServer(
     ...swapRoutes,
     ...predictionRoutes,
     ...perpsRoutes,
+    ...portfolioRoutes,
+    ...marketRoutes,
+    ...webhookRoutes,
+    ...dappRoutes,
+    ...pushRoutes,
   };
 
   const server = Bun.serve<RealtimeSocketData>({

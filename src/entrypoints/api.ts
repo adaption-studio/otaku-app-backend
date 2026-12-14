@@ -1,8 +1,13 @@
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
+import { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
+import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
+import { HeliusWebhookSyncService } from "@/application/portfolio/heliusWebhookSyncService.ts";
+import { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import { ProfileApplicationService } from "@/application/profile/profileUseCases.ts";
+import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
@@ -11,10 +16,19 @@ import { SystemClock } from "@/domain/shared/ports.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
+import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
 import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { PhoenixWebSocketRelay } from "@/infrastructure/phoenix/phoenixWsRelay.ts";
 import { createSqlClient, PostgresHealthProbe } from "@/infrastructure/postgres/createSqlClient.ts";
 import { PostgresAuthWalletRepository } from "@/infrastructure/postgres/postgresAuthWalletRepository.ts";
+import {
+  PostgresDappVisitRepository,
+  PostgresPushTokenRepository,
+} from "@/infrastructure/postgres/postgresDappAndPushRepositories.ts";
+import {
+  PostgresBalanceSnapshotRepository,
+  PostgresWebhookAddressRegistryRepository,
+} from "@/infrastructure/postgres/postgresPortfolioAndWebhookRepositories.ts";
 import { PostgresUserProfileRepository } from "@/infrastructure/postgres/postgresProfileRepository.ts";
 import { PostgresReferralRepository } from "@/infrastructure/postgres/postgresReferralRepository.ts";
 import { createRedisClient, RedisHealthProbe } from "@/infrastructure/redis/createRedisClient.ts";
@@ -24,8 +38,11 @@ import {
 } from "@/infrastructure/redis/redisAuthStores.ts";
 import { RedisIdempotencyStore } from "@/infrastructure/redis/redisIdempotencyStore.ts";
 import { RedisKeyValueCache } from "@/infrastructure/redis/redisKeyValueCache.ts";
+import { RedisStreamPushNotificationQueue } from "@/infrastructure/redis/redisPushQueue.ts";
 import { RedisFixedWindowRateLimiter } from "@/infrastructure/redis/redisRateLimiter.ts";
+import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
+import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
 import { CloudflareR2AvatarStorage } from "@/infrastructure/storage/r2AvatarStorage.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
 import { JwtAccessService } from "@/security/jwtService.ts";
@@ -89,6 +106,18 @@ function bootApi(): void {
     clock,
   );
 
+  const heliusClient = new HeliusDasAndWebhookClient(config.solanaRpc, config.heliusWebhook, logger);
+  const webhookRegistry = new PostgresWebhookAddressRegistryRepository(sql);
+
+  const heliusWebhookSync = new HeliusWebhookSyncService({
+    enabled: config.heliusWebhook.enabled,
+    targetWebhookUrl: config.heliusWebhook.targetWebhookUrl,
+    webhookSecret: config.solanaWebhookSecret,
+    registry: webhookRegistry,
+    gateway: heliusClient,
+    logger,
+  });
+
   const authService = new AuthApplicationService({
     policy: {
       siwsDomain: config.siwsDomain,
@@ -103,6 +132,7 @@ function bootApi(): void {
     signatureVerifier: new WebCryptoEd25519Verifier(),
     accessTokenService,
     tokenMaterial: new CryptoTokenMaterialGenerator(),
+    walletLifecycleHook: heliusWebhookSync,
     auditSink: {
       onAuthFailure(reason: string): void {
         logger.warn({ event: "security.auth_failed", detail: reason });
@@ -138,10 +168,14 @@ function bootApi(): void {
 
   realtimeHub.attachPhoenixRelay(phoenixWsRelay);
 
+  const profileRepository = new PostgresUserProfileRepository(sql);
+
   const profileService = new ProfileApplicationService({
-    profileRepository: new PostgresUserProfileRepository(sql),
+    profileRepository,
     avatarStorage: new CloudflareR2AvatarStorage(config.s3),
   });
+
+  const solanaRpcUpstream = new HttpSolanaRpcUpstream(config.solanaRpc, logger);
 
   const rpcTokenService = new ScopedRpcTokenService(
     { secret: config.rpcTokenSecret, ttlSeconds: 300 },
@@ -150,9 +184,53 @@ function bootApi(): void {
 
   const rpcProxyService = new SolanaRpcProxyService({
     publicBaseUrl: config.publicBaseUrl,
-    upstream: new HttpSolanaRpcUpstream(config.solanaRpc, logger),
+    upstream: solanaRpcUpstream,
     tokenService: rpcTokenService,
     clock,
+  });
+
+  const coingeckoMarketClient = new CoinGeckoAndJupiterMarketClient(
+    config.coingecko,
+    config.jupiter,
+    logger,
+  );
+
+  const pushQueue = new RedisStreamPushNotificationQueue(redisQueue, logger);
+
+  const portfolioService = new PortfolioApplicationService({
+    holdingsGateway: heliusClient,
+    priceGateway: coingeckoMarketClient,
+    nftCollectionGateway: coingeckoMarketClient,
+    historyGateway: heliusClient,
+    domainResolver: new OnChainSnsDomainResolver(solanaRpcUpstream, logger),
+    snapshotRepository: new PostgresBalanceSnapshotRepository(sql),
+    webhookRegistry,
+    cache,
+    clock,
+    logger,
+    profileRepository,
+    eventPublisher: realtimeHub,
+    pushQueue,
+  });
+
+  const marketService = new MarketDiscoveryApplicationService({
+    gateway: coingeckoMarketClient,
+    cache,
+    logger,
+    fxRateResolver: portfolioService,
+  });
+
+  const dappService = new DappDirectoryApplicationService({
+    visitRepository: new PostgresDappVisitRepository(sql),
+    cache,
+    logger,
+  });
+
+  const pushService = new PushNotificationApplicationService({
+    tokenRepository: new PostgresPushTokenRepository(sql),
+    clock,
+    logger,
+    profileRepository,
   });
 
   const swapService = new SwapApplicationService({
@@ -188,6 +266,10 @@ function bootApi(): void {
     },
     trading: {
       profileService,
+      portfolioService,
+      marketService,
+      dappService,
+      pushService,
       rpcProxyService,
       rpcTokenService,
       swapService,
@@ -197,6 +279,8 @@ function bootApi(): void {
     },
   });
 
+  heliusWebhookSync.scheduleSync();
+
   logger.info({
     event: "api.started",
     detail: `Listening on ${server.url.href}`,
@@ -204,6 +288,7 @@ function bootApi(): void {
 
   const shutdown = async (signal: string): Promise<void> => {
     logger.info({ event: "api.stopping", detail: signal });
+    heliusWebhookSync.stop();
     phoenixWsRelay.close();
     await server.stop();
     redisCache.close();

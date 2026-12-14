@@ -10,6 +10,12 @@ import type {
   WalletSummary,
 } from "@/domain/auth/ports.ts";
 import type {
+  BalanceHistoryPointRecord,
+  BalanceSnapshotRepository,
+  HeliusWebhookShardRecord,
+  WebhookAddressRegistryRepository,
+} from "@/domain/portfolio/ports.ts";
+import type {
   GamificationRankRecord,
   GamificationStatsRecord,
   LeaderboardEntryRecord,
@@ -115,7 +121,12 @@ interface MemoryProfilePreferences {
 }
 
 export class InMemoryWalletAndReferralStore
-  implements AuthWalletRepository, ReferralRepository, UserProfileRepository
+  implements
+    AuthWalletRepository,
+    ReferralRepository,
+    UserProfileRepository,
+    BalanceSnapshotRepository,
+    WebhookAddressRegistryRepository
 {
   readonly #walletsById = new Map<string, WalletSummary>();
   readonly #profilePrefsByWallet = new Map<string, MemoryProfilePreferences>();
@@ -123,6 +134,8 @@ export class InMemoryWalletAndReferralStore
   readonly #sessionsByHash = new Map<string, MemorySessionRecord>();
   readonly #attributionsByReferred = new Map<string, MemoryAttributionRecord>();
   readonly #referralPointsByWallet = new Map<string, number>();
+  readonly #snapshotsByWallet = new Map<string, BalanceHistoryPointRecord[]>();
+  readonly #webhookShards = new Map<number, HeliusWebhookShardRecord>();
 
   async findWalletByPublicKey(publicKey: string): Promise<Option<WalletSummary>> {
     const walletId = this.#walletIdByPubkey.get(publicKey);
@@ -629,5 +642,65 @@ export class InMemoryWalletAndReferralStore
     }
 
     return result;
+  }
+
+  async recordSnapshot(input: {
+    readonly id: string;
+    readonly walletId: string;
+    readonly usdValue: number;
+    readonly recordedAt: Date;
+  }): Promise<void> {
+    const current = this.#snapshotsByWallet.get(input.walletId) ?? [];
+
+    current.push({
+      timestamp: input.recordedAt.getTime(),
+      usdValue: Number(input.usdValue.toFixed(2)),
+    });
+    this.#snapshotsByWallet.set(input.walletId, current);
+  }
+
+  async listSnapshotsSince(
+    walletId: string,
+    since: Date,
+  ): Promise<readonly BalanceHistoryPointRecord[]> {
+    const current = this.#snapshotsByWallet.get(walletId) ?? [];
+    const sinceMs = since.getTime();
+    const filtered: BalanceHistoryPointRecord[] = [];
+
+    for (const point of current) {
+      if (point.timestamp >= sinceMs) {
+        filtered.push(point);
+      }
+    }
+
+    return filtered;
+  }
+
+  async listAllWalletPublicKeys(): Promise<readonly string[]> {
+    const keys: string[] = [];
+
+    for (const wallet of this.#walletsById.values()) {
+      keys.push(wallet.publicKey);
+    }
+
+    return keys;
+  }
+
+  async findWalletIdByPublicKey(publicKey: string): Promise<Option<string>> {
+    const found = this.#walletIdByPubkey.get(publicKey);
+
+    return found === undefined ? none() : some(found);
+  }
+
+  async listWebhookShards(): Promise<readonly HeliusWebhookShardRecord[]> {
+    return [...this.#webhookShards.values()].sort((a, b) => a.shardIndex - b.shardIndex);
+  }
+
+  async upsertWebhookShard(shard: HeliusWebhookShardRecord): Promise<void> {
+    this.#webhookShards.set(shard.shardIndex, shard);
+  }
+
+  async deleteWebhookShard(shardIndex: number): Promise<void> {
+    this.#webhookShards.delete(shardIndex);
   }
 }

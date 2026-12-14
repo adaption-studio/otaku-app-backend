@@ -158,8 +158,11 @@ export class PhoenixWebSocketRelay implements UpstreamMarketStreamRelay {
           for (const topic of topics) {
             this.#onChannelPayload(topic, parsed.data);
           }
-        } catch {
-          // Ignore malformed upstream frames without tearing down live streams.
+        } catch (error) {
+          this.#logger.warn({
+            event: "phoenix.ws_malformed_frame",
+            detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+          });
         }
       });
 
@@ -177,7 +180,11 @@ export class PhoenixWebSocketRelay implements UpstreamMarketStreamRelay {
           detail: `attempt=${this.#attempt}`,
         });
       });
-    } catch {
+    } catch (error) {
+      this.#logger.warn({
+        event: "phoenix.ws_connect_failed",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
       this.#scheduleReconnect();
     }
   }

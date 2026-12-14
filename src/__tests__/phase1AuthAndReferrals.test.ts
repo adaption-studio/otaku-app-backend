@@ -117,7 +117,6 @@ function startPhase1TestHarness() {
     JWT_ACCESS_SECRET: "phase1_jwt_secret_minimum_32_characters_long_key",
     RPC_TOKEN_SECRET: "phase1_rpc_secret_minimum_32_characters_long_key",
     SOLANA_WEBHOOK_SECRET: "phase1_sol_secret_minimum_32_characters_long_key",
-    COINGECKO_WEBHOOK_SECRET: "phase1_cge_secret_minimum_32_characters_long_key",
   });
 
   if (!configResult.ok) {

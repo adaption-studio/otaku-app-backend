@@ -8,6 +8,7 @@ import type {
   UserProfileRecord,
   UserProfileRepository,
 } from "@/domain/profile/ports.ts";
+import { isSupportedDisplayCurrency } from "@/domain/shared/currencies.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
 
@@ -17,9 +18,21 @@ const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 
 const AVATAR_PRESIGN_TTL_SECONDS = 120;
 
-const ALLOWED_LANGUAGES = new Set(["en", "es", "fr", "de", "ja", "ko", "zh", "pt", "tr", "vi"]);
-
-const ALLOWED_CURRENCIES = new Set(["USD", "EUR", "GBP", "JPY", "KRW", "NGN", "BRL", "CAD", "AUD"]);
+const ALLOWED_LANGUAGES = new Set([
+  "en",
+  "ar",
+  "de",
+  "es",
+  "fr",
+  "hi",
+  "ko",
+  "pt",
+  "ru",
+  "tr",
+  "ur",
+  "vi",
+  "zh",
+]);
 
 const EXTENSION_BY_CONTENT_TYPE: Readonly<Record<AllowedAvatarContentType, string>> = {
   "image/jpeg": "jpg",
@@ -115,7 +128,7 @@ export class ProfileApplicationService {
       return err(AppError.validation("Unsupported language code."));
     }
 
-    if (patch.currency !== undefined && !ALLOWED_CURRENCIES.has(patch.currency.toUpperCase())) {
+    if (patch.currency !== undefined && !isSupportedDisplayCurrency(patch.currency)) {
       return err(AppError.validation("Unsupported display currency."));
     }
 

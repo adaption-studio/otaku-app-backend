@@ -82,6 +82,14 @@ export class AppError extends Error {
     });
   }
 
+  static domainNotFound(publicMessage = "Solana domain could not be resolved."): AppError {
+    return new AppError({
+      code: "DOMAIN_NOT_FOUND",
+      httpStatus: 404,
+      publicMessage,
+    });
+  }
+
   static conflict(publicMessage: string): AppError {
     return new AppError({
       code: "CONFLICT",
