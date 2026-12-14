@@ -8,9 +8,10 @@ import type {
   UserProfileRecord,
   UserProfileRepository,
 } from "@/domain/profile/ports.ts";
+import { pickDeterministicDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
 import { isSupportedDisplayCurrency } from "@/domain/shared/currencies.ts";
 import { AppError } from "@/shared/errors.ts";
-import { err, ok, type Result } from "@/shared/result.ts";
+import { err, ok, some, type Result } from "@/shared/result.ts";
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,14}$/u;
 
@@ -67,6 +68,17 @@ export interface ConfirmAvatarCommand {
   readonly objectKey: string;
 }
 
+function withDefaultAvatar(profile: UserProfileRecord): UserProfileRecord {
+  if (profile.avatarUrl.present) {
+    return profile;
+  }
+
+  return {
+    ...profile,
+    avatarUrl: some(pickDeterministicDefaultAvatarUrl(profile.publicKey)),
+  };
+}
+
 export class ProfileApplicationService {
   readonly #profileRepository: UserProfileRepository;
   readonly #avatarStorage: AvatarObjectStorage;
@@ -83,7 +95,7 @@ export class ProfileApplicationService {
       return err(AppError.notFound("Wallet profile not found."));
     }
 
-    return ok(profile.value);
+    return ok(withDefaultAvatar(profile.value));
   }
 
   async checkUsernameAvailability(
@@ -132,12 +144,18 @@ export class ProfileApplicationService {
       return err(AppError.validation("Unsupported display currency."));
     }
 
-    return await this.#profileRepository.updateProfile({
+    const updated = await this.#profileRepository.updateProfile({
       ...patch,
       username: patch.username?.trim(),
       language: patch.language?.toLowerCase(),
       currency: patch.currency?.toUpperCase(),
     });
+
+    if (!updated.ok) {
+      return updated;
+    }
+
+    return ok(withDefaultAvatar(updated.value));
   }
 
   presignAvatarUpload(command: PresignAvatarCommand): Result<PresignedAvatarUpload, AppError> {

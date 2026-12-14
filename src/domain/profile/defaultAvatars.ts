@@ -15,3 +15,15 @@ export function pickDefaultAvatarUrl(): string {
 
   return DEFAULT_USER_AVATARS[index] ?? DEFAULT_USER_AVATARS[0] ?? "";
 }
+
+export function pickDeterministicDefaultAvatarUrl(seed: string): string {
+  let hash = 0;
+
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+
+  const index = hash % DEFAULT_USER_AVATARS.length;
+
+  return DEFAULT_USER_AVATARS[index] ?? DEFAULT_USER_AVATARS[0] ?? "";
+}
