@@ -30,6 +30,20 @@ const createOrderBodySchema = z.object({
   maxSlippageBps: z.number().int().min(1).max(2_500).optional(),
 });
 
+const quoteOrderBodySchema = z.object({
+  marketId: z.string().trim().min(1).max(128),
+  side: z.enum(["yes", "no"]),
+  amountUsdc: z.union([z.string(), z.number()]).transform((val) => String(val).trim()),
+});
+
+const buildOrderBodySchema = z.union([
+  z.object({
+    quoteId: z.string().trim().min(1).max(128),
+    maxSlippageBps: z.number().int().min(1).max(2_500).optional(),
+  }),
+  createOrderBodySchema,
+]);
+
 const executeOrderBodySchema = z.object({
   signedTransaction: z.string().trim().min(32).max(24_000),
   executionContext: jsonObjectSchema.default({}),
@@ -250,6 +264,154 @@ export function buildPredictionRoutes(deps: PredictionRoutesDependencies) {
 
         if (!bodyResult.ok) {
           return createAppErrorResponse(bodyResult.error, headerPolicy);
+        }
+
+        const created = await deps.predictionService.createOrder({
+          ownerPubkey: authResult.value.publicKey,
+          marketId: bodyResult.value.marketId,
+          isYes: bodyResult.value.isYes,
+          isBuy: bodyResult.value.isBuy,
+          contractsMicro: bodyResult.value.contractsMicro,
+          depositAmount: bodyResult.value.depositAmount,
+          positionPubkey: bodyResult.value.positionPubkey,
+          maxSlippageBps: bodyResult.value.maxSlippageBps,
+        });
+
+        if (!created.ok) {
+          return createAppErrorResponse(created.error, headerPolicy);
+        }
+
+        return createSecuredJsonResponse({
+          status: 200,
+          body: {
+            success: true,
+            data: created.value,
+            requestId: headerPolicy.requestId,
+          },
+          headerPolicy,
+        });
+      },
+    },
+
+    "/api/v1/prediction-markets/orders/quote": {
+      POST: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `prediction:order:quote:${authResult.value.walletId}`,
+            maxRequests: 30,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const bodyResult = await parseJsonBody(request, quoteOrderBodySchema);
+
+        if (!bodyResult.ok) {
+          return createAppErrorResponse(bodyResult.error, headerPolicy);
+        }
+
+        const quoted = await deps.predictionService.quoteOrder({
+          walletId: authResult.value.walletId,
+          ownerPubkey: authResult.value.publicKey,
+          marketId: bodyResult.value.marketId,
+          side: bodyResult.value.side,
+          amountUsdc: bodyResult.value.amountUsdc,
+        });
+
+        if (!quoted.ok) {
+          return createAppErrorResponse(quoted.error, headerPolicy);
+        }
+
+        return createSecuredJsonResponse({
+          status: 200,
+          body: {
+            success: true,
+            data: quoted.value,
+            requestId: headerPolicy.requestId,
+          },
+          headerPolicy,
+        });
+      },
+    },
+
+    "/api/v1/prediction-markets/orders/build": {
+      POST: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `prediction:order:build:${authResult.value.walletId}`,
+            maxRequests: 30,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const bodyResult = await parseJsonBody(request, buildOrderBodySchema);
+
+        if (!bodyResult.ok) {
+          return createAppErrorResponse(bodyResult.error, headerPolicy);
+        }
+
+        if ("quoteId" in bodyResult.value) {
+          const built = await deps.predictionService.buildOrderFromQuote({
+            walletId: authResult.value.walletId,
+            ownerPubkey: authResult.value.publicKey,
+            quoteId: bodyResult.value.quoteId,
+            maxSlippageBps: bodyResult.value.maxSlippageBps,
+          });
+
+          if (!built.ok) {
+            return createAppErrorResponse(built.error, headerPolicy);
+          }
+
+          return createSecuredJsonResponse({
+            status: 200,
+            body: {
+              success: true,
+              data: built.value,
+              requestId: headerPolicy.requestId,
+            },
+            headerPolicy,
+          });
         }
 
         const created = await deps.predictionService.createOrder({

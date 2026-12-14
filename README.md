@@ -150,7 +150,7 @@ docker run --env-file .env otaku-serverless bun src/entrypoints/worker.ts
 - `GET /api/v1/prediction-markets` — Cached (`15s`) event discovery, live/trending filters, and keyword search.
 - `GET /api/v1/prediction-markets/:id` — Cached (`10s`) event/market detail with automatic event → market fallback.
 - `GET /api/v1/prediction-markets/positions` — Authenticated user positions (JWT-derived `ownerPubkey`).
-- `POST /api/v1/prediction-markets/orders` — Builds unsigned YES/NO buy or sell order transaction.
+- `POST /api/v1/prediction-markets/orders`, `/orders/quote`, `/orders/build` — Quotes and builds unsigned YES/NO buy or sell order transactions (wallet-scoped quote cache).
 - `POST /api/v1/prediction-markets/orders/submit` — Idempotent signed order execution via `POST /prediction/v1/execute`.
 - `POST /api/v1/prediction-markets/positions/:positionPubkey/close` & `/claim` — Unsigned close-position and payout-claim transactions.
 

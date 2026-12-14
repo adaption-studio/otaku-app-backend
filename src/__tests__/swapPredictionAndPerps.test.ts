@@ -426,6 +426,70 @@ describe("Jupiter Swap v2, Jupiter Prediction v1 & Phoenix Trade Perpetuals E2E"
 
       expect(orderRes.status).toBe(200);
 
+      // Mobile quote -> build flow + cross-wallet quoteId IDOR guard (OWASP A01)
+      const quoteRes = await fetch(
+        new URL("/api/v1/prediction-markets/orders/quote", harness.server.url),
+        {
+          method: "POST",
+          headers: { ...authHeader, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            marketId: "mkt_direct_1",
+            side: "yes",
+            amountUsdc: "10.5",
+          }),
+        },
+      );
+
+      expect(quoteRes.status).toBe(200);
+
+      const quotedBody = z
+        .object({
+          success: z.literal(true),
+          data: z.object({ quoteId: z.string(), marketId: z.literal("mkt_direct_1"), side: z.literal("yes") }),
+        })
+        .parse(await quoteRes.json());
+
+      const buildRes = await fetch(
+        new URL("/api/v1/prediction-markets/orders/build", harness.server.url),
+        {
+          method: "POST",
+          headers: { ...authHeader, "Content-Type": "application/json" },
+          body: JSON.stringify({ quoteId: quotedBody.data.quoteId, maxSlippageBps: 100 }),
+        },
+      );
+
+      expect(buildRes.status).toBe(200);
+
+      const builtBody = z
+        .object({
+          success: z.literal(true),
+          data: z.object({
+            orderId: z.string(),
+            quoteId: z.literal(quotedBody.data.quoteId),
+            wallet: z.literal(user.wallet.publicKey),
+            transaction: z.string(),
+          }),
+        })
+        .parse(await buildRes.json());
+
+      expect(builtBody.data.transaction.length).toBeGreaterThan(8);
+
+      const otherUser = await registerWallet(harness.server.url);
+
+      const idorBuildRes = await fetch(
+        new URL("/api/v1/prediction-markets/orders/build", harness.server.url),
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${otherUser.accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ quoteId: quotedBody.data.quoteId }),
+        },
+      );
+
+      expect(idorBuildRes.status).toBe(404);
+
       const execRes = await fetch(new URL("/api/v1/prediction-markets/orders/submit", harness.server.url), {
         method: "POST",
         headers: { ...authHeader, "Content-Type": "application/json", "Idempotency-Key": "idem_pred_exec_01" },
