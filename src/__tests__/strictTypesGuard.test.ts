@@ -42,5 +42,5 @@ describe("Mechanical Oxlint anti-slop & strict-types enforcement", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });

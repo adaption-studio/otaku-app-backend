@@ -47,15 +47,43 @@ export function generateReferralCode(length = 8): string {
   return code;
 }
 
-export function generateWalletUsername(publicKey: string): string {
-  const prefix = publicKey.slice(0, 4).toLowerCase();
-  const randomBytes = new Uint8Array(3);
+const SHORT_HANDLE_WORDS: readonly string[] = [
+  "kai",
+  "ren",
+  "zen",
+  "sol",
+  "neo",
+  "fox",
+  "jin",
+  "ken",
+  "ryu",
+  "sora",
+  "kuro",
+  "hiro",
+  "yumi",
+  "tako",
+  "mizu",
+  "nova",
+];
+
+const HANDLE_SUFFIX_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+
+export function generateWalletUsername(_publicKey: string): string {
+  const randomBytes = new Uint8Array(4);
 
   crypto.getRandomValues(randomBytes);
 
-  const suffix = Buffer.from(randomBytes).toString("hex");
+  const wordIndex = (randomBytes[0] ?? 0) % SHORT_HANDLE_WORDS.length;
+  const word = SHORT_HANDLE_WORDS[wordIndex] ?? "sol";
+  let suffix = "";
 
-  return `otaku_${prefix}_${suffix}`;
+  for (let idx = 1; idx < 4; idx += 1) {
+    const charIndex = (randomBytes[idx] ?? 0) % HANDLE_SUFFIX_ALPHABET.length;
+
+    suffix += HANDLE_SUFFIX_ALPHABET[charIndex] ?? "x";
+  }
+
+  return `${word}_${suffix}`;
 }
 
 export class CryptoTokenMaterialGenerator implements TokenMaterialGenerator {

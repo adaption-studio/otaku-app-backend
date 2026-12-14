@@ -175,7 +175,7 @@ export class InMemoryWalletAndReferralStore
       referralCode: command.referralCode,
       username: command.username,
       displayName: none(),
-      avatarUrl: none(),
+      avatarUrl: some(command.avatarUrl),
     };
 
     this.#walletsById.set(wallet.id, wallet);

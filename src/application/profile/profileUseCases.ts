@@ -12,7 +12,7 @@ import { isSupportedDisplayCurrency } from "@/domain/shared/currencies.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
 
-const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,24}$/u;
+const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,14}$/u;
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 

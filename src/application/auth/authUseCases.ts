@@ -9,6 +9,7 @@ import type {
   TokenMaterialGenerator,
   WalletSummary,
 } from "@/domain/auth/ports.ts";
+import { pickDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
@@ -182,6 +183,7 @@ export class AuthApplicationService {
       walletId: this.#deps.tokenMaterial.nextId(),
       publicKey,
       username: this.#deps.tokenMaterial.generateUsername(publicKey),
+      avatarUrl: pickDefaultAvatarUrl(),
       referralCode: this.#deps.tokenMaterial.generateReferralCode(),
       sessionId: this.#deps.tokenMaterial.nextId(),
       familyId: this.#deps.tokenMaterial.nextId(),

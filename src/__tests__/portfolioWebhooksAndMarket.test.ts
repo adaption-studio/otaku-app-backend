@@ -357,6 +357,11 @@ function createPhase3Harness() {
             usd_24h_change: 0.01,
             usd_market_cap: 38_000_000_000,
           },
+          ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB".toLowerCase()]: {
+            usd: 1.0,
+            usd_24h_change: 0.0,
+            usd_market_cap: 120_000_000_000,
+          },
         });
       }
 

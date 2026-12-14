@@ -87,6 +87,7 @@ export interface CreateWalletWithSessionCommand {
   readonly walletId: string;
   readonly publicKey: string;
   readonly username: string;
+  readonly avatarUrl: string;
   readonly referralCode: string;
   readonly sessionId: string;
   readonly familyId: string;

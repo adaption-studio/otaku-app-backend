@@ -23,7 +23,7 @@ import {
 } from "@/transport/http/requestGuards.ts";
 
 const updateProfileBodySchema = z.object({
-  username: z.string().trim().min(3).max(24).optional(),
+  username: z.string().trim().min(3).max(14).optional(),
   displayName: z.string().trim().min(1).max(64).nullable().optional(),
   language: z.string().trim().min(2).max(8).optional(),
   currency: z.string().trim().min(3).max(6).optional(),

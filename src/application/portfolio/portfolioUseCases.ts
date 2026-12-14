@@ -72,6 +72,43 @@ const SAFE_CURSOR_PATTERN = /^[\w.=:-]{8,256}$/u;
 
 const SAFE_COLLECTION_ID_PATTERN = /^[a-z0-9-]{2,100}$/u;
 
+const DEFAULT_PORTFOLIO_TOKENS: readonly RawFungibleHolding[] = [
+  {
+    mintAddress: WRAPPED_SOL_MINT,
+    name: "Solana",
+    symbol: "SOL",
+    iconUrl:
+      "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/So11111111111111111111111111111111111111112/logo.png",
+    decimals: 9,
+    balance: 0,
+    fallbackUnitPriceUsd: 0,
+  },
+  {
+    mintAddress: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    name: "USD Coin",
+    symbol: "USDC",
+    iconUrl:
+      "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v/logo.png",
+    decimals: 6,
+    balance: 0,
+    fallbackUnitPriceUsd: 1,
+  },
+  {
+    mintAddress: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    name: "Tether USD",
+    symbol: "USDT",
+    iconUrl:
+      "https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB/logo.png",
+    decimals: 6,
+    balance: 0,
+    fallbackUnitPriceUsd: 1,
+  },
+];
+
+const DEFAULT_PORTFOLIO_MINTS = new Set<string>(
+  DEFAULT_PORTFOLIO_TOKENS.map((token) => token.mintAddress),
+);
+
 const cachedHoldingsSchema = z.object({
   publicKey: z.string(),
   fetchedAtMs: z.number(),
@@ -188,6 +225,10 @@ function normalizeCollectionSlugKey(raw: string): string {
 }
 
 function formatTokenBalanceString(balance: number, symbol: string): string {
+  if (balance <= 0) {
+    return `0 ${symbol}`;
+  }
+
   const formatted = balance >= 1
     ? balance.toLocaleString("en-US", { maximumFractionDigits: 4 })
     : balance.toPrecision(4);
@@ -328,16 +369,24 @@ export class PortfolioApplicationService {
     }
 
     const holdings = holdingsResult.value;
-    const mintList: string[] = [];
+    const mergedTokens: RawFungibleHolding[] = [];
+    const presentMints = new Set<string>();
 
     for (const token of holdings.tokens) {
-      if (!mintList.includes(token.mintAddress)) {
-        mintList.push(token.mintAddress);
+      mergedTokens.push(token);
+      presentMints.add(token.mintAddress);
+    }
+
+    for (const defaultToken of DEFAULT_PORTFOLIO_TOKENS) {
+      if (!presentMints.has(defaultToken.mintAddress)) {
+        mergedTokens.push(defaultToken);
+        presentMints.add(defaultToken.mintAddress);
       }
     }
 
+    const mintList = Array.from(presentMints);
     const sharedPrices = await this.#resolveSharedCoinGeckoPrices(mintList);
-    const tokenViews = this.#buildPortfolioTokens(holdings.tokens, sharedPrices, spec, fxRate);
+    const tokenViews = this.#buildPortfolioTokens(mergedTokens, sharedPrices, spec, fxRate);
     const collectibleViews = await this.#enrichCollectiblesWithCoinGecko(holdings.collectibles);
 
     let totalBalanceDisplay = 0;
@@ -789,7 +838,7 @@ export class PortfolioApplicationService {
     const views: PortfolioTokenView[] = [];
 
     for (const holding of tokens) {
-      if (holding.balance <= 0) {
+      if (holding.balance <= 0 && !DEFAULT_PORTFOLIO_MINTS.has(holding.mintAddress)) {
         continue;
       }
 

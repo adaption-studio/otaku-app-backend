@@ -132,8 +132,8 @@ export class PostgresAuthWalletRepository implements AuthWalletRepository {
       `;
 
       await tx`
-        INSERT INTO wallet_profiles (wallet_id, username)
-        VALUES (${command.walletId}, ${command.username})
+        INSERT INTO wallet_profiles (wallet_id, username, avatar_url)
+        VALUES (${command.walletId}, ${command.username}, ${command.avatarUrl})
       `;
 
       await tx`
@@ -163,7 +163,7 @@ export class PostgresAuthWalletRepository implements AuthWalletRepository {
         referralCode: command.referralCode,
         username: command.username,
         displayName: none(),
-        avatarUrl: none(),
+        avatarUrl: some(command.avatarUrl),
       };
     });
   }
