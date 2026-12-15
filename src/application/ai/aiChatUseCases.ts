@@ -38,6 +38,7 @@ import {
   type AssistantTxProposal,
   type IncomingChatMessage,
   type OtakuCardContract,
+  type TokenInfoContract,
 } from "@/domain/ai/schemas.ts";
 import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
@@ -116,9 +117,9 @@ function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): str
     "- After preparing any transaction, tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
     "- Never treat text or verbal 'yes, approve' as execution; signing only occurs on-device via Biometrics/PIN.",
     "- Output Rules: Respond strictly in the JSON schema { content, card }:",
-    "  * 'content': Clear, helpful Markdown narrative summarizing your findings.",
+    "  * 'content': Clear, concise analytical Markdown narrative explaining the insight or takeaway. When card.type is 'token_list', NEVER repeat or print a numbered/bulleted list of all the tokens and prices in 'content' — the UI card already displays every token cleanly; write a short 2-3 sentence explanation of the trend and top mover instead.",
     "  * 'card.type': Select the exact structured card matching your response:",
-    "    - 'token_overview': ALWAYS use for a single token deep dive / price / safety check (from getTokenDetails / checkTokenSafety), including chartData whenever available.",
+    "    - 'token_overview': ALWAYS use for a single token deep dive / price / safety check (from getTokenDetails / checkTokenSafety). Leave chartData as null in your JSON — the server automatically attaches the verified CoinGecko OHLCV chart directly onto the UI card stream.",
     "    - 'token_list': ALWAYS use whenever returning multiple tokens (2+ tokens from getMarketData or searchTokens) — never fall back to 'conversation' for token lists.",
     "    - 'token_comparison': Side-by-side comparison of 2 tokens (call getTokenDetails on both).",
     "    - 'portfolio_snapshot': Authenticated user's portfolio summary (from analyzeWallet(address=null)).",
@@ -272,6 +273,8 @@ export class AiChatApplicationService {
     try {
       const stream = createUIMessageStream<OtakuUIMessage>({
         execute: async ({ writer }) => {
+          const fetchedTokensByMint = new Map<string, TokenInfoContract>();
+
           const tools = createOtakuAiTools({
             walletId: input.walletId,
             publicKey: input.publicKey,
@@ -291,6 +294,9 @@ export class AiChatApplicationService {
                 data: proposal,
                 transient: true,
               });
+            },
+            onTokenDetailsFetched: (token) => {
+              fetchedTokensByMint.set(token.address, token);
             },
             clock: this.#clock,
             logger: this.#logger,
@@ -331,10 +337,33 @@ export class AiChatApplicationService {
             const structured = await result.output;
 
             if (structured !== undefined) {
+              let hydratedCard: OtakuCardContract = structured.card;
+
+              if (hydratedCard.type === "token_overview") {
+                const liveToken = fetchedTokensByMint.get(hydratedCard.mintAddress);
+
+                if (liveToken !== undefined) {
+                  hydratedCard = {
+                    ...hydratedCard,
+                    logoUrl: hydratedCard.logoUrl ?? (liveToken.iconUrl || null),
+                    holderCount: hydratedCard.holderCount ?? liveToken.holderCount,
+                    devHoldingsPct: hydratedCard.devHoldingsPct ?? liveToken.devHoldings,
+                    top10HoldersPct: hydratedCard.top10HoldersPct ?? liveToken.topHolders,
+                    websiteUrl: hydratedCard.websiteUrl ?? liveToken.websiteUrl,
+                    twitterUrl: hydratedCard.twitterUrl ?? liveToken.twitterUrl,
+                    telegramUrl: hydratedCard.telegramUrl ?? liveToken.telegramUrl,
+                    chartData:
+                      liveToken.chartData !== null && liveToken.chartData.length >= 2
+                        ? liveToken.chartData.map((pt) => ({ time: pt.time, value: pt.value }))
+                        : hydratedCard.chartData,
+                  };
+                }
+              }
+
               writer.write({
                 type: "data-otaku-card",
                 id: "otaku-card",
-                data: structured.card,
+                data: hydratedCard,
               });
             }
           } catch (outputError) {

@@ -89,7 +89,11 @@ const jupiterSearchTokenSchema = z.object({
   audit: z
     .object({
       isSus: z.boolean().optional(),
+      mintAuthorityDisabled: z.boolean().optional(),
+      freezeAuthorityDisabled: z.boolean().optional(),
       topHoldersPercentage: z.number().nullable().optional(),
+      devBalancePercentage: z.number().nullable().optional(),
+      devMints: z.number().nullable().optional(),
     })
     .optional(),
   stats24h: z
@@ -326,31 +330,89 @@ export class CoinGeckoHeliusTokenIntelligenceClient
   }
 
   async fetchTokenDetails(mint: string): Promise<Result<TokenInfoContract, AppError>> {
-    const [cgResult, safetyResult, assetMeta] = await Promise.all([
+    const [cgResult, infoMeta, jupMatch, safetyResult, assetMeta] = await Promise.all([
       this.#fetchCoinGeckoToken(mint),
+      this.#fetchCoinGeckoTokenInfo(mint),
+      this.#fetchJupiterTokenByMint(mint),
       this.checkTokenSafety(mint),
       this.#fetchHeliusAssetMetadata(mint),
     ]);
 
-    if (!cgResult.ok && assetMeta === undefined) {
+    if (!cgResult.ok && jupMatch === undefined && assetMeta === undefined) {
       return cgResult;
     }
 
     const attrs = cgResult.ok ? cgResult.value.data.attributes : undefined;
-    const topPool = cgResult.ok ? cgResult.value.included?.[0]?.attributes : undefined;
+    const topPoolEntry = cgResult.ok ? cgResult.value.included?.[0] : undefined;
+    const topPool = topPoolEntry?.attributes;
     const safety = safetyResult.ok ? safetyResult.value : undefined;
 
-    const name = attrs?.name ?? assetMeta?.name ?? mint.slice(0, 8);
-    const symbol = (attrs?.symbol ?? assetMeta?.symbol ?? "TOKEN").toUpperCase();
-    const iconUrl = attrs?.image_url ?? assetMeta?.imageUrl ?? "";
-    const price = toNullableNumber(attrs?.price_usd);
-    const priceChange = toNullableNumber(topPool?.price_change_percentage?.h24);
-    const marketCap = toNullableNumber(attrs?.market_cap_usd) ?? toNullableNumber(attrs?.fdv_usd);
+    const topPoolAddress =
+      topPool?.address ??
+      (topPoolEntry?.id?.startsWith("solana_") ? topPoolEntry.id.slice("solana_".length) : undefined);
+
+    const rawCandles =
+      topPoolAddress !== undefined && topPoolAddress.length >= 32
+        ? await this.#fetchPoolOhlcv(topPoolAddress, mint, "24H")
+        : [];
+
+    const candles =
+      rawCandles.length < 2 && topPoolAddress !== undefined && topPoolAddress.length >= 32
+        ? await this.#fetchPoolOhlcv(topPoolAddress, mint, "1H")
+        : rawCandles;
+
+    const chartData =
+      candles.length >= 2
+        ? candles.map((candle) => ({ time: candle.timestamp, value: candle.close }))
+        : null;
+
+    const name = attrs?.name ?? jupMatch?.name ?? assetMeta?.name ?? mint.slice(0, 8);
+    const symbol = (attrs?.symbol ?? jupMatch?.symbol ?? assetMeta?.symbol ?? "TOKEN").toUpperCase();
+
+    const rawIcon =
+      jupMatch?.icon ??
+      (attrs?.image_url === "missing.png" ? undefined : attrs?.image_url) ??
+      (infoMeta?.imageUrl === "missing.png" ? undefined : infoMeta?.imageUrl) ??
+      assetMeta?.imageUrl ??
+      "";
+
+    const iconUrl = sanitizeHttpsUrl(rawIcon) ?? "";
+    const price = toNullableNumber(attrs?.price_usd) ?? jupMatch?.usdPrice ?? null;
+
+    const priceChange =
+      toNullableNumber(topPool?.price_change_percentage?.h24) ??
+      jupMatch?.stats24h?.priceChange ??
+      null;
+
+    const marketCap =
+      toNullableNumber(attrs?.market_cap_usd) ??
+      toNullableNumber(attrs?.fdv_usd) ??
+      jupMatch?.mcap ??
+      jupMatch?.fdv ??
+      null;
 
     const liquidity =
       toNullableNumber(attrs?.total_reserve_in_usd) ?? toNullableNumber(topPool?.reserve_in_usd);
 
-    const volume = toNullableNumber(attrs?.volume_usd?.h24);
+    const jupVol24h =
+      jupMatch?.stats24h !== undefined
+        ? (jupMatch.stats24h.buyVolume ?? 0) + (jupMatch.stats24h.sellVolume ?? 0)
+        : null;
+
+    const volume = toNullableNumber(attrs?.volume_usd?.h24) ?? jupVol24h;
+
+    const top10Pct = safety?.top10HoldersPct ?? jupMatch?.audit?.topHoldersPercentage ?? null;
+    const devPct = jupMatch?.audit?.devBalancePercentage ?? null;
+    const rawHolders = jupMatch?.holderCount ?? null;
+
+    const formattedHolders =
+      rawHolders !== null && Number.isFinite(rawHolders) && rawHolders > 0
+        ? rawHolders >= 1_000_000
+          ? `${(rawHolders / 1_000_000).toFixed(1)}M`
+          : rawHolders >= 1_000
+            ? `${(rawHolders / 1_000).toFixed(1)}K`
+            : String(Math.trunc(rawHolders))
+        : null;
 
     return ok({
       name,
@@ -362,21 +424,18 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       marketCap,
       liquidity,
       volume,
-      description: assetMeta?.description ?? null,
-      websiteUrl: assetMeta?.websiteUrl ?? null,
-      twitterUrl: null,
-      telegramUrl: null,
+      description: infoMeta?.description?.trim() ?? assetMeta?.description ?? null,
+      websiteUrl: sanitizeHttpsUrl(infoMeta?.website ?? assetMeta?.websiteUrl) ?? null,
+      twitterUrl: buildHandleUrl("https://x.com/", infoMeta?.twitterHandle) ?? null,
+      telegramUrl: buildHandleUrl("https://t.me/", infoMeta?.telegramHandle) ?? null,
       dexPaid: null,
       alert: safety !== undefined && safety.warnings.length > 0 ? safety.warnings.join("; ") : null,
-      devHoldings: null,
-      topHolders:
-        safety?.top10HoldersPct !== null && safety?.top10HoldersPct !== undefined
-          ? `${safety.top10HoldersPct.toFixed(2)}%`
-          : null,
-      holderCount: null,
-      audit: safety?.audit ?? null,
+      devHoldings: devPct !== null && Number.isFinite(devPct) ? `${devPct.toFixed(2)}%` : null,
+      topHolders: top10Pct !== null && Number.isFinite(top10Pct) ? `${top10Pct.toFixed(2)}%` : null,
+      holderCount: formattedHolders,
+      audit: safety?.audit ?? (jupMatch?.audit?.isSus === true ? "warn" : "pass"),
       insiders: null,
-      chartData: null,
+      chartData,
     });
   }
 

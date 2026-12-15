@@ -14,6 +14,7 @@ import type {
 import {
   assistantTxProposalSchema,
   type AssistantTxProposal,
+  type TokenInfoContract,
 } from "@/domain/ai/schemas.ts";
 import type { MarketDiscoverTab } from "@/domain/market/ports.ts";
 import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
@@ -35,6 +36,7 @@ export interface OtakuAiToolDependencies {
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly rateLimiter?: RateLimiter | undefined;
   readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
+  readonly onTokenDetailsFetched?: ((token: TokenInfoContract) => void) | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -449,7 +451,17 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: result.error.message };
       }
 
-      return { ok: true, token: result.value };
+      deps.onTokenDetailsFetched?.(result.value);
+
+      // Keep raw chartData server-side for UI stream hydration so the LLM never wastes output tokens copying OHLCV arrays.
+      return {
+        ok: true,
+        token: {
+          ...result.value,
+          chartData: null,
+          hasChartData: result.value.chartData !== null && result.value.chartData.length >= 2,
+        },
+      };
     },
 
     searchTokens: async ({
