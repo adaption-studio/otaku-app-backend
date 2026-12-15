@@ -167,6 +167,17 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
       const url = new URL(request.url);
       capturedUpstreamPaths.push(`${request.method} ${url.pathname}${url.search}`);
 
+      if (url.pathname.startsWith("/v1/tokens/") && url.pathname.endsWith("/report")) {
+        return Response.json({
+          rugged: false,
+          score: 5,
+          score_normalised: 5,
+          risks: [],
+          graphInsidersDetected: 0,
+          topHolders: [],
+        });
+      }
+
       if (url.pathname === "/swap/v2/order") {
         const taker = url.searchParams.get("taker");
 
@@ -438,6 +449,7 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
     config.jupiter,
     rpcUpstream,
     logger,
+    mockUpstreams.url.origin,
   );
 
   const structuredReply = JSON.stringify({

@@ -337,17 +337,20 @@ export class CoinGeckoHeliusTokenIntelligenceClient
   readonly #jupiter: JupiterConfig;
   readonly #rpcUpstream: SolanaRpcUpstream;
   readonly #logger: Logger;
+  readonly #rugCheckBaseUrl: string;
 
   constructor(
     coingecko: CoingeckoConfig,
     jupiter: JupiterConfig,
     rpcUpstream: SolanaRpcUpstream,
     logger: Logger,
+    rugCheckBaseUrl = "https://api.rugcheck.xyz",
   ) {
     this.#coingecko = coingecko;
     this.#jupiter = jupiter;
     this.#rpcUpstream = rpcUpstream;
     this.#logger = logger;
+    this.#rugCheckBaseUrl = rugCheckBaseUrl.replace(/\/+$/u, "");
   }
 
   #buildCoinGeckoHeaders(): Headers {
@@ -752,7 +755,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
   ): Promise<z.infer<typeof rugCheckReportSchema> | undefined> {
     try {
       const response = await fetch(
-        `https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`,
+        `${this.#rugCheckBaseUrl}/v1/tokens/${encodeURIComponent(mint)}/report`,
         {
           method: "GET",
           headers: { Accept: "application/json" },
