@@ -95,7 +95,6 @@ export interface OnChainTokenSafetyReport {
   readonly rugged?: boolean | undefined;
   readonly insidersDetected?: number | null | undefined;
   readonly insidersPct?: number | null | undefined;
-  readonly dexPaid?: "Paid" | "Unpaid" | null | undefined;
   readonly lpLockedPct?: number | null | undefined;
   readonly warnings: readonly string[];
 }

@@ -19,8 +19,6 @@ const UPSTREAM_TIMEOUT_MS = 10_000;
 
 const RUGCHECK_TIMEOUT_MS = 4_500;
 
-const DEXSCREENER_TIMEOUT_MS = 4_000;
-
 const rugCheckReportSchema = z.object({
   rugged: z.boolean().nullable().optional(),
   score: z.number().nullable().optional(),
@@ -62,18 +60,6 @@ const rugCheckReportSchema = z.object({
     .nullable()
     .optional(),
 });
-
-const dexScreenerOrderItemSchema = z.object({
-  type: z.string().optional(),
-  status: z.string().optional(),
-});
-
-const dexScreenerOrdersReplySchema = z.union([
-  z.array(dexScreenerOrderItemSchema),
-  z.object({
-    orders: z.array(dexScreenerOrderItemSchema).nullable().optional(),
-  }),
-]);
 
 const cgOnchainTokenReplySchema = z.object({
   data: z.object({
@@ -495,7 +481,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       websiteUrl: sanitizeHttpsUrl(infoMeta?.website ?? assetMeta?.websiteUrl) ?? null,
       twitterUrl: buildHandleUrl("https://x.com/", infoMeta?.twitterHandle) ?? null,
       telegramUrl: buildHandleUrl("https://t.me/", infoMeta?.telegramHandle) ?? null,
-      dexPaid: safety?.dexPaid ?? null,
+      dexPaid: null,
       alert: safety !== undefined && safety.warnings.length > 0 ? safety.warnings.join("; ") : null,
       devHoldings: devPct !== null && Number.isFinite(devPct) ? `${devPct.toFixed(2)}%` : null,
       topHolders: top10Pct !== null && Number.isFinite(top10Pct) ? `${top10Pct.toFixed(2)}%` : null,
@@ -581,7 +567,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
   }
 
   async checkTokenSafety(mint: string): Promise<Result<OnChainTokenSafetyReport, AppError>> {
-    const [assetRes, supplyRes, largestRes, rugCheck, dexPaid] = await Promise.all([
+    const [assetRes, supplyRes, largestRes, rugCheck] = await Promise.all([
       this.#rpcUpstream.forwardJsonRpc(
         JSON.stringify({ jsonrpc: "2.0", id: "ai-asset", method: "getAsset", params: { id: mint } }),
       ),
@@ -597,7 +583,6 @@ export class CoinGeckoHeliusTokenIntelligenceClient
         }),
       ),
       this.#fetchRugCheckReport(mint),
-      this.#fetchDexScreenerPaidStatus(mint),
     ]);
 
     let mintAuthorityRevoked = true;
@@ -757,7 +742,6 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       rugged,
       insidersDetected,
       insidersPct,
-      dexPaid,
       lpLockedPct,
       warnings,
     });
@@ -785,39 +769,6 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       return parsed.success ? parsed.data : undefined;
     } catch {
       return undefined;
-    }
-  }
-
-  async #fetchDexScreenerPaidStatus(mint: string): Promise<"Paid" | "Unpaid" | null> {
-    try {
-      const response = await fetch(
-        `https://api.dexscreener.com/orders/v1/solana/${encodeURIComponent(mint)}`,
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(DEXSCREENER_TIMEOUT_MS),
-        },
-      );
-
-      if (!response.ok) {
-        return null;
-      }
-
-      const parsed = dexScreenerOrdersReplySchema.safeParse(await response.json());
-
-      if (!parsed.success) {
-        return null;
-      }
-
-      const orders = Array.isArray(parsed.data) ? parsed.data : (parsed.data.orders ?? []);
-
-      const hasApprovedOrder = orders.some(
-        (order) => (order.status ?? "").toLowerCase() === "approved",
-      );
-
-      return hasApprovedOrder ? "Paid" : "Unpaid";
-    } catch {
-      return null;
     }
   }
 
