@@ -11,6 +11,7 @@ import type {
   UnsignedPositionTxOutcome,
 } from "@/domain/prediction/ports.ts";
 import {
+  fetchPolymarketEventByMarketId,
   fetchPolymarketFullEventById,
   listPolymarketFallbackEvents,
 } from "@/infrastructure/jupiter/polymarketGammaFallback.ts";
@@ -197,7 +198,7 @@ export class HttpJupiterPredictionGateway implements JupiterPredictionGateway {
           }
         }
 
-        const polymarketFull = await fetchPolymarketFullEventById(id);
+        const polymarketFull = await fetchPolymarketEventByMarketId(id);
 
         if (polymarketFull !== null) {
           return ok(polymarketFull);

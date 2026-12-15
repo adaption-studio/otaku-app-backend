@@ -226,6 +226,57 @@ async function fetchGammaJson(path: string, searchParams?: URLSearchParams): Pro
 }
 
 /**
+ * Resolves a Polymarket child market ID (`POLY-<marketId>` or numeric market ID) strictly
+ * through `/markets/{numericId}` -> parent event ID -> `/events/{parentEventId}`, never
+ * querying `/events/{numericId}` (because event IDs and market IDs have distinct sequences).
+ */
+export async function fetchPolymarketEventByMarketId(id: string): Promise<JsonObject | null> {
+  const numericId = extractPolymarketNumericId(id);
+
+  if (numericId === null) {
+    return null;
+  }
+
+  const marketRaw = await fetchGammaJson(`/markets/${encodeURIComponent(numericId)}`);
+  const parsedMarket = gammaMarketSchema.safeParse(marketRaw);
+
+  if (!parsedMarket.success) {
+    return null;
+  }
+
+  const parentEventId = parsedMarket.data.events?.[0]?.id;
+
+  if (parentEventId !== undefined) {
+    const parentRaw = await fetchGammaJson(`/events/${encodeURIComponent(parentEventId)}`);
+    const parentEvent = gammaEventSchema.safeParse(parentRaw);
+
+    if (parentEvent.success && (parentEvent.data.markets?.length ?? 0) > 0) {
+      return mapGammaEventToJupiterEvent(parentEvent.data);
+    }
+  }
+
+  return {
+    eventId: `POLY-${parsedMarket.data.id}`,
+    category: "prediction",
+    isActive: parsedMarket.data.closed !== true && parsedMarket.data.active !== false,
+    volumeUsd: String(
+      toMicroUsd(parsedMarket.data.volumeNum ?? toFiniteNumber(parsedMarket.data.volume)),
+    ),
+    metadata: {
+      eventId: `POLY-${parsedMarket.data.id}`,
+      title:
+        parsedMarket.data.question ??
+        parsedMarket.data.groupItemTitle ??
+        `POLY-${parsedMarket.data.id}`,
+      imageUrl: parsedMarket.data.image ?? parsedMarket.data.icon ?? null,
+      series: "Polymarket",
+      closeTime: toUnixSeconds(parsedMarket.data.endDate),
+    },
+    markets: [mapGammaMarketToJupiterChild(parsedMarket.data, null)],
+  };
+}
+
+/**
  * Fetches a full multi-outcome event from Polymarket's public Gamma API when
  * Jupiter returns a partial single-child market or 404/upstream failure.
  */
