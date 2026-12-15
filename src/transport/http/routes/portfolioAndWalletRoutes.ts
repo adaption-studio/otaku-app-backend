@@ -324,5 +324,52 @@ export function buildPortfolioAndWalletRoutes(deps: PortfolioAndWalletRoutesDepe
         });
       },
     },
+
+    "/api/v1/rates": {
+      GET: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `rates:latest:${authResult.value.walletId}`,
+            maxRequests: 60,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const usdRates = await deps.portfolioService.getUsdFiatRates();
+
+        return createSecuredJsonResponse({
+          status: 200,
+          body: {
+            success: true,
+            rates: {
+              USDC: usdRates,
+            },
+            requestId: headerPolicy.requestId,
+          },
+          headerPolicy,
+        });
+      },
+    },
   };
 }

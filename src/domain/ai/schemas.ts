@@ -306,7 +306,7 @@ export const incomingChatPartSchema = z.discriminatedUnion("type", [
     type: z.literal("file"),
     mediaType: z.string().min(3).max(120),
     filename: z.string().max(256).optional(),
-    url: z.string().min(1).max(200_000),
+    url: z.string().min(1).max(1_500_000),
   }),
 ]);
 

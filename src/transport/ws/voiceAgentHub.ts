@@ -30,7 +30,7 @@ import { err, ok, type Result } from "@/shared/result.ts";
 
 const AUTH_PROTOCOL_PREFIX = "otaku.";
 
-const MAX_CLIENT_VOICE_FRAME_BYTES = 256 * 1024;
+const MAX_CLIENT_VOICE_FRAME_BYTES = 2 * 1024 * 1024;
 
 const MAX_ATTACHMENT_TEXT_CHARS = 4_000;
 
@@ -71,7 +71,7 @@ const clientVoiceCommandSchema = z.discriminatedUnion("type", [
     type: z.literal("attachment.add"),
     name: z.string().trim().max(120).optional(),
     mediaType: z.string().trim().min(3).max(80),
-    dataUrl: z.string().max(220_000).optional(),
+    dataUrl: z.string().max(1_500_000).optional(),
     textContent: z.string().max(MAX_ATTACHMENT_TEXT_CHARS).optional(),
   }),
   z.object({

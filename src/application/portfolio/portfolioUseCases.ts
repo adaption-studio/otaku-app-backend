@@ -1096,6 +1096,19 @@ export class PortfolioApplicationService {
     return ok("USD");
   }
 
+  async getUsdFiatRates(): Promise<Record<string, number>> {
+    const rateMap = await this.#resolveGlobalUsdFxRates();
+    const entries = new Map<string, number>([["usd", 1]]);
+
+    for (const [code, multiplier] of rateMap.entries()) {
+      if (Number.isFinite(multiplier) && multiplier > 0) {
+        entries.set(code.toLowerCase(), multiplier);
+      }
+    }
+
+    return Object.fromEntries(entries);
+  }
+
   async #resolveGlobalUsdFxRates(): Promise<ReadonlyMap<DisplayCurrencyCode, number>> {
     const freshKey = "fx:cg:usd_rates";
     const staleKey = "fx:cg:usd_rates:stale";

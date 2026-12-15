@@ -19,7 +19,7 @@ import {
   parseJsonBody,
 } from "@/transport/http/requestGuards.ts";
 
-const MAX_CHAT_STREAM_BODY_BYTES = 256 * 1024;
+const MAX_CHAT_STREAM_BODY_BYTES = 2 * 1024 * 1024;
 
 const MAX_CHAT_SYNC_BODY_BYTES = 128 * 1024;
 
