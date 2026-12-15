@@ -354,6 +354,9 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
       try {
         const tab = mapCategoryToMarketTab(category);
 
+        const effectiveSortBy: MarketSortBy =
+          category === "gainers" && sortBy === "default" ? "change_24h_desc" : sortBy;
+
         const hasFilters =
           minPriceUsd !== null ||
           maxPriceUsd !== null ||
@@ -362,7 +365,7 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
           minVolume24hUsd !== null ||
           minChange24hPct !== null ||
           maxChange24hPct !== null ||
-          sortBy !== "default";
+          effectiveSortBy !== "default";
 
         const fetchLimit = hasFilters ? Math.max(limit, 40) : limit;
 
@@ -410,15 +413,20 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
           }
         }
 
-        const sorted = sortTokenRows(filtered, sortBy).slice(0, limit);
+        const sorted = sortTokenRows(filtered, effectiveSortBy).slice(0, limit);
+
+        const rankedTokens = sorted.map((token, idx) => ({
+          rank: idx + 1,
+          ...token,
+        }));
 
         return {
           ok: true,
           category,
-          sortBy,
+          sortBy: effectiveSortBy,
           currency: result.value.currency,
           totalMatched: filtered.length,
-          tokens: sorted,
+          tokens: rankedTokens,
         };
       } catch (error) {
         return { ok: false, error: formatToolError(error instanceof Error ? error : String(error)) };
@@ -495,11 +503,18 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         }
       }
 
+      const rankedTokens = sortTokenRows(filtered, sortBy)
+        .slice(0, limit)
+        .map((token, idx) => ({
+          rank: idx + 1,
+          ...token,
+        }));
+
       return {
         ok: true,
         sortBy,
         totalMatched: filtered.length,
-        tokens: sortTokenRows(filtered, sortBy).slice(0, limit),
+        tokens: rankedTokens,
       };
     },
 
