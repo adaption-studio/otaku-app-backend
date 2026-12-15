@@ -307,7 +307,7 @@ export class MarketDiscoveryApplicationService {
       return err(AppError.upstream("Token details provider is not configured."));
     }
 
-    const cacheKey = `market:token_detail:v1:${cleanMint}:${input.timeframe}`;
+    const cacheKey = `market:token_detail:v2:${cleanMint}:${input.timeframe}`;
     const cached = await this.#cache.readString(cacheKey);
 
     if (cached.present) {

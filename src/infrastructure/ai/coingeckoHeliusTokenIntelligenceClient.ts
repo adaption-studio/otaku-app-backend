@@ -654,10 +654,18 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       topPool?.address ??
       (topPoolEntry?.id?.startsWith("solana_") ? topPoolEntry.id.slice("solana_".length) : undefined);
 
-    const candles =
+    const rawCandles =
       topPoolAddress !== undefined && topPoolAddress.length >= 32
-        ? await this.#fetchPoolOhlcv(topPoolAddress, timeframe)
+        ? await this.#fetchPoolOhlcv(topPoolAddress, mint, timeframe)
         : [];
+
+    const candles =
+      rawCandles.length < 2 &&
+      timeframe !== "1H" &&
+      topPoolAddress !== undefined &&
+      topPoolAddress.length >= 32
+        ? await this.#fetchPoolOhlcv(topPoolAddress, mint, "1H")
+        : rawCandles;
 
     const name = attrs?.name ?? jupMatch?.name ?? assetMeta?.name ?? mint.slice(0, 8);
     const symbol = (attrs?.symbol ?? jupMatch?.symbol ?? assetMeta?.symbol ?? "TOKEN").toUpperCase();
@@ -672,11 +680,23 @@ export class CoinGeckoHeliusTokenIntelligenceClient
     const icon = sanitizeHttpsUrl(rawIcon) ?? "";
     const priceUsd = toNullableNumber(attrs?.price_usd) ?? jupMatch?.usdPrice ?? 0;
 
-    const changePercent =
+    const change24hPercent =
       toNullableNumber(topPool?.price_change_percentage?.h24) ??
       jupMatch?.stats24h?.priceChange ??
       0;
 
+    const firstCandle = candles[0];
+    const lastCandle = candles[candles.length - 1];
+
+    const timeframeChangePct =
+      timeframe !== "24H" &&
+      firstCandle !== undefined &&
+      lastCandle !== undefined &&
+      firstCandle.open > 0
+        ? ((lastCandle.close - firstCandle.open) / firstCandle.open) * 100
+        : change24hPercent;
+
+    const changePercent = Number.isFinite(timeframeChangePct) ? timeframeChangePct : change24hPercent;
     const priorPrice = changePercent !== -100 ? priceUsd / (1 + changePercent / 100) : priceUsd;
     const changeAmountUsd = Number.isFinite(priorPrice) ? priceUsd - priorPrice : 0;
 
@@ -815,6 +835,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
 
   async #fetchPoolOhlcv(
     poolAddress: string,
+    mint: string,
     timeframe: TokenDetailsTimeframe,
   ): Promise<readonly TokenCandlePoint[]> {
     const { bucket, aggregate, limit } = resolveOhlcvParams(timeframe);
@@ -826,6 +847,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
     url.searchParams.set("aggregate", String(aggregate));
     url.searchParams.set("limit", String(limit));
     url.searchParams.set("currency", "usd");
+    url.searchParams.set("token", mint);
 
     try {
       const response = await fetch(url.toString(), {
