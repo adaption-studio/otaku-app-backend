@@ -234,7 +234,7 @@ export const perpMarketCardSchema = z.object({
   maxLeverage: z.number().nullable().describe("Max supported leverage, e.g. 20"),
 });
 
-export const otakuCardSchema = z.discriminatedUnion("type", [
+export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
   tokenListCardSchema,
