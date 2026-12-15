@@ -8,48 +8,48 @@ const POLYMARKET_GAMMA_ORIGIN = "https://gamma-api.polymarket.com";
 const POLYMARKET_TIMEOUT_MS = 8_000;
 
 const gammaTagSchema = z.object({
-  slug: z.string().optional(),
-  label: z.string().optional(),
+  slug: z.string().nullish(),
+  label: z.string().nullish(),
 });
 
 const gammaMarketSchema = z.object({
   id: z.union([z.string(), z.number()]).transform(String),
-  question: z.string().optional(),
-  groupItemTitle: z.string().optional(),
-  slug: z.string().optional(),
-  description: z.string().optional(),
-  endDate: z.string().optional(),
-  image: z.string().optional(),
-  icon: z.string().optional(),
-  outcomePrices: z.union([z.string(), z.array(z.union([z.string(), z.number()]))]).optional(),
-  volume: z.union([z.string(), z.number()]).optional(),
-  volumeNum: z.number().optional(),
-  active: z.boolean().optional(),
-  closed: z.boolean().optional(),
+  question: z.string().nullish(),
+  groupItemTitle: z.string().nullish(),
+  slug: z.string().nullish(),
+  description: z.string().nullish(),
+  endDate: z.string().nullish(),
+  image: z.string().nullish(),
+  icon: z.string().nullish(),
+  outcomePrices: z.union([z.string(), z.array(z.union([z.string(), z.number()]))]).nullish(),
+  volume: z.union([z.string(), z.number()]).nullish(),
+  volumeNum: z.number().nullish(),
+  active: z.boolean().nullish(),
+  closed: z.boolean().nullish(),
   events: z
     .array(
       z.object({
         id: z.union([z.string(), z.number()]).transform(String),
-        slug: z.string().optional(),
+        slug: z.string().nullish(),
       }),
     )
-    .optional(),
+    .nullish(),
 });
 
 const gammaEventSchema = z.object({
   id: z.union([z.string(), z.number()]).transform(String),
-  slug: z.string().optional(),
-  title: z.string().optional(),
-  description: z.string().optional(),
-  endDate: z.string().optional(),
-  image: z.string().optional(),
-  icon: z.string().optional(),
-  active: z.boolean().optional(),
-  closed: z.boolean().optional(),
-  volume: z.union([z.string(), z.number()]).optional(),
-  volume24hr: z.union([z.string(), z.number()]).optional(),
-  tags: z.array(gammaTagSchema).optional(),
-  markets: z.array(gammaMarketSchema).optional(),
+  slug: z.string().nullish(),
+  title: z.string().nullish(),
+  description: z.string().nullish(),
+  endDate: z.string().nullish(),
+  image: z.string().nullish(),
+  icon: z.string().nullish(),
+  active: z.boolean().nullish(),
+  closed: z.boolean().nullish(),
+  volume: z.union([z.string(), z.number()]).nullish(),
+  volume24hr: z.union([z.string(), z.number()]).nullish(),
+  tags: z.array(gammaTagSchema).nullish(),
+  markets: z.array(gammaMarketSchema).nullish(),
 });
 
 const gammaEventListSchema = z.array(gammaEventSchema);
@@ -60,8 +60,8 @@ type GammaMarket = z.infer<typeof gammaMarketSchema>;
 
 type GammaEvent = z.infer<typeof gammaEventSchema>;
 
-function toFiniteNumber(raw: string | number | undefined): number {
-  if (raw === undefined) {
+function toFiniteNumber(raw: string | number | null | undefined): number {
+  if (raw === null || raw === undefined) {
     return 0;
   }
 
@@ -75,7 +75,7 @@ function toMicroUsd(usd: number): number {
 }
 
 function parseOutcomePrices(raw: GammaMarket["outcomePrices"]): readonly [number, number] {
-  if (raw === undefined) {
+  if (raw === null || raw === undefined) {
     return [0.5, 0.5];
   }
 
@@ -83,7 +83,7 @@ function parseOutcomePrices(raw: GammaMarket["outcomePrices"]): readonly [number
 
   if (Array.isArray(raw)) {
     parsedArray = raw;
-  } else {
+  } else if (raw.trim().length > 0) {
     try {
       const decoded = priceArraySchema.safeParse(JSON.parse(raw));
 
@@ -107,8 +107,8 @@ function parseOutcomePrices(raw: GammaMarket["outcomePrices"]): readonly [number
   return [0.5, 0.5];
 }
 
-function toUnixSeconds(isoDate: string | undefined): number | null {
-  if (isoDate === undefined || isoDate.length === 0) {
+function toUnixSeconds(isoDate: string | null | undefined): number | null {
+  if (isoDate === null || isoDate === undefined || isoDate.length === 0) {
     return null;
   }
 
@@ -146,9 +146,18 @@ function mapGammaMarketToJupiterChild(market: GammaMarket, fallbackImage: string
 function mapGammaEventToJupiterEvent(event: GammaEvent): JsonObject {
   const eventImage = event.image ?? event.icon ?? null;
   const rawMarkets = event.markets ?? [];
-  const mappedMarkets: JsonValue[] = [];
+  const openMarkets: GammaMarket[] = [];
 
   for (const child of rawMarkets) {
+    if (child.closed !== true) {
+      openMarkets.push(child);
+    }
+  }
+
+  const selectedMarkets = openMarkets.length > 0 ? openMarkets : rawMarkets;
+  const mappedMarkets: JsonValue[] = [];
+
+  for (const child of selectedMarkets) {
     mappedMarkets.push(mapGammaMarketToJupiterChild(child, eventImage));
   }
 
@@ -224,7 +233,7 @@ export async function fetchPolymarketFullEventById(id: string): Promise<JsonObje
   const numericId = extractPolymarketNumericId(id);
 
   if (numericId !== null) {
-    // 1. Try direct event lookup by numeric ID
+    // 1. Direct event lookup by numeric ID
     const directEventRaw = await fetchGammaJson(`/events/${encodeURIComponent(numericId)}`);
     const directEvent = gammaEventSchema.safeParse(directEventRaw);
 
@@ -253,10 +262,15 @@ export async function fetchPolymarketFullEventById(id: string): Promise<JsonObje
         eventId: `POLY-${parsedMarket.data.id}`,
         category: "prediction",
         isActive: parsedMarket.data.closed !== true && parsedMarket.data.active !== false,
-        volumeUsd: String(toMicroUsd(parsedMarket.data.volumeNum ?? toFiniteNumber(parsedMarket.data.volume))),
+        volumeUsd: String(
+          toMicroUsd(parsedMarket.data.volumeNum ?? toFiniteNumber(parsedMarket.data.volume)),
+        ),
         metadata: {
           eventId: `POLY-${parsedMarket.data.id}`,
-          title: parsedMarket.data.question ?? parsedMarket.data.groupItemTitle ?? `POLY-${parsedMarket.data.id}`,
+          title:
+            parsedMarket.data.question ??
+            parsedMarket.data.groupItemTitle ??
+            `POLY-${parsedMarket.data.id}`,
           imageUrl: parsedMarket.data.image ?? parsedMarket.data.icon ?? null,
           series: "Polymarket",
           closeTime: toUnixSeconds(parsedMarket.data.endDate),
