@@ -24,6 +24,10 @@ const TOKEN_DETAIL_FRESH_TTL_SECONDS = 60;
 
 const TOKEN_DETAIL_LONG_TTL_SECONDS = 300;
 
+const TOKEN_SEARCH_CACHE_TTL_SECONDS = 30;
+
+const MAX_SEARCH_QUERY_LENGTH = 80;
+
 const cachedTokenDetailsSchema = z.object({
   mint: z.string(),
   name: z.string(),
@@ -111,6 +115,13 @@ export interface MarketTokenListQuery {
   readonly currency?: string | undefined;
 }
 
+export interface MarketTokenSearchQuery {
+  readonly query: string;
+  readonly limit: number;
+  readonly walletId?: string | undefined;
+  readonly currency?: string | undefined;
+}
+
 export interface MarketTokenListResponse {
   readonly items: readonly MarketTokenItem[];
   readonly currency: DisplayCurrencyCode;
@@ -154,6 +165,10 @@ export class MarketDiscoveryApplicationService {
     string,
     Promise<Result<readonly MarketTokenItem[], AppError>>
   >();
+  readonly #inFlightSearch = new Map<
+    string,
+    Promise<Result<readonly MarketTokenItem[], AppError>>
+  >();
   readonly #inFlightTokenDetails = new Map<string, Promise<Result<TokenDetailsView, AppError>>>();
 
   constructor(deps: MarketServiceDependencies) {
@@ -190,6 +205,89 @@ export class MarketDiscoveryApplicationService {
 
     return ok({
       items: applyFxRateToMarketTokens(baseTokensResult.value, fxRate),
+      currency: spec.code,
+      currencySymbol: spec.symbol,
+      fxRate,
+    });
+  }
+
+  async searchTokens(
+    query: MarketTokenSearchQuery,
+  ): Promise<Result<MarketTokenListResponse, AppError>> {
+    const cleanQuery = query.query.trim();
+
+    if (cleanQuery.length === 0 || cleanQuery.length > MAX_SEARCH_QUERY_LENGTH) {
+      return err(
+        AppError.validation(
+          `Search query must be between 1 and ${MAX_SEARCH_QUERY_LENGTH} characters.`,
+        ),
+      );
+    }
+
+    const limit = Math.max(1, Math.min(50, Math.trunc(query.limit)));
+    let spec = resolveDisplayCurrencySpec("USD");
+    let fxRate = 1;
+
+    if (this.#fxRateResolver !== undefined && query.walletId !== undefined) {
+      const rateResult = await this.#fxRateResolver.resolveDisplayCurrencyRate(
+        query.walletId,
+        query.currency,
+      );
+
+      if (!rateResult.ok) {
+        return rateResult;
+      }
+
+      spec = rateResult.value.spec;
+      fxRate = rateResult.value.fxRate;
+    }
+
+    const isExactMint = SOLANA_MINT_PATTERN.test(cleanQuery);
+    const cacheKey = `market:search:v1:${isExactMint ? cleanQuery : cleanQuery.toLowerCase()}`;
+    const cached = await this.#cache.readString(cacheKey);
+
+    if (cached.present) {
+      try {
+        const parsed = cachedMarketTokensSchema.safeParse(JSON.parse(cached.value));
+
+        if (parsed.success) {
+          return ok({
+            items: applyFxRateToMarketTokens(parsed.data.slice(0, limit), fxRate),
+            currency: spec.code,
+            currencySymbol: spec.symbol,
+            fxRate,
+          });
+        }
+
+        await this.#cache.remove(cacheKey);
+      } catch {
+        await this.#cache.remove(cacheKey);
+      }
+    }
+
+    let inFlight = this.#inFlightSearch.get(cacheKey);
+
+    if (inFlight === undefined) {
+      inFlight = this.#gateway.searchTokens(cleanQuery, 50).finally(() => {
+        this.#inFlightSearch.delete(cacheKey);
+      });
+      this.#inFlightSearch.set(cacheKey, inFlight);
+    }
+
+    const result = await inFlight;
+
+    if (!result.ok) {
+      return result;
+    }
+
+    await this.#cache.writeString({
+      key: cacheKey,
+      value: JSON.stringify(result.value),
+      ttlSeconds: TOKEN_SEARCH_CACHE_TTL_SECONDS,
+    });
+
+    return ok({
+      items: applyFxRateToMarketTokens(result.value.slice(0, limit), fxRate),
       currency: spec.code,
       currencySymbol: spec.symbol,
       fxRate,

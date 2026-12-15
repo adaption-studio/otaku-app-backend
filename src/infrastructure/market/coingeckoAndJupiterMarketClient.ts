@@ -24,6 +24,8 @@ import { err, fromNullable, ok, type Result } from "@/shared/result.ts";
 
 const UPSTREAM_TIMEOUT_MS = 10_000;
 
+const SOLANA_MINT_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/u;
+
 const SIMPLE_TOKEN_PRICE_CHUNK_SIZE = 500;
 
 const simplePriceEntrySchema = z.object({
@@ -167,6 +169,25 @@ const onchainPoolsEnvelopeSchema = z.object({
       }),
     )
     .optional(),
+});
+
+const onchainSingleTokenSchema = z.object({
+  data: z.object({
+    attributes: z.object({
+      address: z.string(),
+      name: z.string().nullable().optional(),
+      symbol: z.string().nullable().optional(),
+      image_url: z.string().nullable().optional(),
+      price_usd: z.string().nullable().optional(),
+      market_cap_usd: z.string().nullable().optional(),
+      fdv_usd: z.string().nullable().optional(),
+      volume_usd: z
+        .object({
+          h24: z.string().nullable().optional(),
+        })
+        .optional(),
+    }),
+  }),
 });
 
 function normalizeSlugKey(raw: string): string {
@@ -591,6 +612,305 @@ export class CoinGeckoAndJupiterMarketClient
     gainers.sort((left, right) => right.priceChange - left.priceChange);
 
     return ok((gainers.length > 0 ? gainers : candidates.value).slice(0, limit));
+  }
+
+  async searchTokens(
+    rawQuery: string,
+    rawLimit: number,
+  ): Promise<Result<readonly MarketTokenItem[], AppError>> {
+    const trimmed = rawQuery.trim();
+    const limit = Math.max(1, Math.min(50, Math.trunc(rawLimit)));
+
+    if (trimmed.length === 0) {
+      return ok([]);
+    }
+
+    const isExactMint = SOLANA_MINT_PATTERN.test(trimmed);
+    const cleanQuery = isExactMint ? trimmed : trimmed.replace(/^\$+/u, "").trim();
+
+    if (cleanQuery.length === 0) {
+      return ok([]);
+    }
+
+    const jupiterResult = await this.#searchJupiterTokens(cleanQuery, isExactMint, limit);
+
+    if (jupiterResult.ok && jupiterResult.value.length > 0) {
+      return jupiterResult;
+    }
+
+    if (!jupiterResult.ok) {
+      this.#logger.warn({
+        event: "market.search_fallback_to_coingecko",
+        detail: `isExactMint=${isExactMint} reason=${jupiterResult.error.message}`,
+      });
+    }
+
+    if (isExactMint) {
+      const exactResult = await this.#fetchCoinGeckoOnchainTokenByMint(cleanQuery);
+
+      if (exactResult.ok && exactResult.value.length > 0) {
+        return exactResult;
+      }
+
+      return jupiterResult.ok ? ok([]) : exactResult;
+    }
+
+    const poolsResult = await this.#searchCoinGeckoOnchainPools(cleanQuery, limit);
+
+    if (poolsResult.ok) {
+      return poolsResult;
+    }
+
+    return jupiterResult.ok ? ok([]) : poolsResult;
+  }
+
+  async #searchJupiterTokens(
+    query: string,
+    isExactMint: boolean,
+    limit: number,
+  ): Promise<Result<readonly MarketTokenItem[], AppError>> {
+    const url = new URL("/tokens/v2/search", this.#jupiter.baseUrl);
+
+    url.searchParams.set("query", query);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildJupiterHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        this.#logger.warn({
+          event: "jupiter.search_http_error",
+          statusCode: response.status,
+          detail: `queryLength=${query.length}`,
+        });
+
+        return err(AppError.upstream("Jupiter token search is temporarily unavailable."));
+      }
+
+      const parsed = z.array(jupiterTokenV2Schema).safeParse(await response.json());
+
+      if (!parsed.success) {
+        this.#logger.warn({
+          event: "jupiter.search_schema_mismatch",
+          detail: parsed.error.issues.map((issue) => issue.message).join("; "),
+        });
+
+        return err(AppError.upstream("Unexpected response from Jupiter token search."));
+      }
+
+      const lowerQuery = query.toLowerCase();
+      const candidates: MarketTokenItem[] = [];
+
+      for (const token of parsed.data) {
+        if (!isExactMint && token.audit?.isSus === true) {
+          continue;
+        }
+
+        candidates.push(mapJupiterTokenToMarketItem(token));
+      }
+
+      candidates.sort((left, right) => {
+        const leftExactMint = left.mint === query ? 1 : 0;
+        const rightExactMint = right.mint === query ? 1 : 0;
+
+        if (leftExactMint !== rightExactMint) {
+          return rightExactMint - leftExactMint;
+        }
+
+        const leftExactSymbol = left.symbol.toLowerCase() === lowerQuery ? 1 : 0;
+        const rightExactSymbol = right.symbol.toLowerCase() === lowerQuery ? 1 : 0;
+
+        if (leftExactSymbol !== rightExactSymbol) {
+          return rightExactSymbol - leftExactSymbol;
+        }
+
+        if (left.marketCap !== right.marketCap) {
+          return right.marketCap - left.marketCap;
+        }
+
+        return right.volume - left.volume;
+      });
+
+      return ok(candidates.slice(0, limit));
+    } catch (error) {
+      this.#logger.warn({
+        event: "jupiter.search_network_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("Jupiter token search timed out or failed."));
+    }
+  }
+
+  async #fetchCoinGeckoOnchainTokenByMint(
+    mint: string,
+  ): Promise<Result<readonly MarketTokenItem[], AppError>> {
+    const url = this.#resolveCoinGeckoUrl(
+      `onchain/networks/solana/tokens/${encodeURIComponent(mint)}`,
+    );
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildCoinGeckoHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (response.status === 404) {
+        return ok([]);
+      }
+
+      if (!response.ok) {
+        this.#logger.warn({
+          event: "coingecko.token_by_mint_http_error",
+          statusCode: response.status,
+          detail: `mint=${mint}`,
+        });
+
+        return err(AppError.upstream("CoinGecko token lookup returned an error."));
+      }
+
+      const parsed = onchainSingleTokenSchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        this.#logger.warn({
+          event: "coingecko.token_by_mint_schema_mismatch",
+          detail: parsed.error.issues.map((issue) => issue.message).join("; "),
+        });
+
+        return err(AppError.upstream("Unexpected CoinGecko token lookup schema."));
+      }
+
+      const attrs = parsed.data.data.attributes;
+
+      return ok([
+        {
+          mint: attrs.address,
+          name: attrs.name ?? attrs.symbol ?? "Unknown",
+          symbol: attrs.symbol ?? "TOKEN",
+          icon: attrs.image_url === "missing.png" ? "" : (attrs.image_url ?? ""),
+          price: toFiniteNumber(attrs.price_usd),
+          volume: toFiniteNumber(attrs.volume_usd?.h24),
+          priceChange: 0,
+          marketCap: toFiniteNumber(attrs.market_cap_usd) || toFiniteNumber(attrs.fdv_usd),
+        },
+      ]);
+    } catch (error) {
+      this.#logger.warn({
+        event: "coingecko.token_by_mint_network_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("CoinGecko token lookup timed out or failed."));
+    }
+  }
+
+  async #searchCoinGeckoOnchainPools(
+    query: string,
+    limit: number,
+  ): Promise<Result<readonly MarketTokenItem[], AppError>> {
+    const url = this.#resolveCoinGeckoUrl("onchain/search/pools");
+
+    url.searchParams.set("query", query);
+    url.searchParams.set("network", "solana");
+    url.searchParams.set("include", "base_token");
+    url.searchParams.set("page", "1");
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildCoinGeckoHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        this.#logger.warn({
+          event: "coingecko.search_pools_http_error",
+          statusCode: response.status,
+          detail: `queryLength=${query.length}`,
+        });
+
+        return err(AppError.upstream("CoinGecko search pools returned an error."));
+      }
+
+      const parsed = onchainPoolsEnvelopeSchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        this.#logger.warn({
+          event: "coingecko.search_pools_schema_mismatch",
+          detail: parsed.error.issues.map((issue) => issue.message).join("; "),
+        });
+
+        return err(AppError.upstream("Unexpected CoinGecko search pools schema."));
+      }
+
+      const tokenMetaById = new Map<
+        string,
+        {
+          readonly address: string;
+          readonly name: string;
+          readonly symbol: string;
+          readonly icon: string;
+        }
+      >();
+
+      for (const inc of parsed.data.included ?? []) {
+        tokenMetaById.set(inc.id, {
+          address: inc.attributes.address,
+          name: inc.attributes.name ?? inc.attributes.symbol ?? "Unknown",
+          symbol: inc.attributes.symbol ?? "TOKEN",
+          icon: inc.attributes.image_url === "missing.png" ? "" : (inc.attributes.image_url ?? ""),
+        });
+      }
+
+      const seenMints = new Set<string>();
+      const items: MarketTokenItem[] = [];
+
+      for (const pool of parsed.data.data) {
+        const refId = pool.relationships?.base_token?.data?.id;
+        const meta = refId === undefined ? undefined : tokenMetaById.get(refId);
+
+        const fallbackMint = refId?.startsWith("solana_")
+          ? refId.slice("solana_".length)
+          : undefined;
+
+        const mint = meta?.address ?? fallbackMint;
+
+        if (mint === undefined || mint.length < 32 || seenMints.has(mint)) {
+          continue;
+        }
+
+        seenMints.add(mint);
+        items.push({
+          mint,
+          name: meta?.name ?? pool.attributes.name ?? "Unknown",
+          symbol: meta?.symbol ?? "TOKEN",
+          icon: meta?.icon ?? "",
+          price: toFiniteNumber(pool.attributes.base_token_price_usd),
+          volume: toFiniteNumber(pool.attributes.volume_usd?.h24),
+          priceChange: toFiniteNumber(pool.attributes.price_change_percentage?.h24),
+          marketCap:
+            toFiniteNumber(pool.attributes.market_cap_usd) ||
+            toFiniteNumber(pool.attributes.fdv_usd),
+        });
+
+        if (items.length >= limit) {
+          break;
+        }
+      }
+
+      return ok(items);
+    } catch (error) {
+      this.#logger.warn({
+        event: "coingecko.search_pools_network_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("CoinGecko search pools timed out or failed."));
+    }
   }
 
   async #fetchCoreTokenPricesFromCoinGecko(

@@ -453,6 +453,50 @@ function createPhase3Harness() {
         });
       }
 
+      if (url.pathname.includes(`/onchain/networks/solana/tokens/${SOL_MINT}`)) {
+        return Response.json({
+          data: {
+            attributes: {
+              address: SOL_MINT,
+              name: "Solana Onchain",
+              symbol: "SOL",
+              image_url: "https://cdn.example/sol.png",
+              price_usd: "200.50",
+              market_cap_usd: "95000000000",
+              volume_usd: { h24: "850000000" },
+            },
+          },
+        });
+      }
+
+      if (url.pathname.includes("/onchain/search/pools")) {
+        return Response.json({
+          data: [
+            {
+              attributes: {
+                name: "OTAKU / SOL",
+                base_token_price_usd: "0.42",
+                fdv_usd: "4200000",
+                price_change_percentage: { h24: "12.5" },
+                volume_usd: { h24: "310000" },
+              },
+              relationships: { base_token: { data: { id: `solana_${DEX_MEME_MINT}` } } },
+            },
+          ],
+          included: [
+            {
+              id: `solana_${DEX_MEME_MINT}`,
+              attributes: {
+                address: DEX_MEME_MINT,
+                name: "Otaku Token",
+                symbol: "OTAKU",
+                image_url: "https://cdn.example/otaku.png",
+              },
+            },
+          ],
+        });
+      }
+
       return new Response("not found", { status: 404 });
     },
   });
@@ -460,9 +504,19 @@ function createPhase3Harness() {
   const mockJupiterTokens = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
-    fetch() {
+    fetch(req) {
       if (failMarketUpstream) {
         return new Response("down", { status: 503 });
+      }
+
+      const url = new URL(req.url);
+
+      if (url.pathname.endsWith("/tokens/v2/search")) {
+        const searchQuery = url.searchParams.get("query") ?? "";
+
+        if (searchQuery === "otaku" || searchQuery === SOL_MINT) {
+          return Response.json([]);
+        }
       }
 
       return Response.json([
@@ -1022,6 +1076,98 @@ describe("Helius Webhooks, Shared CoinGecko Pro Portfolio & NFTs, History, .sol 
       expect(joinedLogs).toContain("portfolio.shared_prices_upstream_degraded");
       expect(joinedLogs).not.toContain("CG-test-pro-key");
       expect(joinedLogs).not.toContain("test_helius_key");
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("searches Solana tokens by name, $ticker, and exact contract address with CoinGecko fallback and validation", async () => {
+    const harness = createPhase3Harness();
+
+    try {
+      // Unauthenticated search is rejected (A01:2025)
+      const unauthRes = await fetch(new URL("/api/v1/market/search?q=bonk", harness.server.url));
+
+      expect(unauthRes.status).toBe(401);
+
+      const user = await registerTestWallet(harness.server.url);
+      const authHeader = { Authorization: `Bearer ${user.accessToken}` };
+
+      // Empty or oversized queries fail validation (A05:2025)
+      const emptyRes = await fetch(new URL("/api/v1/market/search?q=", harness.server.url), {
+        headers: authHeader,
+      });
+
+      expect(emptyRes.status).toBe(400);
+
+      const longRes = await fetch(
+        new URL(`/api/v1/market/search?q=${"a".repeat(81)}`, harness.server.url),
+        { headers: authHeader },
+      );
+
+      expect(longRes.status).toBe(400);
+
+      const searchResponseSchema = z.object({
+        success: z.literal(true),
+        data: z.array(
+          z.object({
+            mint: z.string(),
+            name: z.string(),
+            symbol: z.string(),
+            price: z.number(),
+          }),
+        ),
+      });
+
+      // Ticker search strips leading '$' and filters out isSus tokens
+      const tickerRes = await fetch(
+        new URL("/api/v1/market/search?q=$BONK&limit=10", harness.server.url),
+        { headers: authHeader },
+      );
+
+      expect(tickerRes.status).toBe(200);
+
+      const tickerBody = searchResponseSchema.parse(await tickerRes.json());
+
+      expect(tickerBody.data.length).toBe(1);
+      expect(tickerBody.data[0]?.mint).toBe(DEX_MEME_MINT);
+      expect(tickerBody.data[0]?.symbol).toBe("BONK");
+
+      // Exact contract address search still resolves the exact mint even if flagged
+      const mintRes = await fetch(
+        new URL(`/api/v1/market/search?q=${SCAM_SUS_MINT}&limit=10`, harness.server.url),
+        { headers: authHeader },
+      );
+
+      expect(mintRes.status).toBe(200);
+
+      const mintBody = searchResponseSchema.parse(await mintRes.json());
+
+      expect(mintBody.data[0]?.mint).toBe(SCAM_SUS_MINT);
+
+      // When Jupiter returns no matches, search falls back cleanly to CoinGecko Pro Onchain
+      const fallbackNameRes = await fetch(
+        new URL("/api/v1/market/search?q=otaku&limit=10", harness.server.url),
+        { headers: authHeader },
+      );
+
+      expect(fallbackNameRes.status).toBe(200);
+
+      const fallbackNameBody = searchResponseSchema.parse(await fallbackNameRes.json());
+
+      expect(fallbackNameBody.data[0]?.symbol).toBe("OTAKU");
+
+      const fallbackMintRes = await fetch(
+        new URL(`/api/v1/market/search?q=${SOL_MINT}&limit=10`, harness.server.url),
+        { headers: authHeader },
+      );
+
+      expect(fallbackMintRes.status).toBe(200);
+
+      const fallbackMintBody = searchResponseSchema.parse(await fallbackMintRes.json());
+
+      expect(fallbackMintBody.data[0]?.mint).toBe(SOL_MINT);
+      expect(fallbackMintBody.data[0]?.name).toBe("Solana Onchain");
     } finally {
       await harness.stopAll();
     }

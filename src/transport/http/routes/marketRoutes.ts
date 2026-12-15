@@ -137,6 +137,75 @@ export function buildMarketRoutes(deps: MarketRoutesDependencies) {
     "/api/v1/new-tokens": {
       GET: createTabHandler("new", deps),
     },
+    "/api/v1/market/search": {
+      GET: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `market:search:${authResult.value.walletId}`,
+            maxRequests: 60,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const url = new URL(request.url);
+        const query = url.searchParams.get("q") ?? url.searchParams.get("query") ?? "";
+        const rawLimit = Number(url.searchParams.get("limit") ?? "25");
+
+        if (!Number.isFinite(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+          return createAppErrorResponse(
+            AppError.validation("Market search limit must be between 1 and 50."),
+            headerPolicy,
+          );
+        }
+
+        const currency = url.searchParams.get("currency") ?? undefined;
+
+        const result = await deps.marketService.searchTokens({
+          query,
+          limit: rawLimit,
+          walletId: authResult.value.walletId,
+          currency,
+        });
+
+        if (!result.ok) {
+          return createAppErrorResponse(result.error, headerPolicy);
+        }
+
+        return createSecuredJsonResponse({
+          status: 200,
+          body: {
+            success: true,
+            data: result.value.items,
+            currency: result.value.currency,
+            currencySymbol: result.value.currencySymbol,
+            fxRate: result.value.fxRate,
+            requestId: headerPolicy.requestId,
+          },
+          headerPolicy,
+        });
+      },
+    },
     "/api/v1/market/tokens/:mint": {
       GET: async (request: BunRequest<"/api/v1/market/tokens/:mint">): Promise<Response> => {
         const headerPolicy = deps.buildHeaderPolicy(request);

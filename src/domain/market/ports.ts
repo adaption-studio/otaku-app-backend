@@ -67,6 +67,10 @@ export interface MarketDiscoveryGateway {
     tab: MarketDiscoverTab,
     limit: number,
   ): Promise<Result<readonly MarketTokenItem[], AppError>>;
+  searchTokens(
+    query: string,
+    limit: number,
+  ): Promise<Result<readonly MarketTokenItem[], AppError>>;
 }
 
 export interface TokenDetailsGateway {
