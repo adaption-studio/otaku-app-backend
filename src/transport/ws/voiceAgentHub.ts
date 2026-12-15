@@ -813,6 +813,27 @@ export class VoiceAgentHub {
 
     session.pendingCallIds.delete(callId);
 
+    if (outcome.txProposal !== undefined) {
+      const proposal =
+        outcome.txProposal.advisoryTitle !== undefined
+          ? {
+              id: outcome.txProposal.id,
+              kind: outcome.txProposal.kind,
+              transactionBase64: outcome.txProposal.transactionBase64,
+              advisoryTitle: outcome.txProposal.advisoryTitle,
+            }
+          : {
+              id: outcome.txProposal.id,
+              kind: outcome.txProposal.kind,
+              transactionBase64: outcome.txProposal.transactionBase64,
+            };
+
+      sendClientEvent(session.clientWs, {
+        type: "tx.proposal",
+        proposal,
+      });
+    }
+
     sendClientEvent(session.clientWs, {
       type: "tool.result",
       name: outcome.toolName,

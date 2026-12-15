@@ -99,6 +99,31 @@ export interface TokenIntelligenceGateway {
   checkTokenSafety(mint: string): Promise<Result<OnChainTokenSafetyReport, AppError>>;
 }
 
+export interface PreparedTransferResult {
+  readonly transactionBase64: string;
+  readonly blockhash: string;
+  readonly amountBaseUnits: string;
+  readonly decimals: number;
+  readonly mint: string | null;
+  readonly createsDestinationAta: boolean;
+}
+
+export interface SolanaMintMetadata {
+  readonly mint: string;
+  readonly decimals: number;
+  readonly tokenProgramId: string;
+}
+
+export interface SolanaTransferBuilder {
+  getMintMetadata(mint: string): Promise<Result<SolanaMintMetadata, AppError>>;
+  buildUnsignedTransfer(input: {
+    readonly fromPublicKey: string;
+    readonly recipientPublicKey: string;
+    readonly mint: string | null;
+    readonly amountDecimal: string;
+  }): Promise<Result<PreparedTransferResult, AppError>>;
+}
+
 export interface AiLanguageModelProvider {
   resolveModel(): Promise<Result<LanguageModel, AppError>>;
   resolveTitleModel?(): Promise<Result<LanguageModel, AppError>>;

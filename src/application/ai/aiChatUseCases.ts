@@ -27,6 +27,7 @@ import type {
   ChatHistoryRepository,
   ChatSessionRecord,
   ChatSessionsPage,
+  SolanaTransferBuilder,
   SyncChatMessageInput,
   SyncedChatMessageOutcome,
   TokenIntelligenceGateway,
@@ -34,16 +35,23 @@ import type {
 import {
   incomingChatPartSchema,
   otakuAgentResponseSchema,
+  type AssistantTxProposal,
   type IncomingChatMessage,
   type OtakuCardContract,
 } from "@/domain/ai/schemas.ts";
-import type { Clock } from "@/domain/shared/ports.ts";
+import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { AppError } from "@/shared/errors.ts";
 import type { JsonObject, JsonValue } from "@/shared/json.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
 
-type OtakuUIMessage = UIMessage<never, { "otaku-card": OtakuCardContract }>;
+type OtakuUIMessage = UIMessage<
+  never,
+  {
+    "otaku-card": OtakuCardContract;
+    "tx-proposal": AssistantTxProposal;
+  }
+>;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -61,6 +69,8 @@ export interface AiChatServiceDependencies {
   readonly swapService?: SwapApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
+  readonly transferBuilder?: SolanaTransferBuilder | undefined;
+  readonly rateLimiter?: RateLimiter | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -100,6 +110,10 @@ function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): str
     "Security Rules:",
     "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
     "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing.",
+    "- Transaction Preparation Tools: You can build unsigned transactions for on-device Biometric review using prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, and preparePerpOrder.",
+    "- Calling a prepare* tool ONLY constructs an unsigned transaction for on-device signing. NEVER tell the user a transaction is executed, signed, submitted, or completed.",
+    "- After preparing any transaction, tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
+    "- Never treat text or verbal 'yes, approve' as execution; signing only occurs on-device via Biometrics/PIN.",
     "- Output Rules: Respond strictly in the JSON schema { content, card }:",
     "  * 'content': Clear, helpful Markdown narrative summarizing your findings.",
     "  * 'card.type': Select the exact structured card matching your response:",
@@ -210,6 +224,8 @@ export class AiChatApplicationService {
   readonly #swapService: SwapApplicationService | undefined;
   readonly #predictionService: PredictionMarketApplicationService | undefined;
   readonly #perpsService: PerpsApplicationService | undefined;
+  readonly #transferBuilder: SolanaTransferBuilder | undefined;
+  readonly #rateLimiter: RateLimiter | undefined;
   readonly #clock: Clock;
   readonly #logger: Logger;
 
@@ -224,6 +240,8 @@ export class AiChatApplicationService {
     this.#swapService = deps.swapService;
     this.#predictionService = deps.predictionService;
     this.#perpsService = deps.perpsService;
+    this.#transferBuilder = deps.transferBuilder;
+    this.#rateLimiter = deps.rateLimiter;
     this.#clock = deps.clock;
     this.#logger = deps.logger;
   }
@@ -248,55 +266,64 @@ export class AiChatApplicationService {
 
     const savedMemory = await this.#memoryRepository.getAll(input.walletId);
     const systemPrompt = buildOtakuSystemPrompt(input.publicKey, savedMemory);
-
-    const tools = createOtakuAiTools({
-      walletId: input.walletId,
-      publicKey: input.publicKey,
-      memoryRepository: this.#memoryRepository,
-      portfolioService: this.#portfolioService,
-      marketService: this.#marketService,
-      tokenIntelligence: this.#tokenIntelligence,
-      swapService: this.#swapService,
-      predictionService: this.#predictionService,
-      perpsService: this.#perpsService,
-      clock: this.#clock,
-      logger: this.#logger,
-    });
-
     const startedAtMs = this.#clock.nowMs();
 
     try {
-      const result = streamText({
-        model: modelResult.value,
-        system: systemPrompt,
-        messages: modelMessages,
-        tools,
-        stopWhen: stepCountIs(this.#maxSteps),
-        output: Output.object({
-          name: "OtakuAgentResponse",
-          description:
-            "Structured Otaku Sensei response containing a Markdown narrative and a typed UI card.",
-          schema: otakuAgentResponseSchema,
-        }),
-        onFinish: ({ finishReason, steps }) => {
-          this.#logger.info({
-            event: "ai.chat_completed",
-            requestId: input.requestId,
-            durationMs: this.#clock.nowMs() - startedAtMs,
-            detail: `walletId=${input.walletId} finishReason=${finishReason} steps=${steps.length}`,
-          });
-        },
-        onError: ({ error }) => {
-          this.#logger.error({
-            event: "ai.chat_stream_error",
-            requestId: input.requestId,
-            detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-          });
-        },
-      });
-
       const stream = createUIMessageStream<OtakuUIMessage>({
         execute: async ({ writer }) => {
+          const tools = createOtakuAiTools({
+            walletId: input.walletId,
+            publicKey: input.publicKey,
+            memoryRepository: this.#memoryRepository,
+            portfolioService: this.#portfolioService,
+            marketService: this.#marketService,
+            tokenIntelligence: this.#tokenIntelligence,
+            swapService: this.#swapService,
+            predictionService: this.#predictionService,
+            perpsService: this.#perpsService,
+            transferBuilder: this.#transferBuilder,
+            rateLimiter: this.#rateLimiter,
+            onTransactionProposal: (proposal) => {
+              writer.write({
+                type: "data-tx-proposal",
+                id: proposal.id,
+                data: proposal,
+                transient: true,
+              });
+            },
+            clock: this.#clock,
+            logger: this.#logger,
+          });
+
+          const result = streamText({
+            model: modelResult.value,
+            system: systemPrompt,
+            messages: modelMessages,
+            tools,
+            stopWhen: stepCountIs(this.#maxSteps),
+            output: Output.object({
+              name: "OtakuAgentResponse",
+              description:
+                "Structured Otaku Sensei response containing a Markdown narrative and a typed UI card.",
+              schema: otakuAgentResponseSchema,
+            }),
+            onFinish: ({ finishReason, steps }) => {
+              this.#logger.info({
+                event: "ai.chat_completed",
+                requestId: input.requestId,
+                durationMs: this.#clock.nowMs() - startedAtMs,
+                detail: `walletId=${input.walletId} finishReason=${finishReason} steps=${steps.length}`,
+              });
+            },
+            onError: ({ error }) => {
+              this.#logger.error({
+                event: "ai.chat_stream_error",
+                requestId: input.requestId,
+                detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+              });
+            },
+          });
+
           writer.merge(result.toUIMessageStream({ sendFinish: false }));
 
           try {
@@ -615,7 +642,10 @@ export class AiChatApplicationService {
       "- Avoid reading long raw base58 addresses aloud; summarize token names, symbols, prices, and percentages clearly.",
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
-      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, agentMemory) for live on-chain and market data instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
+      "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
+      "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
+      "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
       memoryBlock,
     ].join("\n");
 
@@ -629,6 +659,8 @@ export class AiChatApplicationService {
       swapService: this.#swapService,
       predictionService: this.#predictionService,
       perpsService: this.#perpsService,
+      transferBuilder: this.#transferBuilder,
+      rateLimiter: this.#rateLimiter,
       clock: this.#clock,
       logger: this.#logger,
     });

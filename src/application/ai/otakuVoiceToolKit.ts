@@ -4,6 +4,7 @@ import {
   createOtakuToolExecutors,
   type OtakuAiToolDependencies,
 } from "@/application/ai/createOtakuAiTools.ts";
+import type { AssistantTxProposal } from "@/domain/ai/schemas.ts";
 import type { ZoomToolDefinition } from "@/infrastructure/ai/zoomVoiceProtocol.ts";
 import { jsonObjectSchema, jsonValueSchema, type JsonObject, type JsonValue } from "@/shared/json.ts";
 
@@ -12,6 +13,7 @@ export interface VoiceToolExecutionResult {
   readonly toolName: string;
   readonly outputJson: string;
   readonly structured: JsonValue;
+  readonly txProposal?: AssistantTxProposal | undefined;
 }
 
 export interface OtakuVoiceToolKit {
@@ -83,6 +85,34 @@ const searchPredictionMarketsArgsSchema = z.object({
 
 const getPerpMarketsArgsSchema = z.object({
   symbol: z.string().max(24).nullable().default(null),
+});
+
+const prepareSwapArgsSchema = z.object({
+  inputMint: z.string().min(32).max(44),
+  outputMint: z.string().min(32).max(44),
+  amount: z.string().min(1).max(40),
+  slippageBps: z.coerce.number().int().min(1).max(5000).default(50),
+});
+
+const prepareTransferArgsSchema = z.object({
+  recipient: z.string().min(5).max(128),
+  mint: z.string().min(32).max(44).nullable().default(null),
+  amount: z.string().min(1).max(40),
+});
+
+const preparePredictionOrderArgsSchema = z.object({
+  marketId: z.string().min(1).max(128),
+  side: z.enum(["yes", "no"]),
+  amountUsdc: z.string().min(1).max(24),
+});
+
+const preparePerpOrderArgsSchema = z.object({
+  symbol: z.string().min(2).max(24),
+  side: z.enum(["bid", "ask", "buy", "sell"]),
+  size: z.string().min(1).max(24),
+  leverage: z.coerce.number().min(1).max(50).nullable().default(null),
+  reduceOnly: z.boolean().default(false),
+  maxSlippageBps: z.coerce.number().int().min(1).max(5000).nullable().default(null),
 });
 
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
@@ -252,6 +282,70 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
       required: [],
     },
   },
+  {
+    type: "function",
+    name: "prepareSwapTransaction",
+    description:
+      "Build an unsigned non-custodial Jupiter Swap v2 transaction for on-device Biometric review & signing. Never executes on-chain directly. Call searchTokens first if you only have ticker symbols.",
+    parameters: {
+      type: "object",
+      properties: {
+        inputMint: { type: "string" },
+        outputMint: { type: "string" },
+        amount: { type: "string" },
+        slippageBps: { type: "integer", minimum: 1, maximum: 5000 },
+      },
+      required: ["inputMint", "outputMint", "amount"],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareTransferTransaction",
+    description:
+      "Build an unsigned non-custodial SOL or SPL/Token-2022 transfer transaction for on-device Biometric review & signing. Pass mint=null for native SOL.",
+    parameters: {
+      type: "object",
+      properties: {
+        recipient: { type: "string" },
+        mint: { type: ["string", "null"] },
+        amount: { type: "string" },
+      },
+      required: ["recipient", "amount"],
+    },
+  },
+  {
+    type: "function",
+    name: "preparePredictionOrder",
+    description:
+      "Build an unsigned non-custodial Jupiter Prediction market order transaction for on-device Biometric review & signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        marketId: { type: "string" },
+        side: { type: "string", enum: ["yes", "no"] },
+        amountUsdc: { type: "string" },
+      },
+      required: ["marketId", "side", "amountUsdc"],
+    },
+  },
+  {
+    type: "function",
+    name: "preparePerpOrder",
+    description:
+      "Build an unsigned non-custodial Phoenix Trade perpetual futures market order transaction for on-device Biometric review & signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        symbol: { type: "string" },
+        side: { type: "string", enum: ["bid", "ask", "buy", "sell"] },
+        size: { type: "string" },
+        leverage: { type: ["number", "null"] },
+        reduceOnly: { type: "boolean" },
+        maxSlippageBps: { type: ["integer", "null"] },
+      },
+      required: ["symbol", "side", "size"],
+    },
+  },
 ];
 
 function parseToolArgsObject(rawJson: string): JsonObject | undefined {
@@ -264,7 +358,11 @@ function parseToolArgsObject(rawJson: string): JsonObject | undefined {
   }
 }
 
-function serializeSafeResult(toolName: string, rawOutput: JsonValue): VoiceToolExecutionResult {
+function serializeSafeResult(
+  toolName: string,
+  rawOutput: JsonValue,
+  txProposal?: AssistantTxProposal | undefined,
+): VoiceToolExecutionResult {
   const outputJson = JSON.stringify(rawOutput);
 
   return {
@@ -272,6 +370,7 @@ function serializeSafeResult(toolName: string, rawOutput: JsonValue): VoiceToolE
     toolName,
     outputJson,
     structured: rawOutput,
+    txProposal,
   };
 }
 
@@ -287,7 +386,7 @@ function buildToolErrorResult(toolName: string, message: string): VoiceToolExecu
 }
 
 export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoiceToolKit {
-  const executors = createOtakuToolExecutors(deps);
+  const readExecutors = createOtakuToolExecutors(deps);
 
   return {
     definitions: VOICE_TOOL_DEFINITIONS,
@@ -298,6 +397,18 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
       if (rawArgs === undefined) {
         return buildToolErrorResult(toolName, "Tool arguments must be a valid JSON object.");
       }
+
+      const executors = readExecutors;
+      let capturedProposal: AssistantTxProposal | undefined = undefined;
+
+      const buildTxExecutors = () =>
+        createOtakuToolExecutors({
+          ...deps,
+          onTransactionProposal: (proposal) => {
+            capturedProposal = proposal;
+            deps.onTransactionProposal?.(proposal);
+          },
+        });
 
       try {
         switch (toolName) {
@@ -490,6 +601,77 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             return serializeSafeResult(
               toolName,
               normalized.success ? normalized.data : { ok: false },
+            );
+          }
+
+          case "prepareSwapTransaction": {
+            const parsed = prepareSwapArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareSwapTransaction arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareSwapTransaction(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "prepareTransferTransaction": {
+            const parsed = prepareTransferArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(
+                toolName,
+                "Invalid prepareTransferTransaction arguments.",
+              );
+            }
+
+            const result = await buildTxExecutors().prepareTransferTransaction(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "preparePredictionOrder": {
+            const parsed = preparePredictionOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid preparePredictionOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().preparePredictionOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "preparePerpOrder": {
+            const parsed = preparePerpOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid preparePerpOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().preparePerpOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
             );
           }
 

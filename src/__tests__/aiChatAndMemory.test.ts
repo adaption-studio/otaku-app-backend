@@ -4,7 +4,10 @@ import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 
 import { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
-import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
+import {
+  createOtakuAiTools,
+  createOtakuToolExecutors,
+} from "@/application/ai/createOtakuAiTools.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
 import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -14,7 +17,11 @@ import { PredictionMarketApplicationService } from "@/application/prediction/pre
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { parseEnvironment } from "@/config/environment.ts";
-import { otakuAgentResponseSchema, otakuCardSchema } from "@/domain/ai/schemas.ts";
+import {
+  otakuAgentResponseSchema,
+  otakuCardSchema,
+  type AssistantTxProposal,
+} from "@/domain/ai/schemas.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
@@ -40,6 +47,10 @@ import {
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
 import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
+import {
+  parseDecimalToBaseUnits,
+  SolanaRpcTransferBuilder,
+} from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import { encodeBase58 } from "@/security/base58.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
 import { JwtAccessService } from "@/security/jwtService.ts";
@@ -86,6 +97,18 @@ class FakeZoomUpstreamSocket implements UpstreamZoomSocket {
 
 const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 
+const SOL_MINT = "So11111111111111111111111111111111111111112";
+
+const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+const SAMPLE_UNSIGNED_TX_BASE64 = Buffer.concat([
+  Buffer.from([1]),
+  Buffer.alloc(64, 0),
+  Buffer.from([0x80, 1, 0, 0, 0]),
+  Buffer.alloc(32, 7),
+  Buffer.from([0, 0]),
+]).toString("base64");
+
 const authSessionSchema = z.object({
   success: z.literal(true),
   accessToken: z.string(),
@@ -127,14 +150,51 @@ async function registerWallet(baseUrl: URL) {
   return authSessionSchema.parse(await registerRes.json());
 }
 
-function createAiHarness() {
+function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | undefined }) {
   const logLines: string[] = [];
+  const capturedUpstreamPaths: string[] = [];
+
+  const mockMintBytes = new Uint8Array(82);
+  mockMintBytes[44] = 6;
+  mockMintBytes[45] = 1;
+  const mockMintBase64 = Buffer.from(mockMintBytes).toString("base64");
+  const mockBlockhash = encodeBase58(new Uint8Array(32).fill(9));
 
   const mockUpstreams = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
       const url = new URL(request.url);
+      capturedUpstreamPaths.push(`${request.method} ${url.pathname}${url.search}`);
+
+      if (url.pathname === "/swap/v2/order") {
+        const taker = url.searchParams.get("taker");
+
+        return Response.json({
+          inputMint: url.searchParams.get("inputMint"),
+          outputMint: url.searchParams.get("outputMint"),
+          inAmount: url.searchParams.get("amount"),
+          outAmount: "185000000",
+          priceImpactPct: "0.01",
+          slippageBps: 50,
+          requestId: "jup_ai_req_1",
+          transaction: taker === null ? null : SAMPLE_UNSIGNED_TX_BASE64,
+        });
+      }
+
+      if (url.pathname === "/prediction/v1/orders") {
+        return Response.json({
+          orderId: "pred_ai_ord_1",
+          transaction: SAMPLE_UNSIGNED_TX_BASE64,
+          execution: { context: { orderRef: "ctx_ai_1" } },
+        });
+      }
+
+      if (url.pathname === "/v1/ix/place-isolated-market-order") {
+        return Response.json({
+          transaction: SAMPLE_UNSIGNED_TX_BASE64,
+        });
+      }
 
       if (url.pathname.includes("/onchain/networks/solana/tokens/")) {
         return Response.json({
@@ -244,6 +304,37 @@ function createAiHarness() {
             },
           });
         }
+
+        if (rpc.success && rpc.data.method === "getLatestBlockhash") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: { value: { blockhash: mockBlockhash, lastValidBlockHeight: 300_000_000 } },
+          });
+        }
+
+        if (rpc.success && rpc.data.method === "getAccountInfo") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              value: {
+                owner: SPL_TOKEN_PROGRAM_ID,
+                data: [mockMintBase64, "base64"],
+              },
+            },
+          });
+        }
+
+        if (rpc.success && rpc.data.method === "getMultipleAccounts") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              value: [{ owner: SPL_TOKEN_PROGRAM_ID }, null],
+            },
+          });
+        }
       }
 
       return new Response("not found", { status: 404 });
@@ -262,6 +353,7 @@ function createAiHarness() {
     COINGECKO_API_BASE_URL: `${baseHref}/api/v3`,
     COINGECKO_API_KEY: "CG-ai-test-key",
     JUPITER_API_BASE_URL: baseHref,
+    PHOENIX_API_BASE_URL: baseHref,
     JWT_ACCESS_SECRET: "ai_chat_jwt_secret_minimum_32_characters_long_key",
     RPC_TOKEN_SECRET: "ai_chat_rpc_secret_minimum_32_characters_long_key",
     SOLANA_WEBHOOK_SECRET: "ai_chat_sol_secret_minimum_32_characters_long_key",
@@ -353,6 +445,13 @@ function createAiHarness() {
     card: { type: "conversation" },
   });
 
+  let streamCallCount = 0;
+
+  const swapToolCallReply = JSON.stringify({
+    content: "I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.",
+    card: { type: "conversation" },
+  });
+
   const mockLanguageModel = new MockLanguageModelV3({
     doGenerate: async () => ({
       content: [{ type: "text", text: "BONK Safety Audit" }],
@@ -363,23 +462,59 @@ function createAiHarness() {
       },
       warnings: [],
     }),
-    doStream: async () => ({
-      stream: simulateReadableStream({
-        chunks: [
-          { type: "text-start", id: "txt-1" },
-          { type: "text-delta", id: "txt-1", delta: structuredReply },
-          { type: "text-end", id: "txt-1" },
-          {
-            type: "finish",
-            finishReason: { unified: "stop", raw: "stop" },
-            usage: {
-              inputTokens: { total: 42, noCache: 42, cacheRead: 0, cacheWrite: 0 },
-              outputTokens: { total: 24, text: 24, reasoning: 0 },
+    doStream: async () => {
+      streamCallCount += 1;
+
+      if (options?.enableSwapToolCall && streamCallCount === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "tool-call",
+                toolCallId: "tc_swap_1",
+                toolName: "prepareSwapTransaction",
+                input: JSON.stringify({
+                  inputMint: SOL_MINT,
+                  outputMint: BONK_MINT,
+                  amount: "0.5",
+                  slippageBps: 50,
+                }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: {
+                  inputTokens: { total: 42, noCache: 42, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 16, text: 0, reasoning: 16 },
+                },
+              },
+            ],
+          }),
+        };
+      }
+
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "text-start", id: "txt-1" },
+            {
+              type: "text-delta",
+              id: "txt-1",
+              delta: options?.enableSwapToolCall ? swapToolCallReply : structuredReply,
             },
-          },
-        ],
-      }),
-    }),
+            { type: "text-end", id: "txt-1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: { total: 42, noCache: 42, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 24, text: 24, reasoning: 0 },
+              },
+            },
+          ],
+        }),
+      };
+    },
   });
 
   const swapService = new SwapApplicationService({
@@ -402,6 +537,9 @@ function createAiHarness() {
     cache,
   });
 
+  const transferBuilder = new SolanaRpcTransferBuilder(rpcUpstream);
+  const rateLimiter = new InMemoryRateLimiter(clock);
+
   const aiChatService = new AiChatApplicationService({
     modelProvider: {
       async resolveModel() {
@@ -417,11 +555,12 @@ function createAiHarness() {
     swapService,
     predictionService,
     perpsService,
+    transferBuilder,
+    rateLimiter,
     clock,
     logger,
   });
 
-  const rateLimiter = new InMemoryRateLimiter(clock);
   let capturedZoomApiKey = "";
   let fakeZoomUpstream: FakeZoomUpstreamSocket | undefined;
 
@@ -470,6 +609,12 @@ function createAiHarness() {
     portfolioService,
     marketService,
     tokenIntelligence,
+    swapService,
+    predictionService,
+    perpsService,
+    transferBuilder,
+    rateLimiter,
+    capturedUpstreamPaths,
     logLines,
     getVoiceTestState() {
       return {
@@ -643,7 +788,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       expect(streamTextBody).toContain('"type":"finish"');
 
       // Execute rebuilt CoinGecko Pro + Helius DAS + Jupiter + Memory tools directly
-      const tools = createOtakuAiTools({
+      const executors = createOtakuToolExecutors({
         walletId: user.wallet.id,
         publicKey: user.wallet.publicKey,
         memoryRepository: harness.memoryRepository,
@@ -653,6 +798,10 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         clock: harness.clock,
         logger: harness.logger,
       });
+
+      const marketRes = await executors.getMarketData({ category: "trending", limit: 3 });
+
+      expect(marketRes.ok).toBe(true);
 
       const details = await harness.tokenIntelligence.fetchTokenDetails(BONK_MINT);
 
@@ -672,7 +821,21 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         expect(search.value[0]?.symbol).toBe("BONK");
       }
 
-      expect(Object.keys(tools).length).toBe(12);
+      expect(Object.keys(executors).length).toBe(16);
+      expect(
+        Object.keys(
+          createOtakuAiTools({
+            walletId: user.wallet.id,
+            publicKey: user.wallet.publicKey,
+            memoryRepository: harness.memoryRepository,
+            portfolioService: harness.portfolioService,
+            marketService: harness.marketService,
+            tokenIntelligence: harness.tokenIntelligence,
+            clock: harness.clock,
+            logger: harness.logger,
+          }),
+        ).length,
+      ).toBe(16);
 
       // Verify AzureOpenAiModelProvider resolves model with API key and fails closed without it
       const configuredProvider = new AzureOpenAiModelProvider(harness.config.ai, harness.logger);
@@ -1061,5 +1224,241 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
     }
 
     expect(otakuCardSchema.safeParse({ type: "unknown_card" }).success).toBe(false);
+  });
+
+  test("prepares unsigned SOL and SPL/Token-2022 transfer transactions with recent blockhash and strict size/signer guarantees", async () => {
+    const harness = createAiHarness();
+
+    try {
+      const user = await registerWallet(harness.server.url);
+
+      // 1. Validate BigInt decimal parser
+      const halfSol = parseDecimalToBaseUnits("0.5", 9);
+
+      expect(halfSol.ok && halfSol.value === 500_000_000n).toBe(true);
+      expect(parseDecimalToBaseUnits("0", 9).ok).toBe(false);
+      expect(parseDecimalToBaseUnits("1.1234567891", 9).ok).toBe(false);
+
+      // 2. Native SOL unsigned v0 transaction
+      const solTransfer = await harness.transferBuilder.buildUnsignedTransfer({
+        fromPublicKey: user.wallet.publicKey,
+        recipientPublicKey: BONK_MINT,
+        mint: null,
+        amountDecimal: "0.25",
+      });
+
+      expect(solTransfer.ok).toBe(true);
+
+      if (solTransfer.ok) {
+        const bytes = Buffer.from(solTransfer.value.transactionBase64, "base64");
+
+        expect(bytes[0]).toBe(1);
+        expect(bytes.subarray(1, 65).every((b) => b === 0)).toBe(true);
+        expect(bytes[65]).toBe(0x80);
+        expect(bytes[66]).toBe(1);
+        expect(encodeBase58(bytes.subarray(70, 102))).toBe(user.wallet.publicKey);
+        expect(solTransfer.value.createsDestinationAta).toBe(false);
+      }
+
+      // 3. SPL transfer (prepending ATA CreateIdempotent when destination ATA is absent)
+      const bonkTransfer = await harness.transferBuilder.buildUnsignedTransfer({
+        fromPublicKey: user.wallet.publicKey,
+        recipientPublicKey: SOL_MINT,
+        mint: BONK_MINT,
+        amountDecimal: "12.5",
+      });
+
+      expect(bonkTransfer.ok).toBe(true);
+
+      if (bonkTransfer.ok) {
+        expect(bonkTransfer.value.decimals).toBe(6);
+        expect(bonkTransfer.value.amountBaseUnits).toBe("12500000");
+        expect(bonkTransfer.value.createsDestinationAta).toBe(true);
+      }
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("prepare* tools bind authenticated signer, strip base64 from LLM output, emit Chat SSE data-tx-proposal, and rate limit", async () => {
+    const harness = createAiHarness({ enableSwapToolCall: true });
+
+    try {
+      const user = await registerWallet(harness.server.url);
+
+      // 1. E2E Chat SSE emits data-tx-proposal frame
+      const chatRes = await fetch(new URL("/api/v1/chat", harness.server.url), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${user.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messages: [
+            {
+              id: "m-swap",
+              role: "user",
+              parts: [{ type: "text", text: "Swap 0.5 SOL to BONK" }],
+            },
+          ],
+        }),
+      });
+
+      expect(chatRes.status).toBe(200);
+      const sseBody = await chatRes.text();
+
+      expect(sseBody).toContain('"type":"data-tx-proposal"');
+      expect(sseBody).toContain('"kind":"swap"');
+      expect(sseBody).toContain(SAMPLE_UNSIGNED_TX_BASE64);
+      expect(
+        harness.capturedUpstreamPaths.some(
+          (entry) =>
+            entry.includes("/swap/v2/order") && entry.includes(`taker=${user.wallet.publicKey}`),
+        ),
+      ).toBe(true);
+
+      // 2. Direct executor checks for prediction + perps + rate-limit
+      const proposals: AssistantTxProposal[] = [];
+
+      const executors = createOtakuToolExecutors({
+        walletId: user.wallet.id,
+        publicKey: user.wallet.publicKey,
+        memoryRepository: harness.memoryRepository,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        swapService: harness.swapService,
+        predictionService: harness.predictionService,
+        perpsService: harness.perpsService,
+        transferBuilder: harness.transferBuilder,
+        rateLimiter: harness.rateLimiter,
+        onTransactionProposal: (proposal) => proposals.push(proposal),
+        clock: harness.clock,
+        logger: harness.logger,
+      });
+
+      const predResult = await executors.preparePredictionOrder({
+        marketId: "POLY-123",
+        side: "yes",
+        amountUsdc: "15",
+      });
+
+      const perpResult = await executors.preparePerpOrder({
+        symbol: "SOL-USD",
+        side: "bid",
+        size: "2",
+        leverage: 5,
+        reduceOnly: false,
+        maxSlippageBps: 50,
+      });
+
+      expect(proposals.length).toBe(2);
+      expect(proposals[0]?.kind).toBe("predict_order");
+      expect(proposals[1]?.kind).toBe("perp_order");
+      expect(JSON.stringify(predResult)).not.toContain(SAMPLE_UNSIGNED_TX_BASE64);
+      expect(JSON.stringify(perpResult)).not.toContain(SAMPLE_UNSIGNED_TX_BASE64);
+
+      // Exhaust remaining quota (1 used in /chat + 2 direct = 3; 7 more allowed, 11th rejected)
+      for (let i = 0; i < 7; i += 1) {
+        const res = await executors.prepareTransferTransaction({
+          recipient: BONK_MINT,
+          mint: null,
+          amount: "0.01",
+        });
+
+        expect(res.ok).toBe(true);
+      }
+
+      const blocked = await executors.prepareTransferTransaction({
+        recipient: BONK_MINT,
+        mint: null,
+        amount: "0.01",
+      });
+
+      expect(blocked.ok).toBe(false);
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("emits tx.proposal over Voice WebSocket and withholds raw transactionBase64 from Zoom model output", async () => {
+    const harness = createAiHarness();
+
+    try {
+      const user = await registerWallet(harness.server.url);
+      const wsUrl = new URL("/api/v1/ai/voice", harness.server.url);
+
+      wsUrl.protocol = "ws:";
+
+      const received: string[] = [];
+      let proposalReceived = false;
+
+      const ws = new WebSocket(wsUrl.href, [`otaku.${user.accessToken}`]);
+
+      ws.addEventListener("message", (event) => {
+        const textCheck = z.string().safeParse(event.data);
+
+        if (textCheck.success) {
+          received.push(textCheck.data);
+
+          if (textCheck.data.includes('"type":"tx.proposal"')) {
+            proposalReceived = true;
+          }
+        }
+      });
+
+      const waitUntil = async (predicate: () => boolean, timeoutMs = 4_000) => {
+        const deadline = Date.now() + timeoutMs;
+
+        while (!predicate() && Date.now() < deadline) {
+          await Bun.sleep(15);
+        }
+      };
+
+      await waitUntil(() => harness.getVoiceTestState().fakeZoomUpstream !== undefined);
+      const upstream = harness.getVoiceTestState().fakeZoomUpstream;
+
+      expect(upstream).toBeDefined();
+      upstream?.emitServerJson(JSON.stringify({ type: "session.created" }));
+      upstream?.emitServerJson(JSON.stringify({ type: "session.updated" }));
+      await waitUntil(() => received.some((f) => f.includes('"type":"session.ready"')));
+
+      upstream?.emitServerJson(
+        JSON.stringify({
+          type: "response.function_call_arguments.done",
+          call_id: "call_xfer_1",
+          name: "prepareTransferTransaction",
+          arguments: JSON.stringify({
+            recipient: BONK_MINT,
+            mint: null,
+            amount: "0.1",
+          }),
+        }),
+      );
+
+      await waitUntil(() => {
+        const frames = upstream?.sentFrames ?? [];
+
+        return proposalReceived && frames.some((frame) => frame.includes("function_call_output"));
+      });
+
+      const proposalFrame = received.find((f) => f.includes('"type":"tx.proposal"'));
+
+      expect(proposalFrame).toBeDefined();
+      expect(proposalFrame).toContain('"kind":"transfer"');
+      expect(proposalFrame).toContain('"transactionBase64"');
+
+      const toolOutputFrame = (upstream?.sentFrames ?? []).find((frame) =>
+        frame.includes("function_call_output"),
+      );
+
+      expect(toolOutputFrame).toBeDefined();
+      expect(toolOutputFrame).toContain("awaitingOnDeviceApproval");
+      expect(toolOutputFrame).not.toContain('"transactionBase64"');
+
+      ws.close();
+    } finally {
+      await harness.stopAll();
+    }
   });
 });

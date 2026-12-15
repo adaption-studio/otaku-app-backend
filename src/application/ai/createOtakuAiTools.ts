@@ -6,9 +6,18 @@ import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
-import type { AiMemoryRepository, TokenIntelligenceGateway } from "@/domain/ai/ports.ts";
+import type {
+  AiMemoryRepository,
+  SolanaTransferBuilder,
+  TokenIntelligenceGateway,
+} from "@/domain/ai/ports.ts";
+import {
+  assistantTxProposalSchema,
+  type AssistantTxProposal,
+} from "@/domain/ai/schemas.ts";
 import type { MarketDiscoverTab } from "@/domain/market/ports.ts";
-import type { Clock } from "@/domain/shared/ports.ts";
+import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
+import { parseDecimalToBaseUnits } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { decodeSolanaPublicKey } from "@/security/base58.ts";
 import { jsonValueSchema } from "@/shared/json.ts";
@@ -23,6 +32,9 @@ export interface OtakuAiToolDependencies {
   readonly swapService?: SwapApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
+  readonly transferBuilder?: SolanaTransferBuilder | undefined;
+  readonly rateLimiter?: RateLimiter | undefined;
+  readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -47,8 +59,76 @@ function mapCategoryToMarketTab(
   }
 }
 
+const MAX_PROPOSED_TX_BYTES = 12_288;
+
+const txStringFieldSchema = z.union([
+  z.object({ transaction: z.string().trim().min(32) }),
+  z.object({ serializedTransaction: z.string().trim().min(32) }),
+]);
+
 function formatToolError(error: Error | string): string {
   return error instanceof Error ? error.message : error;
+}
+
+async function enforcePrepareQuota(deps: OtakuAiToolDependencies): Promise<string | undefined> {
+  if (deps.rateLimiter === undefined) {
+    return undefined;
+  }
+
+  const decision = await deps.rateLimiter.consume({
+    scopeKey: `ai:tx_prepare:${deps.walletId}`,
+    maxRequests: 10,
+    windowSeconds: 60,
+  });
+
+  if (!decision.allowed) {
+    deps.logger.warn({
+      event: "security.rate_limited",
+      detail: `ai_tx_prepare walletId=${deps.walletId}`,
+    });
+
+    return "Too many transaction proposals requested. Please wait a moment before preparing another.";
+  }
+
+  return undefined;
+}
+
+function finalizeAndEmitProposal(
+  deps: OtakuAiToolDependencies,
+  input: {
+    readonly kind: AssistantTxProposal["kind"];
+    readonly transactionBase64: string;
+    readonly advisoryTitle: string;
+  },
+): { readonly ok: true; readonly proposal: AssistantTxProposal } | { readonly ok: false; readonly error: string } {
+  const cleanTitle = input.advisoryTitle.trim().slice(0, 120);
+
+  const parsed = assistantTxProposalSchema.safeParse({
+    id: `prop_${Bun.randomUUIDv7()}`,
+    kind: input.kind,
+    transactionBase64: input.transactionBase64,
+    advisoryTitle: cleanTitle.length > 0 ? cleanTitle : undefined,
+  });
+
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Prepared transaction exceeded size bounds or failed base64 format checks.",
+    };
+  }
+
+  const decodedBytes = Buffer.from(parsed.data.transactionBase64, "base64").byteLength;
+
+  if (decodedBytes < 32 || decodedBytes > MAX_PROPOSED_TX_BYTES) {
+    return {
+      ok: false,
+      error: "Prepared transaction byte size is outside allowed security limits.",
+    };
+  }
+
+  deps.onTransactionProposal?.(parsed.data);
+
+  return { ok: true, proposal: parsed.data };
 }
 
 export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
@@ -385,6 +465,298 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       return { ok: true, overview: overviewResult.value };
     },
+
+    prepareSwapTransaction: async ({
+      inputMint,
+      outputMint,
+      amount,
+      slippageBps,
+    }: {
+      readonly inputMint: string;
+      readonly outputMint: string;
+      readonly amount: string;
+      readonly slippageBps: number;
+    }) => {
+      if (deps.swapService === undefined || deps.transferBuilder === undefined) {
+        return { ok: false, error: "Swap transaction preparation is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const cleanInputMint = inputMint.trim();
+      const cleanOutputMint = outputMint.trim();
+
+      if (!decodeSolanaPublicKey(cleanInputMint).ok || !decodeSolanaPublicKey(cleanOutputMint).ok) {
+        return {
+          ok: false,
+          error: "Invalid Solana token mint address. Call searchTokens first to resolve mint addresses.",
+        };
+      }
+
+      const mintMeta = await deps.transferBuilder.getMintMetadata(cleanInputMint);
+
+      if (!mintMeta.ok) {
+        return { ok: false, error: mintMeta.error.message };
+      }
+
+      const baseUnits = parseDecimalToBaseUnits(amount, mintMeta.value.decimals);
+
+      if (!baseUnits.ok) {
+        return { ok: false, error: baseUnits.error.message };
+      }
+
+      const built = await deps.swapService.buildSwapTransaction({
+        takerPublicKey: deps.publicKey,
+        inputMint: cleanInputMint,
+        outputMint: cleanOutputMint,
+        amountBaseUnits: baseUnits.value.toString(),
+        slippageBps,
+        gasless: false,
+      });
+
+      if (!built.ok) {
+        return { ok: false, error: built.error.message };
+      }
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "swap",
+        transactionBase64: built.value.swapTransaction,
+        advisoryTitle: `Swap ${amount.trim()}`,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        inputMint: cleanInputMint,
+        outputMint: cleanOutputMint,
+        amount: amount.trim(),
+        amountBaseUnits: baseUnits.value.toString(),
+        slippageBps,
+        jupiterRequestId: built.value.jupiterRequestId,
+      };
+    },
+
+    prepareTransferTransaction: async ({
+      recipient,
+      mint,
+      amount,
+    }: {
+      readonly recipient: string;
+      readonly mint: string | null;
+      readonly amount: string;
+    }) => {
+      if (deps.transferBuilder === undefined) {
+        return { ok: false, error: "Transfer transaction preparation is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      let resolvedRecipient = recipient.trim();
+
+      if (resolvedRecipient.toLowerCase().endsWith(".sol")) {
+        const domainResult = await deps.portfolioService.resolveSolanaDomain(resolvedRecipient);
+
+        if (!domainResult.ok) {
+          return { ok: false, error: domainResult.error.message };
+        }
+
+        resolvedRecipient = domainResult.value;
+      }
+
+      if (!decodeSolanaPublicKey(resolvedRecipient).ok) {
+        return {
+          ok: false,
+          error: "Invalid Solana recipient address or unresolved .sol domain.",
+        };
+      }
+
+      const cleanMint = mint !== null && mint.trim().length > 0 ? mint.trim() : null;
+
+      if (cleanMint !== null && !decodeSolanaPublicKey(cleanMint).ok) {
+        return { ok: false, error: "Invalid Solana token mint address." };
+      }
+
+      const built = await deps.transferBuilder.buildUnsignedTransfer({
+        fromPublicKey: deps.publicKey,
+        recipientPublicKey: resolvedRecipient,
+        mint: cleanMint,
+        amountDecimal: amount.trim(),
+      });
+
+      if (!built.ok) {
+        return { ok: false, error: built.error.message };
+      }
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "transfer",
+        transactionBase64: built.value.transactionBase64,
+        advisoryTitle: `Send ${amount.trim()}`,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        recipient: resolvedRecipient,
+        mint: built.value.mint,
+        amount: amount.trim(),
+        amountBaseUnits: built.value.amountBaseUnits,
+        decimals: built.value.decimals,
+        createsDestinationAta: built.value.createsDestinationAta,
+      };
+    },
+
+    preparePredictionOrder: async ({
+      marketId,
+      side,
+      amountUsdc,
+    }: {
+      readonly marketId: string;
+      readonly side: "yes" | "no";
+      readonly amountUsdc: string;
+    }) => {
+      if (deps.predictionService === undefined) {
+        return { ok: false, error: "Prediction market ordering is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const depositUnits = parseDecimalToBaseUnits(amountUsdc, 6);
+
+      if (!depositUnits.ok) {
+        return { ok: false, error: depositUnits.error.message };
+      }
+
+      const created = await deps.predictionService.createOrder({
+        ownerPubkey: deps.publicKey,
+        marketId: marketId.trim(),
+        isYes: side === "yes",
+        isBuy: true,
+        depositAmount: depositUnits.value.toString(),
+      });
+
+      if (!created.ok) {
+        return { ok: false, error: created.error.message };
+      }
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "predict_order",
+        transactionBase64: created.value.transaction,
+        advisoryTitle: `${side.toUpperCase()} $${amountUsdc.trim()}`,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        orderId: created.value.orderId,
+        marketId: marketId.trim(),
+        side,
+        amountUsdc: amountUsdc.trim(),
+      };
+    },
+
+    preparePerpOrder: async ({
+      symbol,
+      side,
+      size,
+      leverage,
+      reduceOnly,
+      maxSlippageBps,
+    }: {
+      readonly symbol: string;
+      readonly side: "bid" | "ask" | "buy" | "sell";
+      readonly size: string;
+      readonly leverage: number | null;
+      readonly reduceOnly: boolean;
+      readonly maxSlippageBps: number | null;
+    }) => {
+      if (deps.perpsService === undefined) {
+        return { ok: false, error: "Perpetual order preparation is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const built = await deps.perpsService.buildIsolatedMarketOrder({
+        authority: deps.publicKey,
+        symbol: symbol.trim().toUpperCase(),
+        side,
+        size: size.trim(),
+        leverage: leverage ?? undefined,
+        reduceOnly,
+        maxSlippageBps: maxSlippageBps ?? undefined,
+      });
+
+      if (!built.ok) {
+        return { ok: false, error: built.error.message };
+      }
+
+      const txField = txStringFieldSchema.safeParse(built.value);
+
+      if (!txField.success) {
+        return {
+          ok: false,
+          error: "Phoenix Trade did not return a serialized unsigned transaction for approval.",
+        };
+      }
+
+      const txBase64 =
+        "transaction" in txField.data
+          ? txField.data.transaction
+          : txField.data.serializedTransaction;
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "perp_order",
+        transactionBase64: txBase64,
+        advisoryTitle: `${side.toUpperCase()} ${size.trim()} ${symbol.trim().toUpperCase()}`,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        symbol: symbol.trim().toUpperCase(),
+        side,
+        size: size.trim(),
+      };
+    },
   };
 }
 
@@ -554,6 +926,84 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .describe("Specific perp market symbol like 'SOL-PERP', or null for all perp markets."),
       }),
       execute: executors.getPerpMarkets,
+    }),
+
+    prepareSwapTransaction: tool({
+      description:
+        "Build an unsigned non-custodial Jupiter Swap v2 transaction for the user to review and sign on-device with Biometrics/PIN. Never executes on-chain directly. Always call searchTokens first if you only have ticker symbols.",
+      strict: true,
+      inputSchema: z.object({
+        inputMint: z.string().min(32).max(44).describe("Input Solana mint address."),
+        outputMint: z.string().min(32).max(44).describe("Output Solana mint address."),
+        amount: z
+          .string()
+          .min(1)
+          .max(40)
+          .describe("Positive human-readable decimal input amount (e.g. '0.5' for 0.5 SOL or '25' for 25 USDC)."),
+        slippageBps: z
+          .number()
+          .int()
+          .min(1)
+          .max(5000)
+          .describe("Slippage tolerance in basis points (e.g. 50 for 0.5%)."),
+      }),
+      execute: executors.prepareSwapTransaction,
+    }),
+
+    prepareTransferTransaction: tool({
+      description:
+        "Build an unsigned non-custodial SOL or SPL/Token-2022 transfer transaction for the user to review and sign on-device with Biometrics/PIN. Pass mint=null for native SOL.",
+      strict: true,
+      inputSchema: z.object({
+        recipient: z
+          .string()
+          .min(5)
+          .max(128)
+          .describe("Recipient Solana Base58 wallet address or .sol domain name."),
+        mint: z
+          .string()
+          .min(32)
+          .max(44)
+          .nullable()
+          .describe("SPL/Token-2022 mint address, or null to transfer native SOL."),
+        amount: z
+          .string()
+          .min(1)
+          .max(40)
+          .describe("Positive human-readable decimal amount (e.g. '0.25' for 0.25 SOL)."),
+      }),
+      execute: executors.prepareTransferTransaction,
+    }),
+
+    preparePredictionOrder: tool({
+      description:
+        "Build an unsigned non-custodial Jupiter Prediction market order transaction for on-device Biometric/PIN approval.",
+      strict: true,
+      inputSchema: z.object({
+        marketId: z.string().min(1).max(128).describe("Prediction market identifier."),
+        side: z.enum(["yes", "no"]).describe("Outcome side ('yes' or 'no')."),
+        amountUsdc: z
+          .string()
+          .min(1)
+          .max(24)
+          .describe("Positive USDC collateral amount (e.g. '10' for 10 USDC)."),
+      }),
+      execute: executors.preparePredictionOrder,
+    }),
+
+    preparePerpOrder: tool({
+      description:
+        "Build an unsigned Phoenix Trade perpetual futures market order transaction for on-device Biometric/PIN approval.",
+      strict: true,
+      inputSchema: z.object({
+        symbol: z.string().min(2).max(24).describe("Perp market symbol (e.g. 'SOL-USD' or 'BTC-USD')."),
+        side: z.enum(["bid", "ask", "buy", "sell"]).describe("Order side ('bid'/'buy' for long, 'ask'/'sell' for short)."),
+        size: z.string().min(1).max(24).describe("Positive decimal base position size (e.g. '1.5')."),
+        leverage: z.number().min(1).max(50).nullable().describe("Optional isolated leverage multiplier, or null."),
+        reduceOnly: z.boolean().describe("True to only reduce an existing position, false otherwise."),
+        maxSlippageBps: z.number().int().min(1).max(5000).nullable().describe("Max slippage in bps, or null."),
+      }),
+      execute: executors.preparePerpOrder,
     }),
   };
 }

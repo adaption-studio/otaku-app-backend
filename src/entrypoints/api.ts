@@ -50,6 +50,7 @@ import { RedisFixedWindowRateLimiter } from "@/infrastructure/redis/redisRateLim
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
 import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
+import { SolanaRpcTransferBuilder } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import { CloudflareR2AvatarStorage } from "@/infrastructure/storage/r2AvatarStorage.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
 import { JwtAccessService } from "@/security/jwtService.ts";
@@ -279,6 +280,8 @@ function bootApi(): void {
     swapService,
     predictionService,
     perpsService,
+    transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
+    rateLimiter,
     clock,
     logger,
   });

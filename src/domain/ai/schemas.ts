@@ -310,6 +310,20 @@ export const incomingChatPartSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+export const assistantTxProposalSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  kind: z.enum(["swap", "transfer", "perp_order", "predict_order", "transaction"]),
+  transactionBase64: z
+    .string()
+    .trim()
+    .min(32)
+    .max(16_384)
+    .regex(/^[A-Za-z0-9+/]+={0,2}$/u),
+  advisoryTitle: z.string().trim().max(120).optional(),
+});
+
+export type AssistantTxProposal = z.infer<typeof assistantTxProposalSchema>;
+
 export const incomingChatMessageSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
   role: z.enum(["user", "assistant", "system"]),
