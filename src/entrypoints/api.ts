@@ -57,6 +57,7 @@ import { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
 import { CryptoTokenMaterialGenerator } from "@/security/tokenGenerator.ts";
 import { createApiServer } from "@/transport/http/createApiServer.ts";
 import { RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
+import { VoiceAgentHub } from "@/transport/ws/voiceAgentHub.ts";
 
 function bootApi(): void {
   const logger = new StructuredJsonLogger();
@@ -260,6 +261,16 @@ function bootApi(): void {
     logger,
   });
 
+  const voiceAgentHub = new VoiceAgentHub({
+    voiceConfig: config.voice,
+    aiChatService,
+    accessTokenService,
+    revocationStore,
+    rateLimiter,
+    clock,
+    logger,
+  });
+
   const swapService = new SwapApplicationService({
     jupiterGateway: new HttpJupiterSwapGateway(config.jupiter),
     transactionBroadcaster: rpcProxyService,
@@ -304,6 +315,7 @@ function bootApi(): void {
       predictionService,
       perpsService,
       realtimeHub,
+      voiceAgentHub,
     },
   });
 
@@ -317,6 +329,7 @@ function bootApi(): void {
   const shutdown = async (signal: string): Promise<void> => {
     logger.info({ event: "api.stopping", detail: signal });
     heliusWebhookSync.stop();
+    voiceAgentHub.closeAll();
     phoenixWsRelay.close();
     await server.stop();
     redisCache.close();

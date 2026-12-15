@@ -1,6 +1,10 @@
 import { generateText, Output, stepCountIs, streamText, type ModelMessage, type UserContent } from "ai";
 
 import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
+import {
+  createOtakuVoiceToolKit,
+  type OtakuVoiceToolKit,
+} from "@/application/ai/otakuVoiceToolKit.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type {
@@ -472,5 +476,132 @@ export class AiChatApplicationService {
     }
 
     await this.#memoryRepository.clearAll(walletId);
+  }
+
+  async createVoiceSessionContext(input: {
+    readonly walletId: string;
+    readonly publicKey: string;
+    readonly existingChatId?: string | undefined;
+  }): Promise<
+    Result<
+      {
+        readonly chatId: string;
+        readonly instructions: string;
+        readonly toolKit: OtakuVoiceToolKit;
+      },
+      AppError
+    >
+  > {
+    let chatId = input.existingChatId?.trim() ?? "";
+
+    if (chatId.length > 0 && UUID_PATTERN.test(chatId)) {
+      const existing = await this.#chatRepository.getSessionHistory({
+        walletId: input.walletId,
+        chatId,
+        limit: 1,
+      });
+
+      if (!existing.present) {
+        chatId = "";
+      }
+    } else {
+      chatId = "";
+    }
+
+    if (chatId.length === 0) {
+      const created = await this.createChatSession({
+        walletId: input.walletId,
+        title: "Untitled Chat",
+      });
+
+      chatId = created.id;
+    }
+
+    const savedMemory = await this.#memoryRepository.getAll(input.walletId);
+    const memoryEntries = Object.entries(savedMemory);
+
+    const memoryBlock =
+      memoryEntries.length > 0
+        ? `\nSaved User Memory:\n${JSON.stringify(savedMemory).slice(0, 1_500)}`
+        : "";
+
+    const instructions = [
+      "You are Otaku Sensei, the live speech-to-speech Solana AI voice assistant inside the Otaku Seeker mobile wallet.",
+      `Authenticated user wallet public key: ${input.publicKey}.`,
+      "Voice Style:",
+      "- Speak naturally, concisely, and warmly in short conversational sentences suitable for audio playback.",
+      "- Avoid reading long raw base58 addresses aloud; summarize token names, symbols, prices, and percentages clearly.",
+      "Security & Tool Rules:",
+      "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
+      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, agentMemory) for live on-chain and market data instead of guessing.",
+      memoryBlock,
+    ].join("\n");
+
+    const toolKit = createOtakuVoiceToolKit({
+      walletId: input.walletId,
+      publicKey: input.publicKey,
+      memoryRepository: this.#memoryRepository,
+      portfolioService: this.#portfolioService,
+      marketService: this.#marketService,
+      tokenIntelligence: this.#tokenIntelligence,
+      clock: this.#clock,
+      logger: this.#logger,
+    });
+
+    return ok({ chatId, instructions, toolKit });
+  }
+
+  async describeVoiceAttachment(input: {
+    readonly mediaType: string;
+    readonly dataUrl: string;
+    readonly name?: string | undefined;
+  }): Promise<Result<string, AppError>> {
+    if (!input.mediaType.startsWith("image/") || !input.dataUrl.startsWith("data:image/")) {
+      return err(AppError.validation("Only data:image/* attachments are supported for vision."));
+    }
+
+    const modelResult = await this.#modelProvider.resolveModel();
+
+    if (!modelResult.ok) {
+      return modelResult;
+    }
+
+    try {
+      const result = await generateText({
+        model: modelResult.value,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Concisely describe this image for a live Solana crypto wallet voice assistant in 2-4 sentences. Include any visible token tickers, prices, charts, addresses, or numbers.",
+              },
+              {
+                type: "image",
+                image: input.dataUrl,
+                mediaType: input.mediaType,
+              },
+            ],
+          },
+        ],
+        maxOutputTokens: 180,
+      });
+
+      const summary = result.text.trim();
+
+      return ok(
+        summary.length > 0
+          ? summary
+          : `User shared an image (${input.name ?? "photo"}).`,
+      );
+    } catch (error) {
+      this.#logger.warn({
+        event: "ai.voice_attachment_vision_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+
+      return err(AppError.upstream("Unable to analyze attached image right now."));
+    }
   }
 }

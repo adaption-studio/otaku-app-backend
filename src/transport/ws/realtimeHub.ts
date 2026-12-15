@@ -1,4 +1,3 @@
-import type { ServerWebSocket } from "bun";
 import { z } from "zod";
 
 import type {
@@ -48,10 +47,17 @@ const clientWsCommandSchema = z.object({
 });
 
 export interface RealtimeSocketData {
+  readonly kind: "realtime";
   readonly walletId: string;
   readonly walletPublicKey: string;
   readonly lastEventId: string | undefined;
   readonly dynamicTopics: Set<string>;
+}
+
+export interface RealtimeClientSocket {
+  subscribe(topic: string): void;
+  unsubscribe(topic: string): void;
+  send(data: string): number;
 }
 
 export interface TopicPublisher {
@@ -294,6 +300,7 @@ export class RealtimeStreamHub implements WalletEventPublisher {
     return ok({
       negotiatedProtocol,
       data: {
+        kind: "realtime",
         walletId: claimsResult.value.walletId,
         walletPublicKey: claimsResult.value.publicKey,
         lastEventId: rawLastEventId !== undefined && rawLastEventId.length > 0 ? rawLastEventId : undefined,
@@ -302,19 +309,23 @@ export class RealtimeStreamHub implements WalletEventPublisher {
     });
   }
 
-  handleOpen(ws: ServerWebSocket<RealtimeSocketData>): void {
-    const walletTopic = `wallet:${ws.data.walletId}`;
+  handleOpen(ws: RealtimeClientSocket, data: RealtimeSocketData): void {
+    const walletTopic = `wallet:${data.walletId}`;
 
     ws.subscribe(walletTopic);
 
-    const missedEvents = this.#collectMissedEvents(ws.data.walletId, ws.data.lastEventId);
+    const missedEvents = this.#collectMissedEvents(data.walletId, data.lastEventId);
 
     for (const event of missedEvents) {
       ws.send(JSON.stringify(event));
     }
   }
 
-  handleMessage(ws: ServerWebSocket<RealtimeSocketData>, rawMessage: string | Buffer): void {
+  handleMessage(
+    ws: RealtimeClientSocket,
+    data: RealtimeSocketData,
+    rawMessage: string | Buffer,
+  ): void {
     const text = Buffer.isBuffer(rawMessage) ? rawMessage.toString("utf-8") : rawMessage;
 
     if (Buffer.byteLength(text, "utf-8") > MAX_INCOMING_FRAME_BYTES) {
@@ -350,7 +361,7 @@ export class RealtimeStreamHub implements WalletEventPublisher {
         return;
       }
 
-      const descriptorResult = buildChannelDescriptor(parsed.data, ws.data.walletPublicKey);
+      const descriptorResult = buildChannelDescriptor(parsed.data, data.walletPublicKey);
 
       if (!descriptorResult.ok) {
         ws.send(
@@ -368,8 +379,8 @@ export class RealtimeStreamHub implements WalletEventPublisher {
 
       if (parsed.data.type === "subscribe") {
         if (
-          !ws.data.dynamicTopics.has(topic) &&
-          ws.data.dynamicTopics.size >= MAX_DYNAMIC_TOPICS_PER_SOCKET
+          !data.dynamicTopics.has(topic) &&
+          data.dynamicTopics.size >= MAX_DYNAMIC_TOPICS_PER_SOCKET
         ) {
           ws.send(
             JSON.stringify({
@@ -382,8 +393,8 @@ export class RealtimeStreamHub implements WalletEventPublisher {
           return;
         }
 
-        if (!ws.data.dynamicTopics.has(topic)) {
-          ws.data.dynamicTopics.add(topic);
+        if (!data.dynamicTopics.has(topic)) {
+          data.dynamicTopics.add(topic);
           ws.subscribe(topic);
 
           if (phoenixSubscription !== undefined) {
@@ -396,7 +407,7 @@ export class RealtimeStreamHub implements WalletEventPublisher {
         return;
       }
 
-      if (ws.data.dynamicTopics.delete(topic)) {
+      if (data.dynamicTopics.delete(topic)) {
         ws.unsubscribe(topic);
 
         if (phoenixSubscription !== undefined) {
@@ -416,14 +427,14 @@ export class RealtimeStreamHub implements WalletEventPublisher {
     }
   }
 
-  handleClose(ws: ServerWebSocket<RealtimeSocketData>): void {
-    for (const topic of ws.data.dynamicTopics) {
+  handleClose(_ws: RealtimeClientSocket, data: RealtimeSocketData): void {
+    for (const topic of data.dynamicTopics) {
       if (topic.startsWith("phoenix:")) {
         this.#phoenixRelay?.releaseSubscription(topic);
       }
     }
 
-    ws.data.dynamicTopics.clear();
+    data.dynamicTopics.clear();
   }
 
   publishPortfolioInvalidation(walletId: string, signature: string, eventType: string): void {

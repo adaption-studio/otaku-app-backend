@@ -40,6 +40,42 @@ import { CryptoTokenMaterialGenerator } from "@/security/tokenGenerator.ts";
 import { jsonValueSchema } from "@/shared/json.ts";
 import { ok } from "@/shared/result.ts";
 import { createApiServer } from "@/transport/http/createApiServer.ts";
+import { VoiceAgentHub, type UpstreamZoomSocket } from "@/transport/ws/voiceAgentHub.ts";
+
+class FakeZoomUpstreamSocket implements UpstreamZoomSocket {
+  readyState: number = WebSocket.OPEN;
+  readonly sentFrames: string[] = [];
+  readonly #messageListeners: Array<(rawText: string) => void> = [];
+  readonly #closeListeners: Array<(code: number, reason: string) => void> = [];
+
+  send(data: string): void {
+    this.sentFrames.push(data);
+  }
+
+  close(code = 1000, reason = ""): void {
+    this.readyState = WebSocket.CLOSED;
+
+    for (const listener of this.#closeListeners) {
+      listener(code, reason);
+    }
+  }
+
+  emitServerJson(payload: string): void {
+    for (const listener of this.#messageListeners) {
+      listener(payload);
+    }
+  }
+
+  onMessage(listener: (rawText: string) => void): void {
+    this.#messageListeners.push(listener);
+  }
+
+  onError(_listener: () => void): void {}
+
+  onClose(listener: (code: number, reason: string) => void): void {
+    this.#closeListeners.push(listener);
+  }
+}
 
 const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 
@@ -226,6 +262,8 @@ function createAiHarness() {
     AZURE_AI_API_KEY: "azure_test_api_key_secret",
     AI_MODEL_ID: "gpt-4o-mini",
     AI_TITLE_MODEL_ID: "gpt-4o-mini",
+    ZOOM_API_KEY: "test_zoom_secret_key_never_leaked_to_mobile",
+    ZOOM_VOICE_AGENT_VOICE: "jenna",
   });
 
   if (!configResult.ok) {
@@ -355,6 +393,26 @@ function createAiHarness() {
     logger,
   });
 
+  const rateLimiter = new InMemoryRateLimiter(clock);
+  let capturedZoomApiKey = "";
+  let fakeZoomUpstream: FakeZoomUpstreamSocket | undefined;
+
+  const voiceAgentHub = new VoiceAgentHub({
+    voiceConfig: config.voice,
+    aiChatService,
+    accessTokenService,
+    revocationStore,
+    rateLimiter,
+    clock,
+    logger,
+    createUpstreamSocket(input) {
+      capturedZoomApiKey = input.headers["x-api-key"];
+      fakeZoomUpstream = new FakeZoomUpstreamSocket();
+
+      return fakeZoomUpstream;
+    },
+  });
+
   const server = createApiServer({
     config,
     logger,
@@ -364,13 +422,14 @@ function createAiHarness() {
       referralService: new ReferralApplicationService({ referralRepository: store, cache }),
       accessTokenService,
       revocationStore,
-      rateLimiter: new InMemoryRateLimiter(clock),
+      rateLimiter,
       idempotencyStore: new InMemoryIdempotencyStore(clock),
     },
     trading: {
       portfolioService,
       marketService,
       aiChatService,
+      voiceAgentHub,
     },
   });
 
@@ -384,9 +443,16 @@ function createAiHarness() {
     marketService,
     tokenIntelligence,
     logLines,
+    getVoiceTestState() {
+      return {
+        capturedZoomApiKey,
+        fakeZoomUpstream,
+      };
+    },
     async stopAll() {
-      await server.stop();
-      await mockUpstreams.stop();
+      voiceAgentHub.closeAll();
+      await server.stop(true);
+      await mockUpstreams.stop(true);
     },
   };
 }
@@ -588,6 +654,160 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       );
 
       expect((await unconfiguredProvider.resolveModel()).ok).toBe(false);
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("proxies Zoom Speech-to-Speech over /api/v1/ai/voice with shared tools and automatic chat history", async () => {
+    const harness = createAiHarness();
+
+    try {
+      // Unauthenticated upgrade is rejected (OWASP A01)
+      const unauthRes = await fetch(new URL("/api/v1/ai/voice", harness.server.url));
+
+      expect(unauthRes.status).toBe(401);
+
+      const user = await registerWallet(harness.server.url);
+      const wsUrl = new URL("/api/v1/ai/voice", harness.server.url);
+
+      wsUrl.protocol = "ws:";
+
+      const received: string[] = [];
+      const clientWs = new WebSocket(wsUrl.toString(), [`otaku.${user.accessToken}`]);
+
+      await new Promise<void>((resolve, reject) => {
+        clientWs.addEventListener("open", () => resolve());
+        clientWs.addEventListener("error", () => reject(new Error("Voice WS failed to open")));
+      });
+
+      clientWs.addEventListener("message", (event) => {
+        const parsed = z.string().safeParse(event.data);
+
+        if (parsed.success) {
+          received.push(parsed.data);
+        }
+      });
+
+      await Bun.sleep(40);
+
+      const voiceState = harness.getVoiceTestState();
+
+      expect(voiceState.fakeZoomUpstream).toBeDefined();
+      expect(voiceState.capturedZoomApiKey).toBe("test_zoom_secret_key_never_leaked_to_mobile");
+
+      voiceState.fakeZoomUpstream?.emitServerJson(JSON.stringify({ type: "session.created" }));
+      await Bun.sleep(20);
+
+      expect(voiceState.fakeZoomUpstream?.sentFrames[0]).toContain('"type":"session.update"');
+      expect(voiceState.fakeZoomUpstream?.sentFrames[0]).toContain('"name":"searchTokens"');
+
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({ type: "session.updated", session: { id: "zm-1" } }),
+      );
+      await Bun.sleep(25);
+
+      expect(received.some((f) => f.includes('"type":"session.ready"'))).toBe(true);
+
+      // User speaks + Zoom invokes shared `searchTokens` tool
+      clientWs.send(JSON.stringify({ type: "audio.append", audioBase64: "AAAA////" }));
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({
+          type: "conversation.item.input_audio_transcription.completed",
+          item_id: "item-u1",
+          transcript: "What is the price of BONK?",
+        }),
+      );
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({
+          type: "response.function_call_arguments.done",
+          call_id: "call-1",
+          name: "searchTokens",
+          arguments: JSON.stringify({ query: "BONK", limit: 3 }),
+        }),
+      );
+
+      await Bun.sleep(60);
+
+      expect(received.some((f) => f.includes('"type":"tool.result"') && f.includes(BONK_MINT))).toBe(
+        true,
+      );
+      expect(
+        voiceState.fakeZoomUpstream?.sentFrames.some((f) =>
+          f.includes('"type":"function_call_output"'),
+        ),
+      ).toBe(true);
+
+      // Zoom speaks audio + transcript -> response.done saves to chat history
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({ type: "response.created", response: { id: "resp-1" } }),
+      );
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({ type: "response.output_audio.delta", item_id: "item-a1", delta: "AQIDBA==" }),
+      );
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({
+          type: "response.output_audio_transcript.delta",
+          delta: "BONK is trading at $0.00002 today.",
+        }),
+      );
+      voiceState.fakeZoomUpstream?.emitServerJson(
+        JSON.stringify({ type: "response.done", response: { id: "resp-1", status: "completed" } }),
+      );
+
+      await Bun.sleep(60);
+
+      expect(received.some((f) => f.includes('"type":"audio.delta"'))).toBe(true);
+      expect(received.some((f) => f.includes('"type":"response.done"'))).toBe(true);
+
+      // Voice conversation is automatically persisted to /api/v1/chats
+      const chatsRes = await fetch(new URL("/api/v1/chats", harness.server.url), {
+        headers: { Authorization: `Bearer ${user.accessToken}` },
+      });
+
+      const chatsBody = z
+        .object({
+          success: z.literal(true),
+          chats: z.array(z.object({ id: z.string(), title: z.string() })),
+        })
+        .parse(await chatsRes.json());
+
+      expect(chatsBody.chats.length).toBeGreaterThanOrEqual(1);
+
+      const chatId = chatsBody.chats[0]?.id ?? "";
+
+      const msgsRes = await fetch(new URL(`/api/v1/chats/${chatId}`, harness.server.url), {
+        headers: { Authorization: `Bearer ${user.accessToken}` },
+      });
+
+      const msgsBody = z
+        .object({
+          success: z.literal(true),
+          messages: z.array(
+            z.object({
+              role: z.string(),
+              content: z.object({ text: z.string() }),
+            }),
+          ),
+        })
+        .parse(await msgsRes.json());
+
+      expect(
+        msgsBody.messages.some((m) => m.role === "user" && m.content.text.includes("BONK")),
+      ).toBe(true);
+      expect(
+        msgsBody.messages.some(
+          (m) => m.role === "assistant" && m.content.text.includes("trading at $0.00002"),
+        ),
+      ).toBe(true);
+
+      // ZOOM_API_KEY is never exposed to client frames or logs
+      expect(received.join("\n")).not.toContain("test_zoom_secret_key_never_leaked_to_mobile");
+      expect(harness.logLines.join("\n")).not.toContain(
+        "test_zoom_secret_key_never_leaked_to_mobile",
+      );
+
+      clientWs.close();
     } finally {
       await harness.stopAll();
     }

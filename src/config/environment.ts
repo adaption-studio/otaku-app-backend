@@ -53,6 +53,9 @@ export interface EnvironmentVariablesInput {
   readonly AI_MODEL_ID?: string | undefined;
   readonly AI_TITLE_MODEL_ID?: string | undefined;
   readonly AI_CHAT_MAX_STEPS?: string | undefined;
+  readonly ZOOM_API_KEY?: string | undefined;
+  readonly ZOOM_VOICE_WS_URL?: string | undefined;
+  readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -100,6 +103,9 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     AI_MODEL_ID: Bun.env["AI_MODEL_ID"],
     AI_TITLE_MODEL_ID: Bun.env["AI_TITLE_MODEL_ID"],
     AI_CHAT_MAX_STEPS: Bun.env["AI_CHAT_MAX_STEPS"],
+    ZOOM_API_KEY: Bun.env["ZOOM_API_KEY"],
+    ZOOM_VOICE_WS_URL: Bun.env["ZOOM_VOICE_WS_URL"],
+    ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
   });
 }
 
@@ -157,6 +163,12 @@ export interface AzureAiConfig {
   readonly maxSteps: number;
 }
 
+export interface ZoomVoiceConfig {
+  readonly apiKey: string;
+  readonly wsUrl: string;
+  readonly defaultVoice: string;
+}
+
 export interface AppConfig {
   readonly appEnv: RuntimeEnvironment;
   readonly port: number;
@@ -178,6 +190,7 @@ export interface AppConfig {
   readonly phoenix: PhoenixConfig;
   readonly expoPush: ExpoPushConfig;
   readonly ai: AzureAiConfig;
+  readonly voice: ZoomVoiceConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -232,6 +245,9 @@ const rawEnvSchema = z.object({
   AI_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-mini"),
   AI_TITLE_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-nano"),
   AI_CHAT_MAX_STEPS: z.coerce.number().int().min(1).max(10).default(6),
+  ZOOM_API_KEY: z.string().default(""),
+  ZOOM_VOICE_WS_URL: z.url().default("wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"),
+  ZOOM_VOICE_AGENT_VOICE: z.string().trim().min(1).default("jenna"),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -403,6 +419,11 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       modelId: data.AI_MODEL_ID,
       titleModelId: data.AI_TITLE_MODEL_ID,
       maxSteps: data.AI_CHAT_MAX_STEPS,
+    },
+    voice: {
+      apiKey: data.ZOOM_API_KEY.trim(),
+      wsUrl: data.ZOOM_VOICE_WS_URL,
+      defaultVoice: data.ZOOM_VOICE_AGENT_VOICE.toLowerCase(),
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,

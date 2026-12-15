@@ -40,6 +40,9 @@ import { buildRpcRoutes } from "@/transport/http/routes/rpcRoutes.ts";
 import { buildSwapRoutes } from "@/transport/http/routes/swapRoutes.ts";
 import { buildWebhookRoutes } from "@/transport/http/routes/webhookRoutes.ts";
 import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
+import type { VoiceAgentHub, VoiceSocketData } from "@/transport/ws/voiceAgentHub.ts";
+
+export type ApiSocketData = RealtimeSocketData | VoiceSocketData;
 
 export interface Phase1HttpServices {
   readonly authService: AuthApplicationService;
@@ -63,6 +66,7 @@ export interface TradingAndWalletHttpServices {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
+  readonly voiceAgentHub?: VoiceAgentHub | undefined;
 }
 
 export interface ApiServerDependencies {
@@ -78,6 +82,8 @@ const REQUEST_ID_HEADER = "x-request-id";
 const SAFE_REQUEST_ID_PATTERN = /^[\w-]{8,64}$/u;
 
 const REALTIME_WS_PATHS = new Set(["/api/v1/realtime/wallet", "/api/v1/realtime/streams"]);
+
+const VOICE_WS_PATH = "/api/v1/ai/voice";
 
 function resolveRequestId(request: Request): string {
   const incoming = request.headers.get(REQUEST_ID_HEADER);
@@ -100,10 +106,11 @@ function createHeaderPolicyBuilder(config: AppConfig): (request: Request) => Sec
 
 export function createApiServer(
   dependencies: ApiServerDependencies,
-): Bun.Server<RealtimeSocketData> {
+): Bun.Server<ApiSocketData> {
   const { config, logger, checkReadiness, phase1, trading } = dependencies;
   const buildHeaderPolicy = createHeaderPolicyBuilder(config);
   const realtimeHub = trading?.realtimeHub;
+  const voiceAgentHub = trading?.voiceAgentHub;
 
   const healthRoutes = {
     "/health/live": {
@@ -320,13 +327,16 @@ export function createApiServer(
     ...aiRoutes,
   };
 
-  const server = Bun.serve<RealtimeSocketData>({
+  const server = Bun.serve<ApiSocketData>({
     hostname: config.host,
     port: config.port,
     idleTimeout: 30,
     maxRequestBodySize: config.maxRequestBodyBytes,
     routes: domainRoutes,
-    async fetch(request: Request, activeServer: Bun.Server<RealtimeSocketData>): Promise<Response | undefined> {
+    async fetch(
+      request: Request,
+      activeServer: Bun.Server<ApiSocketData>,
+    ): Promise<Response | undefined> {
       const headerPolicy = buildHeaderPolicy(request);
 
       if (request.method === "OPTIONS") {
@@ -335,7 +345,10 @@ export function createApiServer(
 
       const pathname = new URL(request.url).pathname;
 
-      if (realtimeHub !== undefined && REALTIME_WS_PATHS.has(pathname) && request.method === "GET") {
+      if (
+        (realtimeHub !== undefined && REALTIME_WS_PATHS.has(pathname) && request.method === "GET") ||
+        (voiceAgentHub !== undefined && pathname === VOICE_WS_PATH && request.method === "GET")
+      ) {
         const origin = request.headers.get("origin");
 
         if (
@@ -356,27 +369,61 @@ export function createApiServer(
           );
         }
 
-        const upgradeAuth = await realtimeHub.authenticateUpgrade(request, headerPolicy.requestId);
+        if (pathname === VOICE_WS_PATH && voiceAgentHub !== undefined) {
+          const voiceAuth = await voiceAgentHub.authenticateUpgrade(
+            request,
+            headerPolicy.requestId,
+          );
 
-        if (!upgradeAuth.ok) {
-          return createAppErrorResponse(upgradeAuth.error, headerPolicy);
+          if (!voiceAuth.ok) {
+            return createAppErrorResponse(voiceAuth.error, headerPolicy);
+          }
+
+          const upgraded =
+            voiceAuth.value.negotiatedProtocol === undefined
+              ? activeServer.upgrade(request, { data: voiceAuth.value.data })
+              : activeServer.upgrade(request, {
+                  data: voiceAuth.value.data,
+                  headers: { "Sec-WebSocket-Protocol": voiceAuth.value.negotiatedProtocol },
+                });
+
+          if (upgraded) {
+            return undefined;
+          }
+
+          return createAppErrorResponse(
+            AppError.validation("WebSocket upgrade handshake required."),
+            headerPolicy,
+          );
         }
 
-        const upgraded = upgradeAuth.value.negotiatedProtocol === undefined
-          ? activeServer.upgrade(request, { data: upgradeAuth.value.data })
-          : activeServer.upgrade(request, {
-              data: upgradeAuth.value.data,
-              headers: { "Sec-WebSocket-Protocol": upgradeAuth.value.negotiatedProtocol },
-            });
+        if (realtimeHub !== undefined) {
+          const upgradeAuth = await realtimeHub.authenticateUpgrade(
+            request,
+            headerPolicy.requestId,
+          );
 
-        if (upgraded) {
-          return undefined;
+          if (!upgradeAuth.ok) {
+            return createAppErrorResponse(upgradeAuth.error, headerPolicy);
+          }
+
+          const upgraded =
+            upgradeAuth.value.negotiatedProtocol === undefined
+              ? activeServer.upgrade(request, { data: upgradeAuth.value.data })
+              : activeServer.upgrade(request, {
+                  data: upgradeAuth.value.data,
+                  headers: { "Sec-WebSocket-Protocol": upgradeAuth.value.negotiatedProtocol },
+                });
+
+          if (upgraded) {
+            return undefined;
+          }
+
+          return createAppErrorResponse(
+            AppError.validation("WebSocket upgrade handshake required."),
+            headerPolicy,
+          );
         }
-
-        return createAppErrorResponse(
-          AppError.validation("WebSocket upgrade handshake required."),
-          headerPolicy,
-        );
       }
 
       return createAppErrorResponse(
@@ -385,16 +432,34 @@ export function createApiServer(
       );
     },
     websocket: {
-      maxPayloadLength: 8 * 1024,
-      idleTimeout: 60,
+      maxPayloadLength: 256 * 1024,
+      idleTimeout: 120,
       open(ws) {
-        realtimeHub?.handleOpen(ws);
+        if (ws.data.kind === "voice") {
+          voiceAgentHub?.handleOpen(ws, ws.data);
+
+          return;
+        }
+
+        realtimeHub?.handleOpen(ws, ws.data);
       },
       message(ws, message) {
-        realtimeHub?.handleMessage(ws, message);
+        if (ws.data.kind === "voice") {
+          voiceAgentHub?.handleMessage(ws, ws.data, message);
+
+          return;
+        }
+
+        realtimeHub?.handleMessage(ws, ws.data, message);
       },
       close(ws) {
-        realtimeHub?.handleClose(ws);
+        if (ws.data.kind === "voice") {
+          voiceAgentHub?.handleClose(ws.data);
+
+          return;
+        }
+
+        realtimeHub?.handleClose(ws, ws.data);
       },
     },
     error(fault): Response {
