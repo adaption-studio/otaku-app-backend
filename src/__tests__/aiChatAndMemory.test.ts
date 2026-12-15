@@ -638,6 +638,9 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       const streamTextBody = await streamRes.text();
 
       expect(streamTextBody).toContain("SOL is looking strong today");
+      expect(streamTextBody).toContain('"type":"data-otaku-card"');
+      expect(streamTextBody).toContain('"type":"conversation"');
+      expect(streamTextBody).toContain('"type":"finish"');
 
       // Execute rebuilt CoinGecko Pro + Helius DAS + Jupiter + Memory tools directly
       const tools = createOtakuAiTools({

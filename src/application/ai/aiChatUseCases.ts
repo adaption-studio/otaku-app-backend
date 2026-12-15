@@ -1,4 +1,14 @@
-import { generateText, Output, stepCountIs, streamText, type ModelMessage, type UserContent } from "ai";
+import {
+  createUIMessageStream,
+  createUIMessageStreamResponse,
+  generateText,
+  Output,
+  stepCountIs,
+  streamText,
+  type ModelMessage,
+  type UIMessage,
+  type UserContent,
+} from "ai";
 
 import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
 import {
@@ -25,12 +35,15 @@ import {
   incomingChatPartSchema,
   otakuAgentResponseSchema,
   type IncomingChatMessage,
+  type OtakuCardContract,
 } from "@/domain/ai/schemas.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { AppError } from "@/shared/errors.ts";
 import type { JsonObject, JsonValue } from "@/shared/json.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
+
+type OtakuUIMessage = UIMessage<never, { "otaku-card": OtakuCardContract }>;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -260,6 +273,9 @@ export class AiChatApplicationService {
         tools,
         stopWhen: stepCountIs(this.#maxSteps),
         output: Output.object({
+          name: "OtakuAgentResponse",
+          description:
+            "Structured Otaku Sensei response containing a Markdown narrative and a typed UI card.",
           schema: otakuAgentResponseSchema,
         }),
         onFinish: ({ finishReason, steps }) => {
@@ -279,7 +295,48 @@ export class AiChatApplicationService {
         },
       });
 
-      return ok(result.toUIMessageStreamResponse());
+      const stream = createUIMessageStream<OtakuUIMessage>({
+        execute: async ({ writer }) => {
+          writer.merge(result.toUIMessageStream({ sendFinish: false }));
+
+          try {
+            const structured = await result.output;
+
+            if (structured !== undefined) {
+              writer.write({
+                type: "data-otaku-card",
+                id: "otaku-card",
+                data: structured.card,
+              });
+            }
+          } catch (outputError) {
+            this.#logger.warn({
+              event: "ai.chat_structured_output_fallback",
+              requestId: input.requestId,
+              detail:
+                outputError instanceof Error
+                  ? `${outputError.name}: ${outputError.message}`
+                  : String(outputError),
+            });
+          }
+
+          writer.write({ type: "finish" });
+        },
+        onError: (streamError) => {
+          this.#logger.error({
+            event: "ai.chat_ui_stream_error",
+            requestId: input.requestId,
+            detail:
+              streamError instanceof Error
+                ? `${streamError.name}: ${streamError.message}`
+                : String(streamError),
+          });
+
+          return "Otaku AI encountered an error. Please try again.";
+        },
+      });
+
+      return ok(createUIMessageStreamResponse({ stream }));
     } catch (error) {
       this.#logger.error({
         event: "ai.chat_init_failed",
