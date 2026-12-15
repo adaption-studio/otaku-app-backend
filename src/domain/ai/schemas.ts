@@ -277,7 +277,7 @@ export type TokenInfoContract = {
   readonly devHoldings: string | null;
   readonly topHolders: string | null;
   readonly holderCount: string | null;
-  readonly audit: "pass" | "warn" | null;
+  readonly audit: "pass" | "warn" | "fail" | null;
   readonly insiders: string | null;
   readonly chartData: ReadonlyArray<{ readonly value: number; readonly time: number }> | null;
 };

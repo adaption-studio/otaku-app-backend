@@ -17,6 +17,64 @@ import { err, ok, type Result } from "@/shared/result.ts";
 
 const UPSTREAM_TIMEOUT_MS = 10_000;
 
+const RUGCHECK_TIMEOUT_MS = 4_500;
+
+const DEXSCREENER_TIMEOUT_MS = 4_000;
+
+const rugCheckReportSchema = z.object({
+  rugged: z.boolean().nullable().optional(),
+  score: z.number().nullable().optional(),
+  score_normalised: z.number().nullable().optional(),
+  totalHolders: z.number().nullable().optional(),
+  graphInsidersDetected: z.number().nullable().optional(),
+  mintAuthority: z.string().nullable().optional(),
+  freezeAuthority: z.string().nullable().optional(),
+  risks: z
+    .array(
+      z.object({
+        name: z.string(),
+        level: z.string().optional(),
+        description: z.string().optional(),
+      }),
+    )
+    .nullable()
+    .optional(),
+  topHolders: z
+    .array(
+      z.object({
+        pct: z.number().nullable().optional(),
+        insider: z.boolean().nullable().optional(),
+      }),
+    )
+    .nullable()
+    .optional(),
+  markets: z
+    .array(
+      z.object({
+        lp: z
+          .object({
+            lpLockedPct: z.number().nullable().optional(),
+          })
+          .nullable()
+          .optional(),
+      }),
+    )
+    .nullable()
+    .optional(),
+});
+
+const dexScreenerOrderItemSchema = z.object({
+  type: z.string().optional(),
+  status: z.string().optional(),
+});
+
+const dexScreenerOrdersReplySchema = z.union([
+  z.array(dexScreenerOrderItemSchema),
+  z.object({
+    orders: z.array(dexScreenerOrderItemSchema).nullable().optional(),
+  }),
+]);
+
 const cgOnchainTokenReplySchema = z.object({
   data: z.object({
     attributes: z.object({
@@ -414,6 +472,15 @@ export class CoinGeckoHeliusTokenIntelligenceClient
             : String(Math.trunc(rawHolders))
         : null;
 
+    const formattedInsiders =
+      safety?.insidersPct !== null && safety?.insidersPct !== undefined
+        ? `${safety.insidersPct.toFixed(1)}%`
+        : safety?.insidersDetected !== null && safety?.insidersDetected !== undefined
+          ? safety.insidersDetected === 0
+            ? "0%"
+            : `${safety.insidersDetected} wallets`
+          : null;
+
     return ok({
       name,
       symbol,
@@ -428,13 +495,13 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       websiteUrl: sanitizeHttpsUrl(infoMeta?.website ?? assetMeta?.websiteUrl) ?? null,
       twitterUrl: buildHandleUrl("https://x.com/", infoMeta?.twitterHandle) ?? null,
       telegramUrl: buildHandleUrl("https://t.me/", infoMeta?.telegramHandle) ?? null,
-      dexPaid: null,
+      dexPaid: safety?.dexPaid ?? null,
       alert: safety !== undefined && safety.warnings.length > 0 ? safety.warnings.join("; ") : null,
       devHoldings: devPct !== null && Number.isFinite(devPct) ? `${devPct.toFixed(2)}%` : null,
       topHolders: top10Pct !== null && Number.isFinite(top10Pct) ? `${top10Pct.toFixed(2)}%` : null,
       holderCount: formattedHolders,
       audit: safety?.audit ?? (jupMatch?.audit?.isSus === true ? "warn" : "pass"),
-      insiders: null,
+      insiders: formattedInsiders,
       chartData,
     });
   }
@@ -514,7 +581,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
   }
 
   async checkTokenSafety(mint: string): Promise<Result<OnChainTokenSafetyReport, AppError>> {
-    const [assetRes, supplyRes, largestRes] = await Promise.all([
+    const [assetRes, supplyRes, largestRes, rugCheck, dexPaid] = await Promise.all([
       this.#rpcUpstream.forwardJsonRpc(
         JSON.stringify({ jsonrpc: "2.0", id: "ai-asset", method: "getAsset", params: { id: mint } }),
       ),
@@ -529,6 +596,8 @@ export class CoinGeckoHeliusTokenIntelligenceClient
           params: [mint],
         }),
       ),
+      this.#fetchRugCheckReport(mint),
+      this.#fetchDexScreenerPaidStatus(mint),
     ]);
 
     let mintAuthorityRevoked = true;
@@ -589,14 +658,167 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       }
     }
 
+    let rugged = false;
+    let hasDangerRisk = false;
+    let rugScoreNormalized: number | null = null;
+    let insidersDetected: number | null = null;
+    let insidersPct: number | null = null;
+    let lpLockedPct: number | null = null;
+
+    if (rugCheck !== undefined) {
+      rugged = rugCheck.rugged === true;
+      rugScoreNormalized = rugCheck.score_normalised ?? null;
+      insidersDetected = rugCheck.graphInsidersDetected ?? null;
+
+      if (rugCheck.mintAuthority !== null && rugCheck.mintAuthority !== undefined && rugCheck.mintAuthority.length > 0) {
+        mintAuthorityRevoked = false;
+      }
+
+      if (rugCheck.freezeAuthority !== null && rugCheck.freezeAuthority !== undefined && rugCheck.freezeAuthority.length > 0) {
+        freezeAuthorityRevoked = false;
+      }
+
+      if (rugged) {
+        hasDangerRisk = true;
+        warnings.push("Token flagged as RUGGED by RugCheck");
+      }
+
+      if (Array.isArray(rugCheck.risks)) {
+        for (const risk of rugCheck.risks.slice(0, 4)) {
+          const level = (risk.level ?? "").toLowerCase();
+
+          if (level === "danger") {
+            hasDangerRisk = true;
+          }
+
+          if (!warnings.includes(risk.name)) {
+            warnings.push(risk.name);
+          }
+        }
+      }
+
+      if (Array.isArray(rugCheck.topHolders) && rugCheck.topHolders.length > 0) {
+        let insiderSum = 0;
+        let top10FallbackSum = 0;
+
+        for (let idx = 0; idx < rugCheck.topHolders.length; idx += 1) {
+          const holder = rugCheck.topHolders[idx];
+          const pct = holder?.pct ?? 0;
+
+          if (idx < 10 && Number.isFinite(pct) && pct > 0) {
+            top10FallbackSum += pct;
+          }
+
+          if (holder?.insider === true && Number.isFinite(pct) && pct > 0) {
+            insiderSum += pct;
+          }
+        }
+
+        if (top10HoldersPct === null && top10FallbackSum > 0) {
+          top10HoldersPct = Math.min(100, Number(top10FallbackSum.toFixed(2)));
+        }
+
+        insidersPct = Math.min(100, Number(insiderSum.toFixed(2)));
+      }
+
+      const firstMarketLp = rugCheck.markets?.[0]?.lp?.lpLockedPct;
+
+      if (firstMarketLp !== null && firstMarketLp !== undefined && Number.isFinite(firstMarketLp)) {
+        lpLockedPct = Number(firstMarketLp.toFixed(2));
+      }
+    }
+
+    const audit: "pass" | "warn" | "fail" =
+      rugged || hasDangerRisk || (rugScoreNormalized !== null && rugScoreNormalized >= 60)
+        ? "fail"
+        : warnings.length > 0 || (rugScoreNormalized !== null && rugScoreNormalized >= 25)
+          ? "warn"
+          : "pass";
+
+    const securityLevel: "healthy" | "fair" | "low" | "whale" | "rug" =
+      audit === "fail"
+        ? "rug"
+        : top10HoldersPct !== null && top10HoldersPct >= 50
+          ? "whale"
+          : !mintAuthorityRevoked || !freezeAuthorityRevoked
+            ? "low"
+            : warnings.length > 0
+              ? "fair"
+              : "healthy";
+
     return ok({
       mint,
-      audit: warnings.length > 0 ? "warn" : "pass",
+      audit,
+      securityLevel,
       mintAuthorityRevoked,
       freezeAuthorityRevoked,
       top10HoldersPct,
+      rugScoreNormalized,
+      rugged,
+      insidersDetected,
+      insidersPct,
+      dexPaid,
+      lpLockedPct,
       warnings,
     });
+  }
+
+  async #fetchRugCheckReport(
+    mint: string,
+  ): Promise<z.infer<typeof rugCheckReportSchema> | undefined> {
+    try {
+      const response = await fetch(
+        `https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(RUGCHECK_TIMEOUT_MS),
+        },
+      );
+
+      if (!response.ok) {
+        return undefined;
+      }
+
+      const parsed = rugCheckReportSchema.safeParse(await response.json());
+
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #fetchDexScreenerPaidStatus(mint: string): Promise<"Paid" | "Unpaid" | null> {
+    try {
+      const response = await fetch(
+        `https://api.dexscreener.com/orders/v1/solana/${encodeURIComponent(mint)}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(DEXSCREENER_TIMEOUT_MS),
+        },
+      );
+
+      if (!response.ok) {
+        return null;
+      }
+
+      const parsed = dexScreenerOrdersReplySchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        return null;
+      }
+
+      const orders = Array.isArray(parsed.data) ? parsed.data : (parsed.data.orders ?? []);
+
+      const hasApprovedOrder = orders.some(
+        (order) => (order.status ?? "").toLowerCase() === "approved",
+      );
+
+      return hasApprovedOrder ? "Paid" : "Unpaid";
+    } catch {
+      return null;
+    }
   }
 
   async #fetchCoinGeckoToken(

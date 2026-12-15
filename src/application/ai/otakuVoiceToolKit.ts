@@ -533,13 +533,29 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
               return buildToolErrorResult(toolName, "Invalid getTokenDetails arguments.");
             }
 
-            const result = await executors.getTokenDetails(parsed.data);
-            const normalized = jsonValueSchema.safeParse(result);
+            let capturedFullToken: JsonValue | undefined = undefined;
 
-            return serializeSafeResult(
+            const voiceDetailExecutors = createOtakuToolExecutors({
+              ...deps,
+              onTokenDetailsFetched: (fullToken) => {
+                const fullNormalized = jsonValueSchema.safeParse({ ok: true, token: fullToken });
+
+                if (fullNormalized.success) {
+                  capturedFullToken = fullNormalized.data;
+                }
+              },
+            });
+
+            const result = await voiceDetailExecutors.getTokenDetails(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+            const llmOutput = normalized.success ? normalized.data : { ok: false };
+
+            return {
+              ok: true,
               toolName,
-              normalized.success ? normalized.data : { ok: false },
-            );
+              outputJson: JSON.stringify(llmOutput),
+              structured: capturedFullToken ?? llmOutput,
+            };
           }
 
           case "checkTokenSafety": {

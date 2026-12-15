@@ -86,10 +86,17 @@ export interface AiMemoryRepository {
 
 export interface OnChainTokenSafetyReport {
   readonly mint: string;
-  readonly audit: "pass" | "warn";
+  readonly audit: "pass" | "warn" | "fail";
+  readonly securityLevel?: "verified" | "healthy" | "fair" | "low" | "whale" | "rug" | undefined;
   readonly mintAuthorityRevoked: boolean;
   readonly freezeAuthorityRevoked: boolean;
   readonly top10HoldersPct: number | null;
+  readonly rugScoreNormalized?: number | null | undefined;
+  readonly rugged?: boolean | undefined;
+  readonly insidersDetected?: number | null | undefined;
+  readonly insidersPct?: number | null | undefined;
+  readonly dexPaid?: "Paid" | "Unpaid" | null | undefined;
+  readonly lpLockedPct?: number | null | undefined;
   readonly warnings: readonly string[];
 }
 
