@@ -8,13 +8,20 @@ import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
 import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
+import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { parseEnvironment } from "@/config/environment.ts";
+import { otakuAgentResponseSchema, otakuCardSchema } from "@/domain/ai/schemas.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
+import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
+import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import {
   InMemoryAiMemoryRepository,
   InMemoryChatHistoryRepository,
@@ -342,10 +349,8 @@ function createAiHarness() {
   );
 
   const structuredReply = JSON.stringify({
-    type: "chat",
     content: "SOL is looking strong today and your wallet is safe.",
-    token: null,
-    tokens: null,
+    card: { type: "conversation" },
   });
 
   const mockLanguageModel = new MockLanguageModelV3({
@@ -377,6 +382,26 @@ function createAiHarness() {
     }),
   });
 
+  const swapService = new SwapApplicationService({
+    jupiterGateway: new HttpJupiterSwapGateway(config.jupiter),
+    transactionBroadcaster: {
+      async broadcastSignedTransaction() {
+        return ok("5xMockTxSignature");
+      },
+    },
+    cache,
+  });
+
+  const predictionService = new PredictionMarketApplicationService({
+    gateway: new HttpJupiterPredictionGateway(config.jupiter),
+    cache,
+  });
+
+  const perpsService = new PerpsApplicationService({
+    gateway: new HttpPhoenixPerpsGateway(config.phoenix),
+    cache,
+  });
+
   const aiChatService = new AiChatApplicationService({
     modelProvider: {
       async resolveModel() {
@@ -389,6 +414,9 @@ function createAiHarness() {
     portfolioService,
     marketService,
     tokenIntelligence,
+    swapService,
+    predictionService,
+    perpsService,
     clock,
     logger,
   });
@@ -641,7 +669,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         expect(search.value[0]?.symbol).toBe("BONK");
       }
 
-      expect(Object.keys(tools).length).toBe(9);
+      expect(Object.keys(tools).length).toBe(12);
 
       // Verify AzureOpenAiModelProvider resolves model with API key and fails closed without it
       const configuredProvider = new AzureOpenAiModelProvider(harness.config.ai, harness.logger);
@@ -811,5 +839,224 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
     } finally {
       await harness.stopAll();
     }
+  });
+
+  test("validates all 12 otakuCardSchema structured output variants and rejects invalid cards", () => {
+    const validCards = [
+      { type: "conversation" },
+      {
+        type: "token_overview",
+        name: "Bonk",
+        ticker: "BONK",
+        mintAddress: BONK_MINT,
+        logoUrl: "https://example.com/bonk.png",
+        priceUsd: 0.000025,
+        priceChange24h: 12.4,
+        isVerified: true,
+        securityLevel: "verified",
+        securityLabel: "Verified token",
+        alert: null,
+        description: "Solana meme token.",
+        aiReview: "Strong liquidity and revoked mint authority.",
+        marketCapUsd: 1_500_000_000,
+        liquidityUsd: 24_000_000,
+        volume24hUsd: 88_000_000,
+        dexPaid: "Yes",
+        insidersPct: "5.2%",
+        devHoldingsPct: "1.1%",
+        top10HoldersPct: "20.0%",
+        holderCount: "650000",
+        audit: "pass",
+        websiteUrl: "https://bonkcoin.com",
+        twitterUrl: "https://x.com/bonk_inu",
+        telegramUrl: null,
+        chartData: [{ time: 1730000000, value: 0.000025 }],
+      },
+      {
+        type: "token_list",
+        title: "Trending Tokens",
+        category: "trending",
+        tokens: [
+          {
+            name: "Bonk",
+            ticker: "BONK",
+            mintAddress: BONK_MINT,
+            logoUrl: null,
+            priceUsd: 0.000025,
+            priceChange24h: 12.4,
+            marketCapUsd: 1_500_000_000,
+            volume24hUsd: 88_000_000,
+            isVerified: true,
+          },
+        ],
+      },
+      {
+        type: "token_comparison",
+        tokenA: {
+          name: "Solana",
+          ticker: "SOL",
+          mintAddress: "So11111111111111111111111111111111111111112",
+          logoUrl: null,
+          priceUsd: 185.2,
+          priceChange24h: 4.5,
+          marketCapUsd: 90_000_000_000,
+          volume24hUsd: 4_000_000_000,
+          liquidityUsd: 800_000_000,
+          holderCount: "5000000",
+          audit: "pass",
+        },
+        tokenB: {
+          name: "Bonk",
+          ticker: "BONK",
+          mintAddress: BONK_MINT,
+          logoUrl: null,
+          priceUsd: 0.000025,
+          priceChange24h: 12.4,
+          marketCapUsd: 1_500_000_000,
+          volume24hUsd: 88_000_000,
+          liquidityUsd: 24_000_000,
+          holderCount: "650000",
+          audit: "pass",
+        },
+        winnerTicker: "SOL",
+        verdict: "SOL leads on market cap and depth, while BONK leads on 24h momentum.",
+      },
+      {
+        type: "portfolio_snapshot",
+        totalValueUsd: 1250.5,
+        change24hPct: 5.2,
+        allocations: [
+          {
+            symbol: "SOL",
+            mintAddress: "So11111111111111111111111111111111111111112",
+            percentage: 80,
+            valueUsd: 1000.4,
+            color: "#22C55E",
+          },
+        ],
+        topMovers: [
+          {
+            symbol: "SOL",
+            mintAddress: "So11111111111111111111111111111111111111112",
+            change24hPct: 4.5,
+          },
+        ],
+      },
+      {
+        type: "wallet_preview",
+        address: BONK_MINT,
+        domainName: "toly.sol",
+        totalValueUsd: 5400,
+        solBalance: 25.5,
+        holdings: [
+          {
+            symbol: "SOL",
+            mintAddress: "So11111111111111111111111111111111111111112",
+            logoUrl: null,
+            amount: "25.5",
+            valueUsd: 5400,
+          },
+        ],
+        recentActivity: [
+          {
+            activityType: "swap",
+            description: "Swapped 2 SOL for USDC",
+            timeAgo: "5m ago",
+            signature: "5xSigTest",
+          },
+        ],
+      },
+      {
+        type: "wallet_tx_history",
+        walletAddress: BONK_MINT,
+        transactions: [
+          {
+            signature: "5xSigTest",
+            txType: "SWAP",
+            description: "Swapped 2 SOL for 370 USDC",
+            timestamp: 1730000000,
+            inputSymbol: "SOL",
+            inputAmount: "2",
+            outputSymbol: "USDC",
+            outputAmount: "370",
+            status: "confirmed",
+          },
+        ],
+      },
+      {
+        type: "nft_collection",
+        name: "Mad Lads",
+        collectionSlug: "mad-lads",
+        bannerUrl: null,
+        iconUrl: null,
+        floorPriceSol: 42.5,
+        floorPriceUsd: 7800,
+        floorChange24hPct: 3.1,
+        volume24hUsd: 240000,
+        totalSupply: 10000,
+      },
+      {
+        type: "nft_item",
+        name: "Mad Lad #1234",
+        collectionName: "Mad Lads",
+        imageUrl: "https://example.com/lad.png",
+        collectionIconUrl: null,
+        mintAddress: BONK_MINT,
+        floorPriceSol: 42.5,
+        floorPriceUsd: 7800,
+      },
+      {
+        type: "swap_preview",
+        inputMint: "So11111111111111111111111111111111111111112",
+        inputSymbol: "SOL",
+        inputLogoUrl: null,
+        inputAmount: "1.0",
+        outputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        outputSymbol: "USDC",
+        outputLogoUrl: null,
+        estimatedOutputAmount: "185.20",
+        rateLabel: "1 SOL ≈ 185.20 USDC",
+        slippageBps: 50,
+        priceImpactPct: "0.02%",
+        networkFeeLabel: "Sponsored",
+        routeLabel: "Jupiter Swap v2",
+      },
+      {
+        type: "prediction_market",
+        eventId: "POLY-770451",
+        title: "Fed Decision in January?",
+        imageUrl: null,
+        category: "economics",
+        volumeUsd: "$17.2M",
+        isLive: true,
+        outcomes: [
+          {
+            marketId: "POLY-3215013",
+            name: "No change",
+            probabilityPct: 84,
+            yesCents: 84,
+            noCents: 16,
+          },
+        ],
+      },
+      {
+        type: "perp_market",
+        marketSymbol: "SOL-PERP",
+        baseSymbol: "SOL",
+        logoUrl: null,
+        markPriceUsd: 185.2,
+        change24hPct: 4.5,
+        fundingRatePct: 0.012,
+        openInterestUsd: 45_000_000,
+        maxLeverage: 20,
+      },
+    ];
+
+    for (const card of validCards) {
+      expect(otakuCardSchema.safeParse(card).success).toBe(true);
+      expect(otakuAgentResponseSchema.safeParse({ content: "Summary", card }).success).toBe(true);
+    }
+
+    expect(otakuCardSchema.safeParse({ type: "unknown_card" }).success).toBe(false);
   });
 });

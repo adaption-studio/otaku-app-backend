@@ -68,6 +68,23 @@ const getNftCollectionArgsSchema = z.object({
   collectionId: z.string().min(2).max(100),
 });
 
+const quoteSwapArgsSchema = z.object({
+  inputMint: z.string().min(32).max(44),
+  outputMint: z.string().min(32).max(44),
+  amountBaseUnits: z.string().regex(/^[1-9]\d{0,29}$/u),
+  slippageBps: z.coerce.number().int().min(1).max(5000).default(50),
+});
+
+const searchPredictionMarketsArgsSchema = z.object({
+  query: z.string().max(120).nullable().default(null),
+  category: z.string().max(40).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(10).default(5),
+});
+
+const getPerpMarketsArgsSchema = z.object({
+  symbol: z.string().max(24).nullable().default(null),
+});
+
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
@@ -189,6 +206,50 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         collectionId: { type: "string" },
       },
       required: ["collectionId"],
+    },
+  },
+  {
+    type: "function",
+    name: "quoteSwap",
+    description:
+      "Fetch a live non-custodial Jupiter Swap v2 quote between two Solana token mint addresses.",
+    parameters: {
+      type: "object",
+      properties: {
+        inputMint: { type: "string" },
+        outputMint: { type: "string" },
+        amountBaseUnits: { type: "string" },
+        slippageBps: { type: "integer", minimum: 1, maximum: 5000 },
+      },
+      required: ["inputMint", "outputMint", "amountBaseUnits"],
+    },
+  },
+  {
+    type: "function",
+    name: "searchPredictionMarkets",
+    description:
+      "Search live Solana prediction markets (Jupiter Prediction + Polymarket) by keyword or category.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: ["string", "null"] },
+        category: { type: ["string", "null"] },
+        limit: { type: "integer", minimum: 1, maximum: 10 },
+      },
+      required: ["limit"],
+    },
+  },
+  {
+    type: "function",
+    name: "getPerpMarkets",
+    description:
+      "Fetch live Phoenix Trade perpetual futures mark prices, funding rates, open interest, and orderbook.",
+    parameters: {
+      type: "object",
+      properties: {
+        symbol: { type: ["string", "null"] },
+      },
+      required: [],
     },
   },
 ];
@@ -376,6 +437,54 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             }
 
             const result = await executors.getNftCollection(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+            );
+          }
+
+          case "quoteSwap": {
+            const parsed = quoteSwapArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid quoteSwap arguments.");
+            }
+
+            const result = await executors.quoteSwap(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+            );
+          }
+
+          case "searchPredictionMarkets": {
+            const parsed = searchPredictionMarketsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid searchPredictionMarkets arguments.");
+            }
+
+            const result = await executors.searchPredictionMarkets(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+            );
+          }
+
+          case "getPerpMarkets": {
+            const parsed = getPerpMarketsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getPerpMarkets arguments.");
+            }
+
+            const result = await executors.getPerpMarkets(parsed.data);
             const normalized = jsonValueSchema.safeParse(result);
 
             return serializeSafeResult(

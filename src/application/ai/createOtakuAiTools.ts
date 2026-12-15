@@ -2,7 +2,10 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
+import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { AiMemoryRepository, TokenIntelligenceGateway } from "@/domain/ai/ports.ts";
 import type { MarketDiscoverTab } from "@/domain/market/ports.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
@@ -17,6 +20,9 @@ export interface OtakuAiToolDependencies {
   readonly portfolioService: PortfolioApplicationService;
   readonly marketService: MarketDiscoveryApplicationService;
   readonly tokenIntelligence: TokenIntelligenceGateway;
+  readonly swapService?: SwapApplicationService | undefined;
+  readonly predictionService?: PredictionMarketApplicationService | undefined;
+  readonly perpsService?: PerpsApplicationService | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -294,6 +300,91 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       return { ok: true, collection: result.value };
     },
+
+    quoteSwap: async ({
+      inputMint,
+      outputMint,
+      amountBaseUnits,
+      slippageBps,
+    }: {
+      readonly inputMint: string;
+      readonly outputMint: string;
+      readonly amountBaseUnits: string;
+      readonly slippageBps: number;
+    }) => {
+      if (deps.swapService === undefined) {
+        return { ok: false, error: "Swap quoting is currently unavailable." };
+      }
+
+      const result = await deps.swapService.getQuote({
+        inputMint: inputMint.trim(),
+        outputMint: outputMint.trim(),
+        amountBaseUnits: amountBaseUnits.trim(),
+        slippageBps,
+      });
+
+      if (!result.ok) {
+        return { ok: false, error: result.error.message };
+      }
+
+      return { ok: true, quote: result.value };
+    },
+
+    searchPredictionMarkets: async ({
+      query,
+      category,
+      limit,
+    }: {
+      readonly query: string | null;
+      readonly category: string | null;
+      readonly limit: number;
+    }) => {
+      if (deps.predictionService === undefined) {
+        return { ok: false, error: "Prediction markets are currently unavailable." };
+      }
+
+      const result = await deps.predictionService.listMarkets({
+        query: query?.trim() || undefined,
+        category: category?.trim() || undefined,
+        includeMarkets: true,
+        limit,
+      });
+
+      if (!result.ok) {
+        return { ok: false, error: result.error.message };
+      }
+
+      return { ok: true, markets: result.value };
+    },
+
+    getPerpMarkets: async ({ symbol }: { readonly symbol: string | null }) => {
+      if (deps.perpsService === undefined) {
+        return { ok: false, error: "Perpetual markets are currently unavailable." };
+      }
+
+      const cleanSymbol = symbol?.trim().toUpperCase();
+
+      if (cleanSymbol !== undefined && cleanSymbol.length > 0) {
+        const bookResult = await deps.perpsService.getOrderbook(cleanSymbol);
+        const overviewResult = await deps.perpsService.listMarketsOverview();
+
+        return {
+          ok: overviewResult.ok,
+          symbol: cleanSymbol,
+          overview: overviewResult.ok ? overviewResult.value : null,
+          orderbook: bookResult.ok ? bookResult.value : null,
+          error: overviewResult.ok ? null : overviewResult.error.message,
+        };
+      }
+
+      const overviewResult = await deps.perpsService.listMarketsOverview();
+
+      if (!overviewResult.ok) {
+        return { ok: false, error: overviewResult.error.message };
+      }
+
+      return { ok: true, overview: overviewResult.value };
+    },
   };
 }
 
@@ -412,6 +503,57 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .describe("CoinGecko NFT collection slug id (e.g. 'mad-lads')."),
       }),
       execute: executors.getNftCollection,
+    }),
+
+    quoteSwap: tool({
+      description:
+        "Fetch a non-custodial live Jupiter Swap v2 quote between two Solana token mint addresses. Amount must be integer base units (e.g. '1000000000' for 1 SOL with 9 decimals, '1000000' for 1 USDC with 6 decimals). Always searchTokens first if you only have ticker symbols.",
+      strict: true,
+      inputSchema: z.object({
+        inputMint: z.string().min(32).max(44).describe("Input Solana mint address."),
+        outputMint: z.string().min(32).max(44).describe("Output Solana mint address."),
+        amountBaseUnits: z
+          .string()
+          .regex(/^[1-9]\d{0,29}$/u)
+          .describe("Positive integer input amount in smallest token base units."),
+        slippageBps: z
+          .number()
+          .int()
+          .min(1)
+          .max(5000)
+          .describe("Slippage tolerance in basis points (e.g. 50 for 0.5%)."),
+      }),
+      execute: executors.quoteSwap,
+    }),
+
+    searchPredictionMarkets: tool({
+      description:
+        "Fetch live Solana prediction markets and event odds (Jupiter Prediction + Polymarket fallback) by keyword or category (crypto, politics, sports, economics).",
+      strict: true,
+      inputSchema: z.object({
+        query: z.string().max(120).nullable().describe("Search query string, or null for top trending events."),
+        category: z
+          .string()
+          .max(40)
+          .nullable()
+          .describe("Category filter (e.g. 'crypto', 'politics', 'sports'), or null for all."),
+        limit: z.number().int().min(1).max(10).describe("Maximum number of events to return (e.g. 5)."),
+      }),
+      execute: executors.searchPredictionMarkets,
+    }),
+
+    getPerpMarkets: tool({
+      description:
+        "Fetch live Phoenix Trade perpetual futures markets overview, mark prices, funding rates, open interest, and optional market orderbook (e.g. 'SOL-PERP', 'BTC-PERP').",
+      strict: true,
+      inputSchema: z.object({
+        symbol: z
+          .string()
+          .max(24)
+          .nullable()
+          .describe("Specific perp market symbol like 'SOL-PERP', or null for all perp markets."),
+      }),
+      execute: executors.getPerpMarkets,
     }),
   };
 }

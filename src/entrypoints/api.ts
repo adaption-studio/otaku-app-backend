@@ -249,28 +249,6 @@ function bootApi(): void {
     profileRepository,
   });
 
-  const aiChatService = new AiChatApplicationService({
-    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
-    maxSteps: config.ai.maxSteps,
-    chatRepository: new PostgresChatHistoryRepository(sql),
-    memoryRepository: new PostgresAiMemoryRepository(sql),
-    portfolioService,
-    marketService,
-    tokenIntelligence: tokenIntelligenceClient,
-    clock,
-    logger,
-  });
-
-  const voiceAgentHub = new VoiceAgentHub({
-    voiceConfig: config.voice,
-    aiChatService,
-    accessTokenService,
-    revocationStore,
-    rateLimiter,
-    clock,
-    logger,
-  });
-
   const swapService = new SwapApplicationService({
     jupiterGateway: new HttpJupiterSwapGateway(config.jupiter),
     transactionBroadcaster: rpcProxyService,
@@ -288,6 +266,31 @@ function bootApi(): void {
     gateway: new HttpPhoenixPerpsGateway(config.phoenix),
     cache,
     eventPublisher: realtimeHub,
+  });
+
+  const aiChatService = new AiChatApplicationService({
+    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+    maxSteps: config.ai.maxSteps,
+    chatRepository: new PostgresChatHistoryRepository(sql),
+    memoryRepository: new PostgresAiMemoryRepository(sql),
+    portfolioService,
+    marketService,
+    tokenIntelligence: tokenIntelligenceClient,
+    swapService,
+    predictionService,
+    perpsService,
+    clock,
+    logger,
+  });
+
+  const voiceAgentHub = new VoiceAgentHub({
+    voiceConfig: config.voice,
+    aiChatService,
+    accessTokenService,
+    revocationStore,
+    rateLimiter,
+    clock,
+    logger,
   });
 
   const server = createApiServer({

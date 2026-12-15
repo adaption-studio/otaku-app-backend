@@ -6,7 +6,10 @@ import {
   type OtakuVoiceToolKit,
 } from "@/application/ai/otakuVoiceToolKit.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
+import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type {
   AiLanguageModelProvider,
   AiMemoryRepository,
@@ -42,6 +45,9 @@ export interface AiChatServiceDependencies {
   readonly portfolioService: PortfolioApplicationService;
   readonly marketService: MarketDiscoveryApplicationService;
   readonly tokenIntelligence: TokenIntelligenceGateway;
+  readonly swapService?: SwapApplicationService | undefined;
+  readonly predictionService?: PredictionMarketApplicationService | undefined;
+  readonly perpsService?: PerpsApplicationService | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -80,12 +86,22 @@ function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): str
     `Authenticated user wallet public key: ${publicKey}.`,
     "Security Rules:",
     "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
-    "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter, SNS) for live prices, token audits, wallet balances, and transaction history instead of guessing.",
-    "- Output Rules: Respond strictly in the structured JSON schema:",
-    "  * Use type='token_info' with the populated token object when giving a deep dive on a single token.",
-    "  * Use type='token_list' with the populated tokens array when presenting discovery lists or search results.",
-    "  * Use type='chat' (token=null, tokens=null) for general answers, wallet analysis, or explanations.",
-    "  * Always put your concise, helpful user-facing markdown response inside the 'content' field.",
+    "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing.",
+    "- Output Rules: Respond strictly in the JSON schema { content, card }:",
+    "  * 'content': Clear, helpful Markdown narrative summarizing your findings.",
+    "  * 'card.type': Select the exact structured card matching your response:",
+    "    - 'token_overview': Single token deep dive / safety check (from getTokenDetails / checkTokenSafety).",
+    "    - 'token_list': Trending/gainers/search lists of tokens (from getMarketData / searchTokens).",
+    "    - 'token_comparison': Side-by-side comparison of 2 tokens (call getTokenDetails on both).",
+    "    - 'portfolio_snapshot': Authenticated user's portfolio summary (from analyzeWallet(address=null)).",
+    "    - 'wallet_preview': Inspection of any external wallet or .sol domain (from analyzeWallet / resolveSolanaDomain).",
+    "    - 'wallet_tx_history': Recent wallet transactions list (from getWalletTransactionHistory).",
+    "    - 'nft_collection': NFT collection floor/stats (from getNftCollection).",
+    "    - 'nft_item': Individual NFT showcase (from wallet NFT holdings).",
+    "    - 'swap_preview': Live swap quote preview card (from quoteSwap — never claim a swap executed on-chain).",
+    "    - 'prediction_market': Live prediction market event odds card (from searchPredictionMarkets).",
+    "    - 'perp_market': Perpetual futures market overview card (from getPerpMarkets).",
+    "    - 'conversation': General conversation, guides, memory updates, or explanations.",
     memoryBlock,
   ].join("\n");
 }
@@ -178,6 +194,9 @@ export class AiChatApplicationService {
   readonly #portfolioService: PortfolioApplicationService;
   readonly #marketService: MarketDiscoveryApplicationService;
   readonly #tokenIntelligence: TokenIntelligenceGateway;
+  readonly #swapService: SwapApplicationService | undefined;
+  readonly #predictionService: PredictionMarketApplicationService | undefined;
+  readonly #perpsService: PerpsApplicationService | undefined;
   readonly #clock: Clock;
   readonly #logger: Logger;
 
@@ -189,6 +208,9 @@ export class AiChatApplicationService {
     this.#portfolioService = deps.portfolioService;
     this.#marketService = deps.marketService;
     this.#tokenIntelligence = deps.tokenIntelligence;
+    this.#swapService = deps.swapService;
+    this.#predictionService = deps.predictionService;
+    this.#perpsService = deps.perpsService;
     this.#clock = deps.clock;
     this.#logger = deps.logger;
   }
@@ -221,6 +243,9 @@ export class AiChatApplicationService {
       portfolioService: this.#portfolioService,
       marketService: this.#marketService,
       tokenIntelligence: this.#tokenIntelligence,
+      swapService: this.#swapService,
+      predictionService: this.#predictionService,
+      perpsService: this.#perpsService,
       clock: this.#clock,
       logger: this.#logger,
     });
@@ -533,7 +558,7 @@ export class AiChatApplicationService {
       "- Avoid reading long raw base58 addresses aloud; summarize token names, symbols, prices, and percentages clearly.",
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
-      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, agentMemory) for live on-chain and market data instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, agentMemory) for live on-chain and market data instead of guessing.",
       memoryBlock,
     ].join("\n");
 
@@ -544,6 +569,9 @@ export class AiChatApplicationService {
       portfolioService: this.#portfolioService,
       marketService: this.#marketService,
       tokenIntelligence: this.#tokenIntelligence,
+      swapService: this.#swapService,
+      predictionService: this.#predictionService,
+      perpsService: this.#perpsService,
       clock: this.#clock,
       logger: this.#logger,
     });
