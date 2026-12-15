@@ -799,9 +799,27 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         logger: harness.logger,
       });
 
-      const marketRes = await executors.getMarketData({ category: "trending", limit: 3 });
+      const marketRes = await executors.getMarketData({
+        category: "trending",
+        limit: 3,
+        minChange24hPct: 1,
+        sortBy: "change_24h_desc",
+      });
 
       expect(marketRes.ok).toBe(true);
+
+      const filteredOut = await executors.getMarketData({
+        category: "trending",
+        limit: 3,
+        minChange24hPct: 999,
+        sortBy: "change_24h_desc",
+      });
+
+      expect(filteredOut.ok).toBe(true);
+
+      if (filteredOut.ok && "tokens" in filteredOut) {
+        expect(filteredOut.tokens.length).toBe(0);
+      }
 
       const details = await harness.tokenIntelligence.fetchTokenDetails(BONK_MINT);
 

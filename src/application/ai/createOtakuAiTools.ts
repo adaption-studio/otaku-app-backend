@@ -66,6 +66,124 @@ const txStringFieldSchema = z.union([
   z.object({ serializedTransaction: z.string().trim().min(32) }),
 ]);
 
+type MarketSortBy =
+  | "default"
+  | "price_desc"
+  | "price_asc"
+  | "change_24h_desc"
+  | "change_24h_asc"
+  | "market_cap_desc"
+  | "volume_24h_desc";
+
+type SearchSortBy =
+  | "relevance"
+  | "price_desc"
+  | "price_asc"
+  | "change_24h_desc"
+  | "market_cap_desc"
+  | "volume_24h_desc";
+
+interface TokenFilterCriteria {
+  readonly minPriceUsd: number | null;
+  readonly maxPriceUsd: number | null;
+  readonly minMarketCapUsd: number | null;
+  readonly maxMarketCapUsd: number | null;
+  readonly minVolume24hUsd: number | null;
+  readonly minChange24hPct: number | null;
+  readonly maxChange24hPct: number | null;
+}
+
+interface FilterableTokenRow {
+  readonly name: string;
+  readonly symbol: string;
+  readonly address: string;
+  readonly iconUrl: string;
+  readonly price: number | null;
+  readonly priceChange: number | null;
+  readonly marketCap: number | null;
+  readonly volume: number | null;
+}
+
+function matchesTokenFilter(item: FilterableTokenRow, criteria: TokenFilterCriteria): boolean {
+  if (criteria.minPriceUsd !== null && (item.price === null || item.price < criteria.minPriceUsd)) {
+    return false;
+  }
+
+  if (criteria.maxPriceUsd !== null && (item.price === null || item.price > criteria.maxPriceUsd)) {
+    return false;
+  }
+
+  if (
+    criteria.minMarketCapUsd !== null &&
+    (item.marketCap === null || item.marketCap < criteria.minMarketCapUsd)
+  ) {
+    return false;
+  }
+
+  if (
+    criteria.maxMarketCapUsd !== null &&
+    (item.marketCap === null || item.marketCap > criteria.maxMarketCapUsd)
+  ) {
+    return false;
+  }
+
+  if (
+    criteria.minVolume24hUsd !== null &&
+    (item.volume === null || item.volume < criteria.minVolume24hUsd)
+  ) {
+    return false;
+  }
+
+  if (
+    criteria.minChange24hPct !== null &&
+    (item.priceChange === null || item.priceChange < criteria.minChange24hPct)
+  ) {
+    return false;
+  }
+
+  if (
+    criteria.maxChange24hPct !== null &&
+    (item.priceChange === null || item.priceChange > criteria.maxChange24hPct)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function sortTokenRows(
+  rows: readonly FilterableTokenRow[],
+  sortBy: MarketSortBy | SearchSortBy,
+): FilterableTokenRow[] {
+  const copy = [...rows];
+
+  if (sortBy === "default" || sortBy === "relevance") {
+    return copy;
+  }
+
+  const numOrNegInf = (val: number | null): number => (val !== null && Number.isFinite(val) ? val : -Infinity);
+  const numOrPosInf = (val: number | null): number => (val !== null && Number.isFinite(val) ? val : Infinity);
+
+  copy.sort((a, b) => {
+    switch (sortBy) {
+      case "price_desc":
+        return numOrNegInf(b.price) - numOrNegInf(a.price);
+      case "price_asc":
+        return numOrPosInf(a.price) - numOrPosInf(b.price);
+      case "change_24h_desc":
+        return numOrNegInf(b.priceChange) - numOrNegInf(a.priceChange);
+      case "change_24h_asc":
+        return numOrPosInf(a.priceChange) - numOrPosInf(b.priceChange);
+      case "market_cap_desc":
+        return numOrNegInf(b.marketCap) - numOrNegInf(a.marketCap);
+      case "volume_24h_desc":
+        return numOrNegInf(b.volume) - numOrNegInf(a.volume);
+    }
+  });
+
+  return copy;
+}
+
 function formatToolError(error: Error | string): string {
   return error instanceof Error ? error.message : error;
 }
@@ -206,6 +324,14 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
     getMarketData: async ({
       category,
       limit,
+      minPriceUsd = null,
+      maxPriceUsd = null,
+      minMarketCapUsd = null,
+      maxMarketCapUsd = null,
+      minVolume24hUsd = null,
+      minChange24hPct = null,
+      maxChange24hPct = null,
+      sortBy = "default",
     }: {
       readonly category:
         | "trending"
@@ -216,13 +342,33 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         | "gainers"
         | "stocks";
       readonly limit: number;
+      readonly minPriceUsd?: number | null | undefined;
+      readonly maxPriceUsd?: number | null | undefined;
+      readonly minMarketCapUsd?: number | null | undefined;
+      readonly maxMarketCapUsd?: number | null | undefined;
+      readonly minVolume24hUsd?: number | null | undefined;
+      readonly minChange24hPct?: number | null | undefined;
+      readonly maxChange24hPct?: number | null | undefined;
+      readonly sortBy?: MarketSortBy | undefined;
     }) => {
       try {
         const tab = mapCategoryToMarketTab(category);
 
+        const hasFilters =
+          minPriceUsd !== null ||
+          maxPriceUsd !== null ||
+          minMarketCapUsd !== null ||
+          maxMarketCapUsd !== null ||
+          minVolume24hUsd !== null ||
+          minChange24hPct !== null ||
+          maxChange24hPct !== null ||
+          sortBy !== "default";
+
+        const fetchLimit = hasFilters ? Math.max(limit, 40) : limit;
+
         const result = await deps.marketService.listTokens({
           tab,
-          limit,
+          limit: fetchLimit,
           walletId: deps.walletId,
         });
 
@@ -235,22 +381,44 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
           return { ok: false, error: result.error.message };
         }
 
-        const tokens = result.value.items.map((item) => ({
-          name: item.name,
-          symbol: item.symbol,
-          address: item.mint,
-          iconUrl: item.icon,
-          price: item.price,
-          priceChange: item.priceChange,
-          marketCap: item.marketCap,
-          volume: item.volume,
-        }));
+        const criteria: TokenFilterCriteria = {
+          minPriceUsd,
+          maxPriceUsd,
+          minMarketCapUsd,
+          maxMarketCapUsd,
+          minVolume24hUsd,
+          minChange24hPct,
+          maxChange24hPct,
+        };
+
+        const filtered: FilterableTokenRow[] = [];
+
+        for (const item of result.value.items) {
+          const row: FilterableTokenRow = {
+            name: item.name,
+            symbol: item.symbol,
+            address: item.mint,
+            iconUrl: item.icon,
+            price: item.price,
+            priceChange: item.priceChange,
+            marketCap: item.marketCap,
+            volume: item.volume,
+          };
+
+          if (matchesTokenFilter(row, criteria)) {
+            filtered.push(row);
+          }
+        }
+
+        const sorted = sortTokenRows(filtered, sortBy).slice(0, limit);
 
         return {
           ok: true,
           category,
+          sortBy,
           currency: result.value.currency,
-          tokens,
+          totalMatched: filtered.length,
+          tokens: sorted,
         };
       } catch (error) {
         return { ok: false, error: formatToolError(error instanceof Error ? error : String(error)) };
@@ -276,14 +444,63 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
       return { ok: true, token: result.value };
     },
 
-    searchTokens: async ({ query, limit }: { readonly query: string; readonly limit: number }) => {
-      const result = await deps.tokenIntelligence.searchTokens(query.trim(), limit);
+    searchTokens: async ({
+      query,
+      limit,
+      minMarketCapUsd = null,
+      maxMarketCapUsd = null,
+      minVolume24hUsd = null,
+      minChange24hPct = null,
+      sortBy = "relevance",
+    }: {
+      readonly query: string;
+      readonly limit: number;
+      readonly minMarketCapUsd?: number | null | undefined;
+      readonly maxMarketCapUsd?: number | null | undefined;
+      readonly minVolume24hUsd?: number | null | undefined;
+      readonly minChange24hPct?: number | null | undefined;
+      readonly sortBy?: SearchSortBy | undefined;
+    }) => {
+      const hasFilters =
+        minMarketCapUsd !== null ||
+        maxMarketCapUsd !== null ||
+        minVolume24hUsd !== null ||
+        minChange24hPct !== null ||
+        sortBy !== "relevance";
+
+      const result = await deps.tokenIntelligence.searchTokens(
+        query.trim(),
+        hasFilters ? Math.max(limit, 20) : limit,
+      );
 
       if (!result.ok) {
         return { ok: false, error: result.error.message };
       }
 
-      return { ok: true, tokens: result.value };
+      const criteria: TokenFilterCriteria = {
+        minPriceUsd: null,
+        maxPriceUsd: null,
+        minMarketCapUsd,
+        maxMarketCapUsd,
+        minVolume24hUsd,
+        minChange24hPct,
+        maxChange24hPct: null,
+      };
+
+      const filtered: FilterableTokenRow[] = [];
+
+      for (const item of result.value) {
+        if (matchesTokenFilter(item, criteria)) {
+          filtered.push(item);
+        }
+      }
+
+      return {
+        ok: true,
+        sortBy,
+        totalMatched: filtered.length,
+        tokens: sortTokenRows(filtered, sortBy).slice(0, limit),
+      };
     },
 
     checkTokenSafety: async ({ mint }: { readonly mint: string }) => {
@@ -781,13 +998,31 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     getMarketData: tool({
       description:
-        "Fetch live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter. Use when the user asks what is trending, top gainers, or new tokens.",
+        "Fetch and filter live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter. Supports advanced numeric filters (price, market cap, 24h volume, 24h % change) and sorting so the returned order matches user intent.",
       strict: true,
       inputSchema: z.object({
         category: z
           .enum(["trending", "new_pairs", "market_cap", "volume", "top_picks", "gainers", "stocks"])
           .describe("Discovery category to fetch."),
         limit: z.number().int().min(1).max(25).describe("Number of tokens to return (e.g. 5 or 10)."),
+        minPriceUsd: z.number().min(0).nullable().describe("Minimum token price in USD, or null."),
+        maxPriceUsd: z.number().min(0).nullable().describe("Maximum token price in USD, or null."),
+        minMarketCapUsd: z.number().min(0).nullable().describe("Minimum market cap in USD, or null."),
+        maxMarketCapUsd: z.number().min(0).nullable().describe("Maximum market cap in USD, or null."),
+        minVolume24hUsd: z.number().min(0).nullable().describe("Minimum 24h volume in USD, or null."),
+        minChange24hPct: z.number().nullable().describe("Minimum 24h percentage change (e.g. 20), or null."),
+        maxChange24hPct: z.number().nullable().describe("Maximum 24h percentage change (e.g. 0 for dips), or null."),
+        sortBy: z
+          .enum([
+            "default",
+            "price_desc",
+            "price_asc",
+            "change_24h_desc",
+            "change_24h_asc",
+            "market_cap_desc",
+            "volume_24h_desc",
+          ])
+          .describe("Sort order for the returned token list."),
       }),
       execute: executors.getMarketData,
     }),
@@ -804,11 +1039,25 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     searchTokens: tool({
       description:
-        "Search verified Solana tokens by name, ticker symbol (e.g. 'SOL', 'BONK', 'JUP'), or mint address. Filters out flagged scam tokens.",
+        "Search verified Solana tokens by name, ticker symbol (e.g. 'SOL', 'BONK', 'JUP'), or mint address, with optional market cap, volume, 24h change filters and sorting.",
       strict: true,
       inputSchema: z.object({
         query: z.string().min(1).max(120).describe("Token symbol, name, or mint address to search."),
-        limit: z.number().int().min(1).max(10).describe("Maximum number of results (e.g. 5)."),
+        limit: z.number().int().min(1).max(15).describe("Maximum number of results (e.g. 5)."),
+        minMarketCapUsd: z.number().min(0).nullable().describe("Minimum market cap in USD, or null."),
+        maxMarketCapUsd: z.number().min(0).nullable().describe("Maximum market cap in USD, or null."),
+        minVolume24hUsd: z.number().min(0).nullable().describe("Minimum 24h volume in USD, or null."),
+        minChange24hPct: z.number().nullable().describe("Minimum 24h % change, or null."),
+        sortBy: z
+          .enum([
+            "relevance",
+            "price_desc",
+            "price_asc",
+            "change_24h_desc",
+            "market_cap_desc",
+            "volume_24h_desc",
+          ])
+          .describe("Sort order for matching tokens."),
       }),
       execute: executors.searchTokens,
     }),

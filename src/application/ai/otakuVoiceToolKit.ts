@@ -38,6 +38,24 @@ const getMarketDataArgsSchema = z.object({
     "stocks",
   ]),
   limit: z.coerce.number().int().min(1).max(25).default(6),
+  minPriceUsd: z.coerce.number().min(0).nullable().default(null),
+  maxPriceUsd: z.coerce.number().min(0).nullable().default(null),
+  minMarketCapUsd: z.coerce.number().min(0).nullable().default(null),
+  maxMarketCapUsd: z.coerce.number().min(0).nullable().default(null),
+  minVolume24hUsd: z.coerce.number().min(0).nullable().default(null),
+  minChange24hPct: z.coerce.number().nullable().default(null),
+  maxChange24hPct: z.coerce.number().nullable().default(null),
+  sortBy: z
+    .enum([
+      "default",
+      "price_desc",
+      "price_asc",
+      "change_24h_desc",
+      "change_24h_asc",
+      "market_cap_desc",
+      "volume_24h_desc",
+    ])
+    .default("default"),
 });
 
 const getTokenDetailsArgsSchema = z.object({
@@ -46,7 +64,21 @@ const getTokenDetailsArgsSchema = z.object({
 
 const searchTokensArgsSchema = z.object({
   query: z.string().min(1).max(120),
-  limit: z.coerce.number().int().min(1).max(10).default(5),
+  limit: z.coerce.number().int().min(1).max(15).default(5),
+  minMarketCapUsd: z.coerce.number().min(0).nullable().default(null),
+  maxMarketCapUsd: z.coerce.number().min(0).nullable().default(null),
+  minVolume24hUsd: z.coerce.number().min(0).nullable().default(null),
+  minChange24hPct: z.coerce.number().nullable().default(null),
+  sortBy: z
+    .enum([
+      "relevance",
+      "price_desc",
+      "price_asc",
+      "change_24h_desc",
+      "market_cap_desc",
+      "volume_24h_desc",
+    ])
+    .default("relevance"),
 });
 
 const checkTokenSafetyArgsSchema = z.object({
@@ -135,7 +167,7 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
     type: "function",
     name: "getMarketData",
     description:
-      "Fetch live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter.",
+      "Fetch and filter live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) with optional price, market cap, 24h volume, 24h % change filters and sorting.",
     parameters: {
       type: "object",
       properties: {
@@ -144,6 +176,25 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
           enum: ["trending", "new_pairs", "market_cap", "volume", "top_picks", "gainers", "stocks"],
         },
         limit: { type: "integer", minimum: 1, maximum: 25 },
+        minPriceUsd: { type: ["number", "null"] },
+        maxPriceUsd: { type: ["number", "null"] },
+        minMarketCapUsd: { type: ["number", "null"] },
+        maxMarketCapUsd: { type: ["number", "null"] },
+        minVolume24hUsd: { type: ["number", "null"] },
+        minChange24hPct: { type: ["number", "null"] },
+        maxChange24hPct: { type: ["number", "null"] },
+        sortBy: {
+          type: "string",
+          enum: [
+            "default",
+            "price_desc",
+            "price_asc",
+            "change_24h_desc",
+            "change_24h_asc",
+            "market_cap_desc",
+            "volume_24h_desc",
+          ],
+        },
       },
       required: ["category"],
     },
@@ -152,12 +203,27 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
     type: "function",
     name: "searchTokens",
     description:
-      "Search verified Solana tokens by name, ticker symbol (SOL, BONK, JUP), or mint address.",
+      "Search verified Solana tokens by name, ticker symbol (SOL, BONK, JUP), or mint address, with optional market cap, volume, 24h change filters and sorting.",
     parameters: {
       type: "object",
       properties: {
         query: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 10 },
+        limit: { type: "integer", minimum: 1, maximum: 15 },
+        minMarketCapUsd: { type: ["number", "null"] },
+        maxMarketCapUsd: { type: ["number", "null"] },
+        minVolume24hUsd: { type: ["number", "null"] },
+        minChange24hPct: { type: ["number", "null"] },
+        sortBy: {
+          type: "string",
+          enum: [
+            "relevance",
+            "price_desc",
+            "price_asc",
+            "change_24h_desc",
+            "market_cap_desc",
+            "volume_24h_desc",
+          ],
+        },
       },
       required: ["query"],
     },
