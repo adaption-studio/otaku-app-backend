@@ -2,6 +2,7 @@ import { HeliusWebhookSyncService } from "@/application/portfolio/heliusWebhookS
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { createSqlClient } from "@/infrastructure/postgres/createSqlClient.ts";
 import { PostgresPushTokenRepository } from "@/infrastructure/postgres/postgresDappAndPushRepositories.ts";
@@ -9,6 +10,7 @@ import { PostgresWebhookAddressRegistryRepository } from "@/infrastructure/postg
 import { PostgresUserProfileRepository } from "@/infrastructure/postgres/postgresProfileRepository.ts";
 import { HttpExpoPushDeliveryGateway } from "@/infrastructure/push/expoPushClient.ts";
 import { createRedisClient } from "@/infrastructure/redis/createRedisClient.ts";
+import { RedisKeyValueCache } from "@/infrastructure/redis/redisKeyValueCache.ts";
 import { RedisStreamPushNotificationQueue } from "@/infrastructure/redis/redisPushQueue.ts";
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 
@@ -33,10 +35,23 @@ function bootWorker(): void {
     applicationName: "otaku-worker",
   });
 
+  const redisCache = createRedisClient({
+    url: config.redisCacheUrl,
+    roleName: "redis-cache-worker",
+    logger,
+  });
+
   const redisQueue = createRedisClient({
     url: config.redisQueueUrl,
     roleName: "redis-queue-worker",
     logger,
+  });
+
+  const cache = new RedisKeyValueCache(redisCache);
+
+  const socialFeedClient = new HttpCryptoNewsAndSocialClient(config.socialFeed, logger, {
+    cache,
+    clock,
   });
 
   const pushQueue = new RedisStreamPushNotificationQueue(redisQueue, logger);
@@ -136,6 +151,44 @@ function bootWorker(): void {
     { tz: "UTC" },
   );
 
+  const newsRefreshCron = Bun.cron(
+    "*/30 * * * *",
+    async () => {
+      if (config.socialFeed.twitterProxyUrl.length === 0) {
+        return;
+      }
+
+      try {
+        await socialFeedClient.refreshCuratedNewsCache();
+      } catch (error) {
+        logger.warn({
+          event: "worker.news_refresh_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
+
+  const kolRefreshCron = Bun.cron(
+    "10 */2 * * *",
+    async () => {
+      if (config.socialFeed.twitterProxyUrl.length === 0) {
+        return;
+      }
+
+      try {
+        await socialFeedClient.refreshCuratedKolCache();
+      } catch (error) {
+        logger.warn({
+          event: "worker.kol_refresh_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
+
   logger.info({
     event: "worker.started",
     detail: `Environment=${config.appEnv} consumer=${consumerName}`,
@@ -147,7 +200,10 @@ function bootWorker(): void {
     heartbeatCron.stop();
     maintenanceCron.stop();
     webhookReconcileCron.stop();
+    newsRefreshCron.stop();
+    kolRefreshCron.stop();
     heliusWebhookSync.stop();
+    redisCache.close();
     redisQueue.close();
     await sql.close();
     process.exit(0);

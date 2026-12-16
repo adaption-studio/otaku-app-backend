@@ -1,5 +1,10 @@
 import type { LanguageModel } from "ai";
 
+import type {
+  KolTier,
+  KolTierFilter,
+  NewsCategory,
+} from "@/domain/ai/curatedSocialAccounts.ts";
 import type { TokenInfoContract, TokenSummaryContract } from "@/domain/ai/schemas.ts";
 import type { AppError } from "@/shared/errors.ts";
 import type { JsonObject, JsonValue } from "@/shared/json.ts";
@@ -137,6 +142,7 @@ export interface CryptoNewsArticleRecord {
   readonly summary: string;
   readonly author: string;
   readonly source: string;
+  readonly category?: "crypto" | "business" | undefined;
   readonly url: string | null;
   readonly publishedAt: string;
   readonly imageUrl: string | null;
@@ -155,14 +161,18 @@ export interface SocialPostRecord {
   readonly retweets: number | null;
   readonly replies: number | null;
   readonly tweetUrl: string | null;
+  readonly tier?: KolTier | undefined;
+  readonly kolCategory?: string | undefined;
 }
 
 export interface CryptoNewsAndSocialGateway {
   fetchLatestCryptoNews(input: {
+    readonly category?: NewsCategory | undefined;
     readonly query?: string | undefined;
     readonly limit: number;
   }): Promise<Result<readonly CryptoNewsArticleRecord[], AppError>>;
   fetchSolanaKolPosts(input: {
+    readonly tier?: KolTierFilter | undefined;
     readonly handle?: string | undefined;
     readonly limit: number;
   }): Promise<Result<readonly SocialPostRecord[], AppError>>;
@@ -171,6 +181,8 @@ export interface CryptoNewsAndSocialGateway {
     readonly sortType: "Top" | "Latest";
     readonly limit: number;
   }): Promise<Result<readonly SocialPostRecord[], AppError>>;
+  refreshCuratedNewsCache?(): Promise<number>;
+  refreshCuratedKolCache?(): Promise<number>;
 }
 
 export interface PreparedTransferResult {

@@ -1,4 +1,5 @@
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import type { KolTierFilter, NewsCategory } from "@/domain/ai/curatedSocialAccounts.ts";
 import type {
   ChatHistoryRepository,
   CryptoNewsAndSocialGateway,
@@ -516,9 +517,11 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
     },
 
     getLatestCryptoNews: async ({
+      category = "all",
       query,
       limit,
     }: {
+      readonly category?: NewsCategory | undefined;
       readonly query: string | null;
       readonly limit: number;
     }) => {
@@ -527,6 +530,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       }
 
       const result = await deps.newsSocialGateway.fetchLatestCryptoNews({
+        category,
         query: query?.trim() || undefined,
         limit,
       });
@@ -535,10 +539,17 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         return { ok: false, error: result.error.message };
       }
 
+      const categoryLabel =
+        category === "crypto"
+          ? "Crypto News"
+          : category === "business"
+            ? "Business & Macro News"
+            : "Live Crypto & Macro News";
+
       const card: SocialFeedCardContract = {
         type: "social_feed",
         title: query !== null && query.trim().length > 0 ? `News: ${query.trim()}` : "Latest Crypto & Solana News",
-        sourceLabel: "Live Crypto News",
+        sourceLabel: categoryLabel,
         items: [...result.value],
       };
 
@@ -548,9 +559,11 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
     },
 
     getSolanaKolPosts: async ({
+      tier = "all",
       handle,
       limit,
     }: {
+      readonly tier?: KolTierFilter | undefined;
       readonly handle: string | null;
       readonly limit: number;
     }) => {
@@ -559,6 +572,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       }
 
       const result = await deps.newsSocialGateway.fetchSolanaKolPosts({
+        tier,
         handle: handle?.trim() || undefined,
         limit,
       });
@@ -570,12 +584,14 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       const items: SocialFeedCardContract["items"] = [];
 
       for (const post of result.value) {
+        const tierBadge = post.tier !== undefined ? `${post.tier.toUpperCase()} • ` : "";
+
         items.push({
           id: post.id,
           title: `@${post.authorHandle}`,
           summary: post.text,
           author: post.authorName,
-          source: "X / Twitter",
+          source: `${tierBadge}${post.kolCategory ?? "X / Twitter"}`,
           url: safeHttpsOrNull(post.tweetUrl),
           publishedAt: post.createdAt,
           imageUrl: safeHttpsOrNull(post.authorAvatarUrl),
@@ -586,7 +602,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       const card: SocialFeedCardContract = {
         type: "social_feed",
         title: handle !== null && handle.trim().length > 0 ? `Posts by @${handle.trim().replace(/^@+/u, "")}` : "Solana KOL Posts",
-        sourceLabel: "X / Solana Community",
+        sourceLabel: tier !== "all" ? `Solana KOLs (${tier.toUpperCase()})` : "X / Solana KOLs",
         items: items.slice(0, 8),
       };
 

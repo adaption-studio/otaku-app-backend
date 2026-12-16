@@ -18,6 +18,10 @@ import { PredictionMarketApplicationService } from "@/application/prediction/pre
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { parseEnvironment } from "@/config/environment.ts";
+import {
+  ALL_CURATED_NEWS_ACCOUNTS,
+  SOLANA_KOL_ACCOUNTS,
+} from "@/domain/ai/curatedSocialAccounts.ts";
 import type { CryptoNewsArticleRecord } from "@/domain/ai/ports.ts";
 import {
   otakuAgentResponseSchema,
@@ -296,6 +300,65 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
               },
             },
           ],
+        });
+      }
+
+      if (url.pathname.endsWith("/twitter-x-api8/user/info")) {
+        const handle = url.searchParams.get("username") ?? "solana";
+
+        return Response.json({
+          rest_id: `uid_${handle.toLowerCase()}`,
+          user: { screen_name: handle },
+        });
+      }
+
+      if (url.pathname.endsWith("/twitter-x-api8/user/tweets")) {
+        const userId = url.searchParams.get("user_id") ?? "uid_solana";
+        const cleanHandle = userId.replace(/^uid_/u, "");
+
+        return Response.json({
+          result: {
+            timeline: {
+              instructions: [
+                {
+                  type: "TimelineAddEntries",
+                  entries: [
+                    {
+                      content: {
+                        itemContent: {
+                          itemType: "TimelineTweet",
+                          tweet_results: {
+                            result: {
+                              rest_id: `tweet_${cleanHandle}_1`,
+                              core: {
+                                user_results: {
+                                  result: {
+                                    is_blue_verified: true,
+                                    legacy: {
+                                      name: cleanHandle,
+                                      screen_name: cleanHandle,
+                                      profile_image_url_https: "https://cdn.example/avatar.png",
+                                    },
+                                  },
+                                },
+                              },
+                              legacy: {
+                                full_text: `Breaking update from @${cleanHandle} on Solana Seeker ecosystem!`,
+                                created_at: "2026-12-16T12:05:00Z",
+                                favorite_count: 150,
+                                retweet_count: 25,
+                                reply_count: 8,
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
         });
       }
 
@@ -682,6 +745,7 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
     config,
     clock,
     logger,
+    cache,
     chatRepository,
     memoryRepository,
     portfolioService,
@@ -1796,6 +1860,91 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       }
 
       expect(emittedCards.length).toBeGreaterThanOrEqual(7);
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("curated News (13 accounts) and tiered Solana KOLs (30 accounts) cache in Redis, coalesce requests, and reuse cached user_ids", async () => {
+    const harness = createAiHarness();
+
+    try {
+      expect(ALL_CURATED_NEWS_ACCOUNTS.length).toBe(13);
+      expect(SOLANA_KOL_ACCOUNTS.length).toBe(30);
+
+      const client = new HttpCryptoNewsAndSocialClient(
+        {
+          twitterProxyUrl: harness.config.jupiter.baseUrl,
+          twitterProxyPathPrefix: "/twitter-x-api8",
+        },
+        harness.logger,
+        {
+          cache: harness.cache,
+          clock: harness.clock,
+          paceDelayMs: 0,
+        },
+      );
+
+      // 1. Concurrent callers coalesce via single-flight during cold cache warm
+      const [cryptoRes, bizRes] = await Promise.all([
+        client.fetchLatestCryptoNews({ category: "crypto", limit: 6 }),
+        client.fetchLatestCryptoNews({ category: "business", limit: 6 }),
+      ]);
+
+      expect(cryptoRes.ok).toBe(true);
+      expect(bizRes.ok).toBe(true);
+
+      if (cryptoRes.ok) {
+        expect(cryptoRes.value.length).toBeGreaterThan(0);
+        expect(cryptoRes.value.every((a) => a.category === "crypto")).toBe(true);
+      }
+
+      if (bizRes.ok) {
+        expect(bizRes.value.length).toBeGreaterThan(0);
+        expect(bizRes.value.every((a) => a.category === "business")).toBe(true);
+      }
+
+      // 2. Refresh KOLs and filter tier1 via legacy GraphQL timeline parser
+      const kolRes = await client.fetchSolanaKolPosts({ tier: "tier1", limit: 8 });
+
+      expect(kolRes.ok).toBe(true);
+
+      if (kolRes.ok) {
+        expect(kolRes.value.length).toBeGreaterThan(0);
+        expect(kolRes.value.every((p) => p.tier === "tier1")).toBe(true);
+      }
+
+      // 3. Cached 7-day user_id skips /user/info on subsequent timeline/refresh calls
+      const userInfoCallsBefore = harness.capturedUpstreamPaths.filter((p) =>
+        p.includes("/twitter-x-api8/user/info"),
+      ).length;
+
+      const directToly = await client.fetchSolanaKolPosts({ handle: "@toly", limit: 3 });
+
+      expect(directToly.ok).toBe(true);
+
+      const userInfoCallsAfter = harness.capturedUpstreamPaths.filter((p) =>
+        p.includes("/twitter-x-api8/user/info"),
+      ).length;
+
+      expect(userInfoCallsAfter).toBe(userInfoCallsBefore);
+
+      // 4. Reject invalid X handle (OWASP A05 path injection prevention)
+      const invalidHandle = await client.fetchSolanaKolPosts({ handle: "../../etc/passwd", limit: 3 });
+
+      expect(invalidHandle.ok).toBe(false);
+
+      // 5. searchTwitter uses ?q= matching legacy proxy wire format
+      const searchRes = await client.searchTwitter({
+        query: "Solana Seeker",
+        sortType: "Latest",
+        limit: 5,
+      });
+
+      expect(searchRes.ok).toBe(true);
+      expect(
+        harness.capturedUpstreamPaths.some((p) => p.includes("/twitter-x-api8/search?q=Solana+Seeker")),
+      ).toBe(true);
     } finally {
       await harness.stopAll();
     }

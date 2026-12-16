@@ -283,7 +283,10 @@ function bootApi(): void {
     perpsService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
     transactionGateway: heliusClient,
-    newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger),
+    newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger, {
+      cache,
+      clock,
+    }),
     rateLimiter,
     clock,
     logger,

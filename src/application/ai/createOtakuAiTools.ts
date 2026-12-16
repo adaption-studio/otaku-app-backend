@@ -1426,10 +1426,11 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     getLatestCryptoNews: tool({
       description:
-        "Fetch latest Solana and crypto market headlines with sanitized links and summaries.",
+        "Fetch latest curated Solana, crypto, and business/macro headlines from Redis-cached X news feeds (or CryptoCompare fallback).",
       strict: true,
       inputSchema: z.object({
-        query: z.string().max(80).nullable().describe("Optional topic filter (e.g. 'Solana', 'DeFi'), or null."),
+        category: z.enum(["all", "crypto", "business"]).describe("News vertical filter: 'all', 'crypto', or 'business'."),
+        query: z.string().max(80).nullable().describe("Optional keyword filter (e.g. 'Solana', 'Fed'), or null."),
         limit: z.number().int().min(1).max(8).describe("Number of articles to return (e.g. 5)."),
       }),
       execute: executors.getLatestCryptoNews,
@@ -1437,10 +1438,11 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     getSolanaKolPosts: tool({
       description:
-        "Fetch recent X/Twitter posts from a Solana builder/KOL account when configured.",
+        "Fetch recent X/Twitter posts from curated Solana KOLs (Tier 1/2/3 voices) or a specific handle.",
       strict: true,
       inputSchema: z.object({
-        handle: z.string().max(40).nullable().describe("X handle (e.g. 'aeyakovenko', 'weremeow'), or null for Solana community."),
+        tier: z.enum(["all", "tier1", "tier2", "tier3"]).describe("Curated KOL tier filter ('all', 'tier1', 'tier2', 'tier3')."),
+        handle: z.string().max(40).nullable().describe("Specific X handle (e.g. 'toly', 'mert'), or null for curated KOL feed."),
         limit: z.number().int().min(1).max(8).describe("Number of posts to return (e.g. 5)."),
       }),
       execute: executors.getSolanaKolPosts,
