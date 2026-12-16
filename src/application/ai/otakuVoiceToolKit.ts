@@ -147,6 +147,76 @@ const preparePerpOrderArgsSchema = z.object({
   maxSlippageBps: z.coerce.number().int().min(1).max(5000).nullable().default(null),
 });
 
+const getTransactionDetailsArgsSchema = z.object({
+  signature: z.string().min(64).max(96),
+});
+
+const searchConversationHistoryArgsSchema = z.object({
+  action: z.enum(["search", "get_recent", "get_thread"]),
+  query: z.string().max(120).nullable().default(null),
+  chatId: z.string().max(64).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(20).default(5),
+});
+
+const getTokenPnlArgsSchema = z.object({
+  address: z.string().min(32).max(44).nullable().default(null),
+  mint: z.string().min(32).max(44).nullable().default(null),
+});
+
+const searchTokensByDexArgsSchema = z.object({
+  dex: z.enum(["raydium", "orca", "meteora", "pump-fun", "pumpswap", "launchlab"]),
+  limit: z.coerce.number().int().min(1).max(20).default(6),
+  minVolume24hUsd: z.coerce.number().min(0).nullable().default(null),
+  sortBy: z.enum(["default", "volume_24h_desc", "change_24h_desc"]).default("volume_24h_desc"),
+});
+
+const getLatestCryptoNewsArgsSchema = z.object({
+  query: z.string().max(80).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(8).default(5),
+});
+
+const getSolanaKolPostsArgsSchema = z.object({
+  handle: z.string().max(40).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(8).default(5),
+});
+
+const searchTwitterArgsSchema = z.object({
+  query: z.string().min(1).max(160),
+  sortType: z.enum(["Top", "Latest"]).default("Top"),
+  limit: z.coerce.number().int().min(1).max(10).default(5),
+});
+
+const previewTokenLaunchArgsSchema = z.object({
+  name: z.string().min(1).max(48),
+  ticker: z.string().min(1).max(12),
+  description: z.string().min(1).max(280),
+  platform: z.enum(["pump", "bags", "bonk"]),
+  imageUrl: z.string().nullable().default(null),
+  initialBuySol: z.coerce.number().min(0).max(1000).nullable().default(null),
+  websiteUrl: z.string().nullable().default(null),
+  twitterUrl: z.string().nullable().default(null),
+  telegramUrl: z.string().nullable().default(null),
+});
+
+const previewLimitOrderArgsSchema = z.object({
+  orderType: z.enum(["single", "oco", "otoco"]).default("single"),
+  inputToken: z.string().min(1).max(64),
+  outputToken: z.string().min(1).max(64),
+  amount: z.string().min(1).max(40),
+  triggerPriceUsd: z.coerce.number().positive().nullable().default(null),
+  tpPriceUsd: z.coerce.number().positive().nullable().default(null),
+  slPriceUsd: z.coerce.number().positive().nullable().default(null),
+  expiresInDays: z.coerce.number().int().min(1).max(30).default(7),
+});
+
+const previewDcaScheduleArgsSchema = z.object({
+  inputToken: z.string().min(1).max(64),
+  outputToken: z.string().min(1).max(64),
+  totalAmount: z.string().min(1).max(40),
+  orderCount: z.coerce.number().int().min(2).max(365),
+  intervalSeconds: z.coerce.number().int().min(60).max(31_536_000),
+});
+
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
@@ -410,6 +480,153 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         maxSlippageBps: { type: ["integer", "null"] },
       },
       required: ["symbol", "side", "size"],
+    },
+  },
+  {
+    type: "function",
+    name: "getTransactionDetails",
+    description: "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC.",
+    parameters: {
+      type: "object",
+      properties: {
+        signature: { type: "string" },
+      },
+      required: ["signature"],
+    },
+  },
+  {
+    type: "function",
+    name: "searchConversationHistory",
+    description: "Search or recall the authenticated user's past AI chat sessions and messages.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["search", "get_recent", "get_thread"] },
+        query: { type: ["string", "null"] },
+        chatId: { type: ["string", "null"] },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    type: "function",
+    name: "getTokenPnl",
+    description: "Compute wallet realized/unrealized PnL and top token position performance.",
+    parameters: {
+      type: "object",
+      properties: {
+        address: { type: ["string", "null"] },
+        mint: { type: ["string", "null"] },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "searchTokensByDex",
+    description: "Discover active Solana DEX pools (raydium, orca, meteora, pump-fun, pumpswap, launchlab) via CoinGecko.",
+    parameters: {
+      type: "object",
+      properties: {
+        dex: { type: "string", enum: ["raydium", "orca", "meteora", "pump-fun", "pumpswap", "launchlab"] },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+        minVolume24hUsd: { type: ["number", "null"] },
+        sortBy: { type: "string", enum: ["default", "volume_24h_desc", "change_24h_desc"] },
+      },
+      required: ["dex"],
+    },
+  },
+  {
+    type: "function",
+    name: "getLatestCryptoNews",
+    description: "Fetch latest Solana and crypto news headlines.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: ["string", "null"] },
+        limit: { type: "integer", minimum: 1, maximum: 8 },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "getSolanaKolPosts",
+    description: "Fetch recent X/Twitter posts from a Solana KOL account when configured.",
+    parameters: {
+      type: "object",
+      properties: {
+        handle: { type: ["string", "null"] },
+        limit: { type: "integer", minimum: 1, maximum: 8 },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "searchTwitter",
+    description: "Search live X/Twitter posts by query when configured.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        sortType: { type: "string", enum: ["Top", "Latest"] },
+        limit: { type: "integer", minimum: 1, maximum: 10 },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    type: "function",
+    name: "previewTokenLaunch",
+    description: "Prepare a non-custodial token launch preview card without deploying or signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        ticker: { type: "string" },
+        description: { type: "string" },
+        platform: { type: "string", enum: ["pump", "bags", "bonk"] },
+        imageUrl: { type: ["string", "null"] },
+        initialBuySol: { type: ["number", "null"] },
+        websiteUrl: { type: ["string", "null"] },
+        twitterUrl: { type: ["string", "null"] },
+        telegramUrl: { type: ["string", "null"] },
+      },
+      required: ["name", "ticker", "description", "platform"],
+    },
+  },
+  {
+    type: "function",
+    name: "previewLimitOrder",
+    description: "Prepare a non-custodial limit, stop-loss, OCO, or OTOCO order preview card.",
+    parameters: {
+      type: "object",
+      properties: {
+        orderType: { type: "string", enum: ["single", "oco", "otoco"] },
+        inputToken: { type: "string" },
+        outputToken: { type: "string" },
+        amount: { type: "string" },
+        triggerPriceUsd: { type: ["number", "null"] },
+        tpPriceUsd: { type: ["number", "null"] },
+        slPriceUsd: { type: ["number", "null"] },
+        expiresInDays: { type: "integer", minimum: 1, maximum: 30 },
+      },
+      required: ["inputToken", "outputToken", "amount"],
+    },
+  },
+  {
+    type: "function",
+    name: "previewDcaSchedule",
+    description: "Prepare a non-custodial recurring DCA order schedule preview card.",
+    parameters: {
+      type: "object",
+      properties: {
+        inputToken: { type: "string" },
+        outputToken: { type: "string" },
+        totalAmount: { type: "string" },
+        orderCount: { type: "integer", minimum: 2, maximum: 365 },
+        intervalSeconds: { type: "integer", minimum: 60, maximum: 31536000 },
+      },
+      required: ["inputToken", "outputToken", "totalAmount", "orderCount", "intervalSeconds"],
     },
   },
 ];
@@ -755,6 +972,136 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
               normalized.success ? normalized.data : { ok: false },
               capturedProposal,
             );
+          }
+
+          case "getTransactionDetails": {
+            const parsed = getTransactionDetailsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getTransactionDetails arguments.");
+            }
+
+            const result = await executors.getTransactionDetails(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "searchConversationHistory": {
+            const parsed = searchConversationHistoryArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid searchConversationHistory arguments.");
+            }
+
+            const result = await executors.searchConversationHistory(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "getTokenPnl": {
+            const parsed = getTokenPnlArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getTokenPnl arguments.");
+            }
+
+            const result = await executors.getTokenPnl(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "searchTokensByDex": {
+            const parsed = searchTokensByDexArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid searchTokensByDex arguments.");
+            }
+
+            const result = await executors.searchTokensByDex(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "getLatestCryptoNews": {
+            const parsed = getLatestCryptoNewsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getLatestCryptoNews arguments.");
+            }
+
+            const result = await executors.getLatestCryptoNews(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "getSolanaKolPosts": {
+            const parsed = getSolanaKolPostsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getSolanaKolPosts arguments.");
+            }
+
+            const result = await executors.getSolanaKolPosts(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "searchTwitter": {
+            const parsed = searchTwitterArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid searchTwitter arguments.");
+            }
+
+            const result = await executors.searchTwitter(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "previewTokenLaunch": {
+            const parsed = previewTokenLaunchArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid previewTokenLaunch arguments.");
+            }
+
+            const result = await executors.previewTokenLaunch(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "previewLimitOrder": {
+            const parsed = previewLimitOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid previewLimitOrder arguments.");
+            }
+
+            const result = await executors.previewLimitOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "previewDcaSchedule": {
+            const parsed = previewDcaScheduleArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid previewDcaSchedule arguments.");
+            }
+
+            const result = await executors.previewDcaSchedule(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
           }
 
           default:

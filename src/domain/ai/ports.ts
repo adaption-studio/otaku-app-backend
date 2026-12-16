@@ -49,6 +49,15 @@ export interface ChatSessionsPage {
   readonly hasMore: boolean;
 }
 
+export interface ChatSearchHitRecord {
+  readonly chatId: string;
+  readonly chatTitle: string;
+  readonly messageId: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly contentText: string;
+  readonly createdAt: Date;
+}
+
 export interface ChatHistoryRepository {
   createSession(input: {
     readonly id: string;
@@ -75,6 +84,11 @@ export interface ChatHistoryRepository {
   }): Promise<Option<readonly SyncedChatMessageOutcome[]>>;
   updateSessionTitle(walletId: string, chatId: string, title: string, now: Date): Promise<void>;
   deleteSession(walletId: string, chatId: string): Promise<boolean>;
+  searchMessages?(input: {
+    readonly walletId: string;
+    readonly query: string;
+    readonly limit: number;
+  }): Promise<readonly ChatSearchHitRecord[]>;
 }
 
 export interface AiMemoryRepository {
@@ -99,10 +113,64 @@ export interface OnChainTokenSafetyReport {
   readonly warnings: readonly string[];
 }
 
+export type SolanaDexSlug =
+  | "raydium"
+  | "orca"
+  | "meteora"
+  | "pump-fun"
+  | "pumpswap"
+  | "launchlab";
+
 export interface TokenIntelligenceGateway {
   fetchTokenDetails(mint: string): Promise<Result<TokenInfoContract, AppError>>;
   searchTokens(query: string, limit: number): Promise<Result<readonly TokenSummaryContract[], AppError>>;
   checkTokenSafety(mint: string): Promise<Result<OnChainTokenSafetyReport, AppError>>;
+  fetchDexPools?(
+    dex: SolanaDexSlug,
+    limit: number,
+  ): Promise<Result<readonly TokenSummaryContract[], AppError>>;
+}
+
+export interface CryptoNewsArticleRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly author: string;
+  readonly source: string;
+  readonly url: string | null;
+  readonly publishedAt: string;
+  readonly imageUrl: string | null;
+  readonly sentiment: "bullish" | "bearish" | "neutral" | null;
+}
+
+export interface SocialPostRecord {
+  readonly id: string;
+  readonly authorName: string;
+  readonly authorHandle: string;
+  readonly authorAvatarUrl: string | null;
+  readonly verified: boolean;
+  readonly text: string;
+  readonly createdAt: string;
+  readonly likes: number | null;
+  readonly retweets: number | null;
+  readonly replies: number | null;
+  readonly tweetUrl: string | null;
+}
+
+export interface CryptoNewsAndSocialGateway {
+  fetchLatestCryptoNews(input: {
+    readonly query?: string | undefined;
+    readonly limit: number;
+  }): Promise<Result<readonly CryptoNewsArticleRecord[], AppError>>;
+  fetchSolanaKolPosts(input: {
+    readonly handle?: string | undefined;
+    readonly limit: number;
+  }): Promise<Result<readonly SocialPostRecord[], AppError>>;
+  searchTwitter(input: {
+    readonly query: string;
+    readonly sortType: "Top" | "Latest";
+    readonly limit: number;
+  }): Promise<Result<readonly SocialPostRecord[], AppError>>;
 }
 
 export interface PreparedTransferResult {

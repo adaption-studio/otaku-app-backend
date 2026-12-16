@@ -1,6 +1,7 @@
 import { tool } from "ai";
 import { z } from "zod";
 
+import { createOtakuExtendedToolExecutors } from "@/application/ai/otakuExtendedToolExecutors.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
@@ -8,9 +9,12 @@ import type { PredictionMarketApplicationService } from "@/application/predictio
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type {
   AiMemoryRepository,
+  ChatHistoryRepository,
+  CryptoNewsAndSocialGateway,
   SolanaTransferBuilder,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
+import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
 import {
   assistantTxProposalSchema,
   type AssistantTxProposal,
@@ -35,6 +39,9 @@ export interface OtakuAiToolDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
+  readonly chatRepository?: ChatHistoryRepository | undefined;
+  readonly transactionGateway?: TransactionHistoryGateway | undefined;
+  readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
   readonly rateLimiter?: RateLimiter | undefined;
   readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
   readonly onTokenDetailsFetched?: ((token: TokenInfoContract) => void) | undefined;
@@ -254,7 +261,19 @@ function finalizeAndEmitProposal(
 }
 
 export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
+  const extended = createOtakuExtendedToolExecutors({
+    walletId: deps.walletId,
+    publicKey: deps.publicKey,
+    portfolioService: deps.portfolioService,
+    tokenIntelligence: deps.tokenIntelligence,
+    chatRepository: deps.chatRepository,
+    transactionGateway: deps.transactionGateway,
+    newsSocialGateway: deps.newsSocialGateway,
+    onPreliminaryCard: deps.onPreliminaryCard,
+  });
+
   return {
+    ...extended,
     agentMemory: async ({
       action,
       key,
@@ -1352,6 +1371,139 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         maxSlippageBps: z.number().int().min(1).max(5000).nullable().describe("Max slippage in bps, or null."),
       }),
       execute: executors.preparePerpOrder,
+    }),
+
+    getTransactionDetails: tool({
+      description:
+        "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC, returning a transaction_receipt card.",
+      strict: true,
+      inputSchema: z.object({
+        signature: z.string().min(64).max(96).describe("Base58 Solana transaction signature."),
+      }),
+      execute: executors.getTransactionDetails,
+    }),
+
+    searchConversationHistory: tool({
+      description:
+        "Search or recall the authenticated user's own past AI chat sessions and messages in Otaku.",
+      strict: true,
+      inputSchema: z.object({
+        action: z.enum(["search", "get_recent", "get_thread"]).describe("History operation to run."),
+        query: z.string().max(120).nullable().describe("Keyword query when action is 'search', or null."),
+        chatId: z.string().max(64).nullable().describe("Chat UUID when action is 'get_thread', or null."),
+        limit: z.number().int().min(1).max(20).describe("Maximum items to return (e.g. 5)."),
+      }),
+      execute: executors.searchConversationHistory,
+    }),
+
+    getTokenPnl: tool({
+      description:
+        "Compute realized/unrealized profit & loss overview and per-token performance for the authenticated user's wallet (address=null) or a specified Solana wallet.",
+      strict: true,
+      inputSchema: z.object({
+        address: z.string().min(32).max(44).nullable().describe("Target Solana wallet address, or null for authenticated wallet."),
+        mint: z.string().min(32).max(44).nullable().describe("Optional token mint filter, or null for overall portfolio PnL."),
+      }),
+      execute: executors.getTokenPnl,
+    }),
+
+    searchTokensByDex: tool({
+      description:
+        "Discover active Solana pools and tokens on a specific DEX (raydium, orca, meteora, pump-fun, pumpswap, launchlab) using CoinGecko Onchain API.",
+      strict: true,
+      inputSchema: z.object({
+        dex: z
+          .enum(["raydium", "orca", "meteora", "pump-fun", "pumpswap", "launchlab"])
+          .describe("Solana DEX slug to query."),
+        limit: z.number().int().min(1).max(20).describe("Number of tokens to return (e.g. 6)."),
+        minVolume24hUsd: z.number().min(0).nullable().describe("Minimum 24h volume USD filter, or null."),
+        sortBy: z
+          .enum(["default", "volume_24h_desc", "change_24h_desc"])
+          .describe("Sort ordering."),
+      }),
+      execute: executors.searchTokensByDex,
+    }),
+
+    getLatestCryptoNews: tool({
+      description:
+        "Fetch latest Solana and crypto market headlines with sanitized links and summaries.",
+      strict: true,
+      inputSchema: z.object({
+        query: z.string().max(80).nullable().describe("Optional topic filter (e.g. 'Solana', 'DeFi'), or null."),
+        limit: z.number().int().min(1).max(8).describe("Number of articles to return (e.g. 5)."),
+      }),
+      execute: executors.getLatestCryptoNews,
+    }),
+
+    getSolanaKolPosts: tool({
+      description:
+        "Fetch recent X/Twitter posts from a Solana builder/KOL account when configured.",
+      strict: true,
+      inputSchema: z.object({
+        handle: z.string().max(40).nullable().describe("X handle (e.g. 'aeyakovenko', 'weremeow'), or null for Solana community."),
+        limit: z.number().int().min(1).max(8).describe("Number of posts to return (e.g. 5)."),
+      }),
+      execute: executors.getSolanaKolPosts,
+    }),
+
+    searchTwitter: tool({
+      description: "Search live X/Twitter posts by keyword or ticker when configured.",
+      strict: true,
+      inputSchema: z.object({
+        query: z.string().min(1).max(160).describe("Search query string (e.g. '$BONK', 'Solana Seeker')."),
+        sortType: z.enum(["Top", "Latest"]).describe("Result sorting mode."),
+        limit: z.number().int().min(1).max(10).describe("Number of posts to return (e.g. 5)."),
+      }),
+      execute: executors.searchTwitter,
+    }),
+
+    previewTokenLaunch: tool({
+      description:
+        "Prepare a non-custodial Solana token launch preview card (Pump.fun, Bags.fm, or LetsBonk) with metadata and launch settings without deploying or signing.",
+      strict: true,
+      inputSchema: z.object({
+        name: z.string().min(1).max(48).describe("Token display name."),
+        ticker: z.string().min(1).max(12).describe("Token ticker symbol."),
+        description: z.string().min(1).max(280).describe("Project description."),
+        platform: z.enum(["pump", "bags", "bonk"]).describe("Launchpad venue."),
+        imageUrl: z.string().nullable().describe("Optional HTTPS artwork URL, or null."),
+        initialBuySol: z.number().min(0).max(1000).nullable().describe("Optional initial SOL buy amount, or null."),
+        websiteUrl: z.string().nullable().describe("Optional HTTPS website URL, or null."),
+        twitterUrl: z.string().nullable().describe("Optional HTTPS X URL, or null."),
+        telegramUrl: z.string().nullable().describe("Optional HTTPS Telegram URL, or null."),
+      }),
+      execute: executors.previewTokenLaunch,
+    }),
+
+    previewLimitOrder: tool({
+      description:
+        "Prepare a non-custodial Solana limit, stop-loss, OCO, or OTOCO trigger order preview card with live market price.",
+      strict: true,
+      inputSchema: z.object({
+        orderType: z.enum(["single", "oco", "otoco"]).describe("Trigger order structure."),
+        inputToken: z.string().min(1).max(64).describe("Token to sell (ticker or mint)."),
+        outputToken: z.string().min(1).max(64).describe("Token to buy (ticker or mint)."),
+        amount: z.string().min(1).max(40).describe("Sell amount in human-readable units."),
+        triggerPriceUsd: z.number().positive().nullable().describe("Trigger USD price for single/otoco, or null."),
+        tpPriceUsd: z.number().positive().nullable().describe("Take-profit USD price for oco/otoco, or null."),
+        slPriceUsd: z.number().positive().nullable().describe("Stop-loss USD price for oco/otoco, or null."),
+        expiresInDays: z.number().int().min(1).max(30).describe("Expiry window in days (e.g. 7)."),
+      }),
+      execute: executors.previewLimitOrder,
+    }),
+
+    previewDcaSchedule: tool({
+      description:
+        "Prepare a non-custodial recurring Dollar-Cost Averaging (DCA) order schedule preview card.",
+      strict: true,
+      inputSchema: z.object({
+        inputToken: z.string().min(1).max(64).describe("Token spent per round (ticker or mint)."),
+        outputToken: z.string().min(1).max(64).describe("Token accumulated (ticker or mint)."),
+        totalAmount: z.string().min(1).max(40).describe("Total deposit amount."),
+        orderCount: z.number().int().min(2).max(365).describe("Total number of rounds (minimum 2)."),
+        intervalSeconds: z.number().int().min(60).max(31_536_000).describe("Seconds between rounds (e.g. 86400 for daily)."),
+      }),
+      execute: executors.previewDcaSchedule,
     }),
   };
 }

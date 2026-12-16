@@ -129,6 +129,17 @@ export interface TransactionHistoryPage {
   readonly nextCursor: Option<string>;
 }
 
+export interface ParsedTransactionDetailView {
+  readonly signature: string;
+  readonly status: "confirmed" | "failed";
+  readonly timestamp: number | null;
+  readonly type: string;
+  readonly description: string;
+  readonly protocol: string | null;
+  readonly feeSol: number | null;
+  readonly tokenTransfers: readonly EnrichedTokenTransferView[];
+}
+
 export interface WalletHoldingsGateway {
   fetchWalletHoldings(publicKey: string): Promise<Result<WalletHoldingsSnapshot, AppError>>;
 }
@@ -151,6 +162,9 @@ export interface TransactionHistoryGateway {
     readonly limit: number;
     readonly beforeCursor: Option<string>;
   }): Promise<Result<TransactionHistoryPage, AppError>>;
+  fetchTransactionBySignature?(
+    signature: string,
+  ): Promise<Result<ParsedTransactionDetailView, AppError>>;
 }
 
 export interface SolanaDomainResolver {

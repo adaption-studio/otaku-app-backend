@@ -27,11 +27,13 @@ import type {
   ChatHistoryRepository,
   ChatSessionRecord,
   ChatSessionsPage,
+  CryptoNewsAndSocialGateway,
   SolanaTransferBuilder,
   SyncChatMessageInput,
   SyncedChatMessageOutcome,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
+import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
 import {
   incomingChatPartSchema,
   otakuAgentResponseSchema,
@@ -71,6 +73,8 @@ export interface AiChatServiceDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
+  readonly transactionGateway?: TransactionHistoryGateway | undefined;
+  readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
   readonly rateLimiter?: RateLimiter | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
@@ -130,7 +134,14 @@ function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): str
     "    - 'swap_preview': Live swap quote preview card (from quoteSwap — never claim a swap executed on-chain).",
     "    - 'prediction_market': Live prediction market event odds card (from searchPredictionMarkets).",
     "    - 'perp_market': Perpetual futures market overview card (from getPerpMarkets).",
-    "    - 'conversation': General conversation, guides, memory updates, or explanations.",
+    "    - 'transaction_receipt': Decoded Solana transaction receipt card (from getTransactionDetails).",
+    "    - 'pnl_overview': Wallet realized/unrealized PnL performance card (from getTokenPnl).",
+    "    - 'token_launch': Non-custodial token launch preview card (from previewTokenLaunch).",
+    "    - 'social_feed': Crypto news headlines or KOL posts card (from getLatestCryptoNews / getSolanaKolPosts / searchTwitter).",
+    "    - 'tweet': Single featured X/Twitter post card (from searchTwitter).",
+    "    - 'limit_order': Non-custodial price-triggered order preview card (from previewLimitOrder).",
+    "    - 'dca_schedule': Non-custodial DCA recurring order preview card (from previewDcaSchedule).",
+    "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
     memoryBlock,
   ].join("\n");
 }
@@ -227,6 +238,8 @@ export class AiChatApplicationService {
   readonly #predictionService: PredictionMarketApplicationService | undefined;
   readonly #perpsService: PerpsApplicationService | undefined;
   readonly #transferBuilder: SolanaTransferBuilder | undefined;
+  readonly #transactionGateway: TransactionHistoryGateway | undefined;
+  readonly #newsSocialGateway: CryptoNewsAndSocialGateway | undefined;
   readonly #rateLimiter: RateLimiter | undefined;
   readonly #clock: Clock;
   readonly #logger: Logger;
@@ -243,6 +256,8 @@ export class AiChatApplicationService {
     this.#predictionService = deps.predictionService;
     this.#perpsService = deps.perpsService;
     this.#transferBuilder = deps.transferBuilder;
+    this.#transactionGateway = deps.transactionGateway;
+    this.#newsSocialGateway = deps.newsSocialGateway;
     this.#rateLimiter = deps.rateLimiter;
     this.#clock = deps.clock;
     this.#logger = deps.logger;
@@ -274,6 +289,7 @@ export class AiChatApplicationService {
       const stream = createUIMessageStream<OtakuUIMessage>({
         execute: async ({ writer }) => {
           const fetchedTokensByMint = new Map<string, TokenInfoContract>();
+          let latestPreliminaryCard: OtakuCardContract | undefined = undefined;
 
           const tools = createOtakuAiTools({
             walletId: input.walletId,
@@ -286,6 +302,9 @@ export class AiChatApplicationService {
             predictionService: this.#predictionService,
             perpsService: this.#perpsService,
             transferBuilder: this.#transferBuilder,
+            chatRepository: this.#chatRepository,
+            transactionGateway: this.#transactionGateway,
+            newsSocialGateway: this.#newsSocialGateway,
             rateLimiter: this.#rateLimiter,
             onTransactionProposal: (proposal) => {
               writer.write({
@@ -299,6 +318,7 @@ export class AiChatApplicationService {
               fetchedTokensByMint.set(token.address, token);
             },
             onPreliminaryCard: (card) => {
+              latestPreliminaryCard = card;
               writer.write({
                 type: "data-otaku-card",
                 id: "otaku-card",
@@ -344,7 +364,10 @@ export class AiChatApplicationService {
             const structured = await result.output;
 
             if (structured !== undefined) {
-              let hydratedCard: OtakuCardContract = structured.card;
+              let hydratedCard: OtakuCardContract =
+                structured.card.type === "conversation" && latestPreliminaryCard !== undefined
+                  ? latestPreliminaryCard
+                  : structured.card;
 
               if (hydratedCard.type === "token_overview") {
                 const liveToken = fetchedTokensByMint.get(hydratedCard.mintAddress);
@@ -685,7 +708,7 @@ export class AiChatApplicationService {
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
       "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
-      "- Always use your tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
       "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
       "- When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC'), IMMEDIATELY call prepareSwapTransaction or prepareTransferTransaction. Do NOT refuse and do NOT tell them to go to the swap screen.",
       "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
@@ -705,6 +728,9 @@ export class AiChatApplicationService {
       predictionService: this.#predictionService,
       perpsService: this.#perpsService,
       transferBuilder: this.#transferBuilder,
+      chatRepository: this.#chatRepository,
+      transactionGateway: this.#transactionGateway,
+      newsSocialGateway: this.#newsSocialGateway,
       rateLimiter: this.#rateLimiter,
       clock: this.#clock,
       logger: this.#logger,

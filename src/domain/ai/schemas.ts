@@ -234,6 +234,125 @@ export const perpMarketCardSchema = z.object({
   maxLeverage: z.number().nullable().describe("Max supported leverage, e.g. 20"),
 });
 
+export const transactionReceiptCardSchema = z.object({
+  type: z.literal("transaction_receipt"),
+  signature: z.string().describe("Solana Base58 transaction signature"),
+  status: z.enum(["confirmed", "failed", "pending"]).describe("Execution outcome"),
+  txType: z.string().describe("Decoded transaction type, e.g. 'SWAP', 'TRANSFER'"),
+  description: z.string().describe("Human-readable transaction summary"),
+  protocol: z.string().nullable().describe("Program or DEX source name, or null"),
+  feeSol: z.number().nullable().describe("Network fee paid in SOL, or null"),
+  timestamp: z.number().nullable().describe("Unix timestamp in seconds, or null"),
+  inputSymbol: z.string().nullable().describe("Outgoing token symbol, or null"),
+  inputAmount: z.string().nullable().describe("Outgoing token amount, or null"),
+  outputSymbol: z.string().nullable().describe("Incoming token symbol, or null"),
+  outputAmount: z.string().nullable().describe("Incoming token amount, or null"),
+  solscanUrl: z.string().nullable().describe("HTTPS Solscan link for this signature, or null"),
+});
+
+export const pnlPositionItemSchema = z.object({
+  symbol: z.string().describe("Token ticker symbol"),
+  mintAddress: z.string().describe("Solana token mint address"),
+  logoUrl: z.string().nullable().describe("Token logo HTTPS URL, or null"),
+  pnlUsd: z.number().describe("Estimated total PnL in USD"),
+  pnlPct: z.number().nullable().describe("Estimated return percentage, or null"),
+  avgEntryUsd: z.number().nullable().describe("Estimated average entry price in USD, or null"),
+  currentPriceUsd: z.number().nullable().describe("Live token price in USD, or null"),
+  holdingValueUsd: z.number().describe("Current holding value in USD"),
+});
+
+export const pnlOverviewCardSchema = z.object({
+  type: z.literal("pnl_overview"),
+  walletAddress: z.string().describe("Solana wallet public key"),
+  timeframeLabel: z.string().describe("Analysis window label, e.g. 'Recent On-Chain History'"),
+  totalRealizedPnlUsd: z.number().describe("Estimated realized PnL in USD"),
+  totalUnrealizedPnlUsd: z.number().describe("Estimated unrealized PnL in USD"),
+  totalPnlUsd: z.number().describe("Total estimated PnL in USD"),
+  winRatePct: z.number().nullable().describe("Percentage of profitable tracked positions, or null"),
+  totalTrades: z.number().describe("Number of decoded swap/trade events analyzed"),
+  topPositions: z.array(pnlPositionItemSchema).max(10).describe("Top position PnL breakdown"),
+});
+
+export const tokenLaunchCardSchema = z.object({
+  type: z.literal("token_launch"),
+  name: z.string().describe("Proposed token name"),
+  ticker: z.string().describe("Proposed token ticker symbol"),
+  description: z.string().describe("Short token pitch or description"),
+  platform: z.enum(["pump", "bags", "bonk"]).describe("Target Solana launchpad"),
+  imageUrl: z.string().nullable().describe("Token artwork HTTPS URL, or null"),
+  initialBuySol: z.number().nullable().describe("Optional initial dev buy in SOL, or null"),
+  websiteUrl: z.string().nullable().describe("Project website HTTPS URL, or null"),
+  twitterUrl: z.string().nullable().describe("Project X/Twitter HTTPS URL, or null"),
+  telegramUrl: z.string().nullable().describe("Project Telegram HTTPS URL, or null"),
+  status: z.enum(["preview", "ready"]).describe("Preview preparation status"),
+});
+
+export const socialFeedItemSchema = z.object({
+  id: z.string().describe("Unique item identifier"),
+  title: z.string().describe("Headline or post title"),
+  summary: z.string().describe("Concise 1-2 sentence excerpt"),
+  author: z.string().describe("Author or handle"),
+  source: z.string().describe("Publication or X feed source"),
+  url: z.string().nullable().describe("HTTPS article or post URL, or null"),
+  publishedAt: z.string().describe("ISO timestamp or readable date/time"),
+  imageUrl: z.string().nullable().describe("Thumbnail HTTPS URL, or null"),
+  sentiment: z.enum(["bullish", "bearish", "neutral"]).nullable().describe("Market tone, or null"),
+});
+
+export const socialFeedCardSchema = z.object({
+  type: z.literal("social_feed"),
+  title: z.string().describe("Feed heading, e.g. 'Latest Crypto & Solana News'"),
+  sourceLabel: z.string().describe("Source filter label"),
+  items: z.array(socialFeedItemSchema).max(8).describe("News or KOL feed items"),
+});
+
+export const tweetCardSchema = z.object({
+  type: z.literal("tweet"),
+  id: z.string().describe("Post ID"),
+  authorName: z.string().describe("X/Twitter display name"),
+  authorHandle: z.string().describe("X/Twitter handle without leading @"),
+  authorAvatarUrl: z.string().nullable().describe("Author avatar HTTPS URL, or null"),
+  verified: z.boolean().describe("Verified badge status"),
+  text: z.string().describe("Post body text"),
+  createdAt: z.string().describe("Timestamp or relative time label"),
+  likes: z.number().nullable().describe("Like count, or null"),
+  retweets: z.number().nullable().describe("Repost count, or null"),
+  replies: z.number().nullable().describe("Reply count, or null"),
+  tweetUrl: z.string().nullable().describe("HTTPS link to X post, or null"),
+});
+
+export const limitOrderCardSchema = z.object({
+  type: z.literal("limit_order"),
+  orderType: z.string().describe("Human label such as 'Limit Buy', 'Limit Sell', 'Stop-Loss', or 'OCO'"),
+  orderKind: z.enum(["single", "oco", "otoco"]).describe("Order structure"),
+  inputSymbol: z.string().describe("Token sold ticker"),
+  inputMint: z.string().describe("Token sold mint address"),
+  outputSymbol: z.string().describe("Token bought ticker"),
+  outputMint: z.string().describe("Token bought mint address"),
+  amount: z.string().describe("Human-readable sell amount"),
+  totalValueUsd: z.number().nullable().describe("Approximate order value in USD, or null"),
+  currentPriceUsd: z.number().nullable().describe("Current market USD price, or null"),
+  targetPriceLabel: z.string().describe("Target trigger summary, e.g. '$150.00'"),
+  expiresInDays: z.number().describe("Expiry window in days"),
+  status: z.enum(["preview", "open"]).describe("Non-custodial preview status"),
+});
+
+export const dcaScheduleCardSchema = z.object({
+  type: z.literal("dca_schedule"),
+  inputSymbol: z.string().describe("Token spent per round"),
+  inputMint: z.string().describe("Input mint address"),
+  outputSymbol: z.string().describe("Token accumulated per round"),
+  outputMint: z.string().describe("Output mint address"),
+  totalAmount: z.string().describe("Total deposit amount"),
+  orderAmount: z.string().describe("Amount executed per round"),
+  frequency: z.string().describe("Interval description, e.g. 'Every 1 day'"),
+  totalOrders: z.number().describe("Planned number of rounds"),
+  completedOrders: z.number().describe("Completed rounds count"),
+  avgEntryPrice: z.string().describe("Average entry price label or 'Pending'"),
+  nextExecution: z.string().describe("Next scheduled execution label"),
+  status: z.enum(["preview", "active"]).describe("Non-custodial preview status"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -247,6 +366,13 @@ export const otakuCardSchema = z.union([
   swapPreviewCardSchema,
   predictionMarketCardSchema,
   perpMarketCardSchema,
+  transactionReceiptCardSchema,
+  pnlOverviewCardSchema,
+  tokenLaunchCardSchema,
+  socialFeedCardSchema,
+  tweetCardSchema,
+  limitOrderCardSchema,
+  dcaScheduleCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -296,6 +422,24 @@ export type TokenSummaryContract = {
 export type OtakuCardContract = z.infer<typeof otakuCardSchema>;
 
 export type OtakuAgentResponseContract = z.infer<typeof otakuAgentResponseSchema>;
+
+export type TokenListCardContract = z.infer<typeof tokenListCardSchema>;
+
+export type TransactionReceiptCardContract = z.infer<typeof transactionReceiptCardSchema>;
+
+export type PnlPositionItemContract = z.infer<typeof pnlPositionItemSchema>;
+
+export type PnlOverviewCardContract = z.infer<typeof pnlOverviewCardSchema>;
+
+export type TokenLaunchCardContract = z.infer<typeof tokenLaunchCardSchema>;
+
+export type SocialFeedCardContract = z.infer<typeof socialFeedCardSchema>;
+
+export type TweetCardContract = z.infer<typeof tweetCardSchema>;
+
+export type LimitOrderCardContract = z.infer<typeof limitOrderCardSchema>;
+
+export type DcaScheduleCardContract = z.infer<typeof dcaScheduleCardSchema>;
 
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({

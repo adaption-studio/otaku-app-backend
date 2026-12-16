@@ -1,7 +1,11 @@
 import { z } from "zod";
 
 import type { CoingeckoConfig, JupiterConfig } from "@/config/environment.ts";
-import type { OnChainTokenSafetyReport, TokenIntelligenceGateway } from "@/domain/ai/ports.ts";
+import type {
+  OnChainTokenSafetyReport,
+  SolanaDexSlug,
+  TokenIntelligenceGateway,
+} from "@/domain/ai/ports.ts";
 import type { TokenInfoContract, TokenSummaryContract } from "@/domain/ai/schemas.ts";
 import type {
   TokenCandlePoint,
@@ -117,6 +121,51 @@ const cgOnchainTokenInfoSchema = z.object({
       image_url: z.string().nullable().optional(),
     }),
   }),
+});
+
+const cgDexPoolsResponseSchema = z.object({
+  data: z.array(
+    z.object({
+      attributes: z.object({
+        name: z.string().optional(),
+        base_token_price_usd: z.string().nullable().optional(),
+        market_cap_usd: z.string().nullable().optional(),
+        fdv_usd: z.string().nullable().optional(),
+        price_change_percentage: z
+          .object({
+            h24: z.string().nullable().optional(),
+          })
+          .optional(),
+        volume_usd: z
+          .object({
+            h24: z.string().nullable().optional(),
+          })
+          .optional(),
+      }),
+      relationships: z
+        .object({
+          base_token: z
+            .object({
+              data: z.object({ id: z.string() }).optional(),
+            })
+            .optional(),
+        })
+        .optional(),
+    }),
+  ),
+  included: z
+    .array(
+      z.object({
+        id: z.string(),
+        attributes: z.object({
+          address: z.string(),
+          name: z.string().nullable().optional(),
+          symbol: z.string().nullable().optional(),
+          image_url: z.string().nullable().optional(),
+        }),
+      }),
+    )
+    .optional(),
 });
 
 const cgOhlcvResponseSchema = z.object({
@@ -755,6 +804,102 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       lpLockedPct,
       warnings,
     });
+  }
+
+  async fetchDexPools(
+    dex: SolanaDexSlug,
+    limit: number,
+  ): Promise<Result<readonly TokenSummaryContract[], AppError>> {
+    const url = new URL(
+      `${this.#coingecko.baseUrl}/onchain/networks/solana/dexes/${encodeURIComponent(dex)}/pools`,
+    );
+
+    url.searchParams.set("include", "base_token");
+    url.searchParams.set("page", "1");
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.#buildCoinGeckoHeaders(),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        return err(AppError.upstream(`CoinGecko DEX pools (${dex}) returned HTTP ${response.status}.`));
+      }
+
+      const parsed = cgDexPoolsResponseSchema.safeParse(await response.json());
+
+      if (!parsed.success) {
+        return err(AppError.upstream(`Unexpected CoinGecko DEX pools schema for ${dex}.`));
+      }
+
+      const tokenMetaById = new Map<
+        string,
+        {
+          readonly address: string;
+          readonly name: string;
+          readonly symbol: string;
+          readonly iconUrl: string;
+        }
+      >();
+
+      for (const inc of parsed.data.included ?? []) {
+        tokenMetaById.set(inc.id, {
+          address: inc.attributes.address,
+          name: inc.attributes.name ?? inc.attributes.symbol ?? "Unknown",
+          symbol: inc.attributes.symbol ?? "TOKEN",
+          iconUrl:
+            inc.attributes.image_url === "missing.png" ? "" : (inc.attributes.image_url ?? ""),
+        });
+      }
+
+      const seen = new Set<string>();
+      const tokens: TokenSummaryContract[] = [];
+      const boundedLimit = Math.max(1, Math.min(25, Math.trunc(limit)));
+
+      for (const pool of parsed.data.data) {
+        const refId = pool.relationships?.base_token?.data?.id;
+        const meta = refId === undefined ? undefined : tokenMetaById.get(refId);
+
+        const fallbackMint = refId?.startsWith("solana_")
+          ? refId.slice("solana_".length)
+          : undefined;
+
+        const mint = meta?.address ?? fallbackMint;
+
+        if (mint === undefined || mint.length < 32 || seen.has(mint)) {
+          continue;
+        }
+
+        seen.add(mint);
+        tokens.push({
+          name: meta?.name ?? pool.attributes.name ?? "Unknown",
+          symbol: meta?.symbol ?? "TOKEN",
+          address: mint,
+          iconUrl: meta?.iconUrl ?? "",
+          price: toNullableNumber(pool.attributes.base_token_price_usd),
+          priceChange: toNullableNumber(pool.attributes.price_change_percentage?.h24),
+          marketCap:
+            toNullableNumber(pool.attributes.market_cap_usd) ??
+            toNullableNumber(pool.attributes.fdv_usd),
+          volume: toNullableNumber(pool.attributes.volume_usd?.h24),
+        });
+
+        if (tokens.length >= boundedLimit) {
+          break;
+        }
+      }
+
+      return ok(tokens);
+    } catch (error) {
+      this.#logger.warn({
+        event: "coingecko.dex_pools_error",
+        detail: `${dex}: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+      });
+
+      return err(AppError.upstream(`CoinGecko DEX pools (${dex}) timed out or failed.`));
+    }
   }
 
   async #fetchRugCheckReport(

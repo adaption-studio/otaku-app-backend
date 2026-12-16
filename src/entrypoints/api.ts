@@ -16,6 +16,7 @@ import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
+import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
@@ -281,6 +282,8 @@ function bootApi(): void {
     predictionService,
     perpsService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
+    transactionGateway: heliusClient,
+    newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger),
     rateLimiter,
     clock,
     logger,

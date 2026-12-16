@@ -56,6 +56,8 @@ export interface EnvironmentVariablesInput {
   readonly ZOOM_API_KEY?: string | undefined;
   readonly ZOOM_VOICE_WS_URL?: string | undefined;
   readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
+  readonly TWITTER_PROXY_URL?: string | undefined;
+  readonly TWITTER_PROXY_PATH_PREFIX?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -106,6 +108,8 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     ZOOM_API_KEY: Bun.env["ZOOM_API_KEY"],
     ZOOM_VOICE_WS_URL: Bun.env["ZOOM_VOICE_WS_URL"],
     ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
+    TWITTER_PROXY_URL: Bun.env["TWITTER_PROXY_URL"],
+    TWITTER_PROXY_PATH_PREFIX: Bun.env["TWITTER_PROXY_PATH_PREFIX"],
   });
 }
 
@@ -169,6 +173,11 @@ export interface ZoomVoiceConfig {
   readonly defaultVoice: string;
 }
 
+export interface SocialFeedConfig {
+  readonly twitterProxyUrl: string;
+  readonly twitterProxyPathPrefix: string;
+}
+
 export interface AppConfig {
   readonly appEnv: RuntimeEnvironment;
   readonly port: number;
@@ -191,6 +200,7 @@ export interface AppConfig {
   readonly expoPush: ExpoPushConfig;
   readonly ai: AzureAiConfig;
   readonly voice: ZoomVoiceConfig;
+  readonly socialFeed: SocialFeedConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -248,6 +258,14 @@ const rawEnvSchema = z.object({
   ZOOM_API_KEY: z.string().default(""),
   ZOOM_VOICE_WS_URL: z.url().default("wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"),
   ZOOM_VOICE_AGENT_VOICE: z.string().trim().min(1).default("jenna"),
+  TWITTER_PROXY_URL: z
+    .string()
+    .trim()
+    .refine((value) => value.length === 0 || value.startsWith("https://"), {
+      message: "TWITTER_PROXY_URL must use https:// when set",
+    })
+    .default(""),
+  TWITTER_PROXY_PATH_PREFIX: z.string().trim().default("/twitter-x-api8"),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -424,6 +442,12 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       apiKey: data.ZOOM_API_KEY.trim(),
       wsUrl: data.ZOOM_VOICE_WS_URL,
       defaultVoice: data.ZOOM_VOICE_AGENT_VOICE.toLowerCase(),
+    },
+    socialFeed: {
+      twitterProxyUrl: data.TWITTER_PROXY_URL.replace(/\/+$/u, ""),
+      twitterProxyPathPrefix: data.TWITTER_PROXY_PATH_PREFIX.startsWith("/")
+        ? data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")
+        : `/${data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")}`,
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,

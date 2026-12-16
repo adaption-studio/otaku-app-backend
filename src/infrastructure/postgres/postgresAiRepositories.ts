@@ -6,6 +6,7 @@ import type {
   ChatHistoryPage,
   ChatHistoryRepository,
   ChatMessageRecord,
+  ChatSearchHitRecord,
   ChatSessionRecord,
   ChatSessionsPage,
   SyncChatMessageInput,
@@ -318,6 +319,68 @@ export class PostgresChatHistoryRepository implements ChatHistoryRepository {
     `;
 
     return z.array(z.object({ id: z.string() })).parse(rows).length > 0;
+  }
+
+  async searchMessages(input: {
+    readonly walletId: string;
+    readonly query: string;
+    readonly limit: number;
+  }): Promise<readonly ChatSearchHitRecord[]> {
+    const sql = this.#sql;
+    const escaped = input.query.trim().replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+
+    if (escaped.length === 0) {
+      return [];
+    }
+
+    const pattern = `%${escaped}%`;
+    const boundedLimit = Math.max(1, Math.min(25, Math.trunc(input.limit)));
+
+    const rows = await sql`
+      select
+        m.id as message_id,
+        m.chat_id,
+        s.title as chat_title,
+        m.role,
+        m.content_text,
+        m.created_at
+      from ai_chat_messages m
+      inner join ai_chat_sessions s
+        on s.id = m.chat_id
+        and s.wallet_id = m.wallet_id
+      where m.wallet_id = ${input.walletId}
+        and m.content_text ilike ${pattern} escape '\\'
+      order by m.created_at desc
+      limit ${boundedLimit}
+    `;
+
+    const parsed = z
+      .array(
+        z.object({
+          message_id: z.string(),
+          chat_id: z.string(),
+          chat_title: z.string(),
+          role: z.enum(["user", "assistant", "system"]),
+          content_text: z.string(),
+          created_at: z.union([z.date(), z.string()]),
+        }),
+      )
+      .parse(rows);
+
+    const hits: ChatSearchHitRecord[] = [];
+
+    for (const row of parsed) {
+      hits.push({
+        chatId: row.chat_id,
+        chatTitle: row.chat_title,
+        messageId: row.message_id,
+        role: row.role,
+        contentText: row.content_text.slice(0, 400),
+        createdAt: toDate(row.created_at),
+      });
+    }
+
+    return hits;
   }
 }
 

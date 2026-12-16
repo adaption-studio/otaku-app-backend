@@ -8,6 +8,7 @@ import {
   createOtakuAiTools,
   createOtakuToolExecutors,
 } from "@/application/ai/createOtakuAiTools.ts";
+import { createOtakuVoiceToolKit } from "@/application/ai/otakuVoiceToolKit.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
 import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -17,13 +18,16 @@ import { PredictionMarketApplicationService } from "@/application/prediction/pre
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { parseEnvironment } from "@/config/environment.ts";
+import type { CryptoNewsArticleRecord } from "@/domain/ai/ports.ts";
 import {
   otakuAgentResponseSchema,
   otakuCardSchema,
   type AssistantTxProposal,
+  type OtakuCardContract,
 } from "@/domain/ai/schemas.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
+import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
@@ -246,6 +250,55 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
         ]);
       }
 
+      if (url.pathname.includes("/onchain/networks/solana/dexes/")) {
+        return Response.json({
+          data: [
+            {
+              attributes: {
+                name: "BONK / SOL",
+                base_token_price_usd: "0.000025",
+                market_cap_usd: "1800000000",
+                price_change_percentage: { h24: "14.2" },
+                volume_usd: { h24: "95000000" },
+              },
+              relationships: { base_token: { data: { id: `solana_${BONK_MINT}` } } },
+            },
+          ],
+          included: [
+            {
+              id: `solana_${BONK_MINT}`,
+              attributes: {
+                address: BONK_MINT,
+                name: "Bonk",
+                symbol: "BONK",
+                image_url: "https://cdn.example/bonk.png",
+              },
+            },
+          ],
+        });
+      }
+
+      if (url.pathname.endsWith("/twitter-x-api8/search")) {
+        return Response.json({
+          tweets: [
+            {
+              id_str: "1899999999999",
+              full_text: "Solana Seeker ships native Seed Vault AI tools!",
+              created_at: "2026-12-16T12:00:00Z",
+              favorite_count: 420,
+              retweet_count: 69,
+              reply_count: 15,
+              user: {
+                name: "Otaku Finance",
+                screen_name: "otaku_finance",
+                profile_image_url_https: "https://cdn.example/otaku.png",
+                is_blue_verified: true,
+              },
+            },
+          ],
+        });
+      }
+
       if (url.pathname.endsWith("/onchain/networks/solana/trending_pools")) {
         return Response.json({
           data: [
@@ -343,6 +396,17 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
             id: "1",
             result: {
               value: [{ owner: SPL_TOKEN_PROGRAM_ID }, null],
+            },
+          });
+        }
+
+        if (rpc.success && rpc.data.method === "getTransaction") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              blockTime: 1_765_000_000,
+              meta: { fee: 5000, err: null },
             },
           });
         }
@@ -568,6 +632,7 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
     predictionService,
     perpsService,
     transferBuilder,
+    transactionGateway: heliusClient,
     rateLimiter,
     clock,
     logger,
@@ -617,10 +682,12 @@ function createAiHarness(options?: { readonly enableSwapToolCall?: boolean | und
     config,
     clock,
     logger,
+    chatRepository,
     memoryRepository,
     portfolioService,
     marketService,
     tokenIntelligence,
+    heliusClient,
     swapService,
     predictionService,
     perpsService,
@@ -851,7 +918,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         expect(search.value[0]?.symbol).toBe("BONK");
       }
 
-      expect(Object.keys(executors).length).toBe(16);
+      expect(Object.keys(executors).length).toBe(26);
       expect(
         Object.keys(
           createOtakuAiTools({
@@ -865,7 +932,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
             logger: harness.logger,
           }),
         ).length,
-      ).toBe(16);
+      ).toBe(26);
 
       // Verify AzureOpenAiModelProvider resolves model with API key and fails closed without it
       const configuredProvider = new AzureOpenAiModelProvider(harness.config.ai, harness.logger);
@@ -1487,6 +1554,248 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       expect(toolOutputFrame).not.toContain('"transactionBase64"');
 
       ws.close();
+    } finally {
+      await harness.stopAll();
+    }
+  });
+
+  test("extended legacy tools (tx details, history search w/ IDOR guard, PnL, CoinGecko DEX pools, news/X, non-custodial previews) work across chat & voice", async () => {
+    const harness = createAiHarness();
+
+    try {
+      const userA = await registerWallet(harness.server.url);
+      const userB = await registerWallet(harness.server.url);
+
+      // Seed wallet-scoped chat history for userA and userB
+      const chatA = await harness.chatRepository.createSession({
+        id: "01940000-0000-7000-8000-0000000000a1",
+        walletId: userA.wallet.id,
+        title: "Solana Bonk Alpha",
+        now: harness.clock.nowDate(),
+      });
+
+      await harness.chatRepository.syncMessages({
+        walletId: userA.wallet.id,
+        chatId: chatA.id,
+        messages: [
+          {
+            localId: "msg-a-1",
+            role: "user",
+            contentText: "Check BONK liquidity and Seeker stats",
+            contentParts: [{ type: "text", text: "Check BONK liquidity and Seeker stats" }],
+          },
+        ],
+        now: harness.clock.nowDate(),
+      });
+
+      const chatB = await harness.chatRepository.createSession({
+        id: "01940000-0000-7000-8000-0000000000b1",
+        walletId: userB.wallet.id,
+        title: "User B Private Thread",
+        now: harness.clock.nowDate(),
+      });
+
+      await harness.chatRepository.syncMessages({
+        walletId: userB.wallet.id,
+        chatId: chatB.id,
+        messages: [
+          {
+            localId: "msg-b-1",
+            role: "user",
+            contentText: "Secret BONK strategy only for user B",
+            contentParts: [{ type: "text", text: "Secret BONK strategy only for user B" }],
+          },
+        ],
+        now: harness.clock.nowDate(),
+      });
+
+      const sampleArticles: readonly CryptoNewsArticleRecord[] = [
+        {
+          id: "news-1",
+          title: "Solana Seeker Launches Non-Custodial Voice Trading",
+          summary: "Otaku integrates CoinGecko Pro and Jupiter.",
+          author: "CoinDesk",
+          source: "CoinDesk",
+          url: "https://example.com/news/solana-seeker",
+          publishedAt: "2026-12-16T12:00:00Z",
+          imageUrl: null,
+          sentiment: "bullish",
+        },
+      ];
+
+      const twitterClient = new HttpCryptoNewsAndSocialClient(
+        {
+          twitterProxyUrl: harness.config.jupiter.baseUrl,
+          twitterProxyPathPrefix: "/twitter-x-api8",
+        },
+        harness.logger,
+      );
+
+      const newsGateway = {
+        async fetchLatestCryptoNews(input: { readonly query?: string | undefined; readonly limit: number }) {
+          return ok(sampleArticles.slice(0, input.limit));
+        },
+        async fetchSolanaKolPosts(input: { readonly handle?: string | undefined; readonly limit: number }) {
+          return await twitterClient.fetchSolanaKolPosts(input);
+        },
+        async searchTwitter(input: {
+          readonly query: string;
+          readonly sortType: "Top" | "Latest";
+          readonly limit: number;
+        }) {
+          return await twitterClient.searchTwitter(input);
+        },
+      };
+
+      const emittedCards: OtakuCardContract[] = [];
+
+      const voiceKit = createOtakuVoiceToolKit({
+        walletId: userA.wallet.id,
+        publicKey: userA.wallet.publicKey,
+        memoryRepository: harness.memoryRepository,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        chatRepository: harness.chatRepository,
+        transactionGateway: harness.heliusClient,
+        newsSocialGateway: newsGateway,
+        rateLimiter: harness.rateLimiter,
+        onPreliminaryCard: (card) => emittedCards.push(card),
+        clock: harness.clock,
+        logger: harness.logger,
+      });
+
+      expect(voiceKit.definitions.length).toBe(26);
+
+      // 1. getTransactionDetails (valid & invalid signature)
+      const badTx = await voiceKit.execute("getTransactionDetails", JSON.stringify({ signature: "bad" }));
+      expect(JSON.stringify(badTx.structured)).toContain("Invalid");
+
+      const validSig = encodeBase58(new Uint8Array(64).fill(5));
+
+      const txDetailRes = await voiceKit.execute(
+        "getTransactionDetails",
+        JSON.stringify({ signature: validSig }),
+      );
+
+      expect(txDetailRes.ok).toBe(true);
+      expect(txDetailRes.outputJson).toContain('"transaction_receipt"');
+
+      // 2. searchConversationHistory — IDOR check prevents userA reading userB's thread or messages
+      const historySearch = await voiceKit.execute(
+        "searchConversationHistory",
+        JSON.stringify({ action: "search", query: "BONK", chatId: null, limit: 5 }),
+      );
+
+      expect(historySearch.outputJson).toContain("Check BONK liquidity");
+      expect(historySearch.outputJson).not.toContain("Secret BONK strategy");
+
+      const crossWalletThread = await voiceKit.execute(
+        "searchConversationHistory",
+        JSON.stringify({ action: "get_thread", query: null, chatId: chatB.id, limit: 5 }),
+      );
+
+      expect(crossWalletThread.outputJson).toContain("not found");
+
+      // 3. getTokenPnl
+      const pnlRes = await voiceKit.execute(
+        "getTokenPnl",
+        JSON.stringify({ address: null, mint: null }),
+      );
+
+      expect(pnlRes.outputJson).toContain('"pnl_overview"');
+
+      // 4. searchTokensByDex (CoinGecko Pro Onchain, NOT DexScreener)
+      const dexRes = await voiceKit.execute(
+        "searchTokensByDex",
+        JSON.stringify({ dex: "raydium", limit: 5, minVolume24hUsd: null, sortBy: "volume_24h_desc" }),
+      );
+
+      expect(dexRes.outputJson).toContain("BONK");
+      expect(
+        harness.capturedUpstreamPaths.some((p) => p.includes("/onchain/networks/solana/dexes/raydium/pools")),
+      ).toBe(true);
+
+      // 5. News & Twitter tools + URL sanitization
+      const newsRes = await voiceKit.execute(
+        "getLatestCryptoNews",
+        JSON.stringify({ query: "Seeker", limit: 3 }),
+      );
+
+      expect(newsRes.outputJson).toContain('"social_feed"');
+
+      const twitterRes = await voiceKit.execute(
+        "searchTwitter",
+        JSON.stringify({ query: "Solana Seeker", sortType: "Top", limit: 5 }),
+      );
+
+      expect(twitterRes.outputJson).toContain('"tweet"');
+
+      // Unconfigured proxy fails cleanly with typed error (never fabricates)
+      const unconfiguredSocial = new HttpCryptoNewsAndSocialClient(
+        { twitterProxyUrl: "", twitterProxyPathPrefix: "/twitter-x-api8" },
+        harness.logger,
+      );
+
+      const unconfRes = await unconfiguredSocial.searchTwitter({ query: "SOL", sortType: "Top", limit: 2 });
+      expect(unconfRes.ok).toBe(false);
+
+      // 6. Non-custodial previews: token_launch, limit_order, dca_schedule
+      const launchRes = await voiceKit.execute(
+        "previewTokenLaunch",
+        JSON.stringify({
+          name: "Seeker Cat",
+          ticker: "SCAT",
+          description: "Community test launch preview",
+          platform: "pump",
+          imageUrl: "javascript:alert(1)",
+          initialBuySol: 1.5,
+          websiteUrl: "http://insecure.example",
+          twitterUrl: "https://x.com/otaku_finance",
+          telegramUrl: null,
+        }),
+      );
+
+      expect(launchRes.outputJson).toContain('"token_launch"');
+      expect(launchRes.outputJson).not.toContain("javascript:");
+      expect(launchRes.outputJson).not.toContain("http://insecure.example");
+      expect(launchRes.outputJson).toContain("https://x.com/otaku_finance");
+
+      const limitRes = await voiceKit.execute(
+        "previewLimitOrder",
+        JSON.stringify({
+          orderType: "oco",
+          inputToken: "SOL",
+          outputToken: "USDC",
+          amount: "2",
+          triggerPriceUsd: null,
+          tpPriceUsd: 260,
+          slPriceUsd: 140,
+          expiresInDays: 7,
+        }),
+      );
+
+      expect(limitRes.outputJson).toContain('"limit_order"');
+
+      const dcaRes = await voiceKit.execute(
+        "previewDcaSchedule",
+        JSON.stringify({
+          inputToken: "USDC",
+          outputToken: "BONK",
+          totalAmount: "500",
+          orderCount: 10,
+          intervalSeconds: 86_400,
+        }),
+      );
+
+      expect(dcaRes.outputJson).toContain('"dca_schedule"');
+
+      // Validate all cards parsed cleanly against backend otakuCardSchema
+      for (const candidate of emittedCards) {
+        expect(otakuCardSchema.safeParse(candidate).success).toBe(true);
+      }
+
+      expect(emittedCards.length).toBeGreaterThanOrEqual(7);
     } finally {
       await harness.stopAll();
     }

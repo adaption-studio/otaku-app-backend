@@ -3,6 +3,7 @@ import type {
   ChatHistoryPage,
   ChatHistoryRepository,
   ChatMessageRecord,
+  ChatSearchHitRecord,
   ChatSessionRecord,
   ChatSessionsPage,
   SyncChatMessageInput,
@@ -193,6 +194,47 @@ export class InMemoryChatHistoryRepository implements ChatHistoryRepository {
     this.#messagesByChat.delete(chatId);
 
     return true;
+  }
+
+  async searchMessages(input: {
+    readonly walletId: string;
+    readonly query: string;
+    readonly limit: number;
+  }): Promise<readonly ChatSearchHitRecord[]> {
+    const needle = input.query.trim().toLowerCase();
+
+    if (needle.length === 0) {
+      return [];
+    }
+
+    const hits: ChatSearchHitRecord[] = [];
+
+    for (const session of this.#sessions.values()) {
+      if (session.walletId !== input.walletId) {
+        continue;
+      }
+
+      const list = this.#messagesByChat.get(session.id) ?? [];
+
+      for (const msg of list) {
+        if (!msg.contentText.toLowerCase().includes(needle)) {
+          continue;
+        }
+
+        hits.push({
+          chatId: session.id,
+          chatTitle: session.title,
+          messageId: msg.id,
+          role: msg.role,
+          contentText: msg.contentText.slice(0, 400),
+          createdAt: msg.createdAt,
+        });
+      }
+    }
+
+    hits.sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
+
+    return hits.slice(0, Math.max(1, Math.min(25, Math.trunc(input.limit))));
   }
 }
 

@@ -5,6 +5,7 @@ import {
   type EnrichedTokenTransferView,
   type EnrichedTransactionView,
   type HeliusWebhookGateway,
+  type ParsedTransactionDetailView,
   type RawCollectibleHolding,
   type RawFungibleHolding,
   type RemoteHeliusWebhookSummary,
@@ -149,6 +150,56 @@ const heliusWebhookReplySchema = z.object({
   webhookID: z.string(),
   webhookURL: z.string(),
   accountAddresses: z.array(z.string()).optional().default([]),
+});
+
+const heliusEnhancedTxSchema = z.object({
+  signature: z.string(),
+  type: z.string().nullable().optional(),
+  source: z.string().nullable().optional(),
+  description: z.string().nullable().optional(),
+  fee: z.number().nullable().optional(),
+  timestamp: z.number().nullable().optional(),
+  transactionError: jsonUnknownNullOrObjSchema().optional(),
+  nativeTransfers: z
+    .array(
+      z.object({
+        fromUserAccount: z.string().nullable().optional(),
+        toUserAccount: z.string().nullable().optional(),
+        amount: z.number().optional(),
+      }),
+    )
+    .optional(),
+  tokenTransfers: z
+    .array(
+      z.object({
+        mint: z.string(),
+        fromUserAccount: z.string().nullable().optional(),
+        toUserAccount: z.string().nullable().optional(),
+        tokenAmount: z.number().nullable().optional(),
+      }),
+    )
+    .optional(),
+});
+
+function jsonUnknownNullOrObjSchema() {
+  return z.union([z.null(), z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))]);
+}
+
+const rpcGetTransactionReplySchema = z.object({
+  result: z
+    .object({
+      blockTime: z.number().nullable().optional(),
+      meta: z
+        .object({
+          fee: z.number().nullable().optional(),
+          err: z.union([z.null(), z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))]).optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+  error: z.object({ message: z.string().optional() }).optional(),
 });
 
 function isFungibleInterface(iface: string | undefined): boolean {
@@ -470,6 +521,142 @@ export class HeliusDasAndWebhookClient
       });
 
       return err(AppError.upstream("Helius transaction history request timed out or failed."));
+    }
+  }
+
+  async fetchTransactionBySignature(
+    signature: string,
+  ): Promise<Result<ParsedTransactionDetailView, AppError>> {
+    if (this.#webhookConfig.apiKey.length > 0) {
+      const url = new URL("/v0/transactions", this.#webhookConfig.apiBaseUrl);
+
+      url.searchParams.set("api-key", this.#webhookConfig.apiKey);
+
+      try {
+        const response = await fetch(url.toString(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ transactions: [signature] }),
+          signal: AbortSignal.timeout(HELIUS_TIMEOUT_MS),
+        });
+
+        if (response.ok) {
+          const parsed = z.array(heliusEnhancedTxSchema).safeParse(await response.json());
+
+          if (parsed.success && parsed.data[0] !== undefined) {
+            const tx = parsed.data[0];
+            const transfers: EnrichedTokenTransferView[] = [];
+
+            for (const native of tx.nativeTransfers ?? []) {
+              const lamports = native.amount ?? 0;
+
+              if (lamports <= 0) {
+                continue;
+              }
+
+              transfers.push({
+                mint: WRAPPED_SOL_MINT,
+                amount: lamports / LAMPORTS_PER_SOL,
+                symbol: "SOL",
+                direction: "out",
+                icon: SOL_ICON_URL,
+                from: native.fromUserAccount ?? undefined,
+                to: native.toUserAccount ?? undefined,
+              });
+            }
+
+            for (const tok of tx.tokenTransfers ?? []) {
+              const amt = tok.tokenAmount ?? 0;
+
+              if (!Number.isFinite(amt) || amt <= 0) {
+                continue;
+              }
+
+              transfers.push({
+                mint: tok.mint,
+                amount: amt,
+                symbol: tok.mint.slice(0, 4),
+                direction: "in",
+                from: tok.fromUserAccount ?? undefined,
+                to: tok.toUserAccount ?? undefined,
+              });
+            }
+
+            const hasError = tx.transactionError !== undefined && tx.transactionError !== null;
+
+            return ok({
+              signature: tx.signature,
+              status: hasError ? "failed" : "confirmed",
+              timestamp: tx.timestamp ?? null,
+              type: (tx.type ?? "TRANSACTION").toUpperCase(),
+              description: tx.description?.trim() || "Solana on-chain transaction",
+              protocol: tx.source ?? null,
+              feeSol: tx.fee !== undefined && tx.fee !== null ? tx.fee / LAMPORTS_PER_SOL : null,
+              tokenTransfers: transfers,
+            });
+          }
+        }
+      } catch (error) {
+        this.#logger.warn({
+          event: "helius.parse_tx_enhanced_fallback",
+          detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        });
+      }
+    }
+
+    try {
+      const rpcResponse = await fetch(this.#rpcConfig.primaryUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "otaku-get-tx",
+          method: "getTransaction",
+          params: [
+            signature,
+            {
+              encoding: "jsonParsed",
+              commitment: "confirmed",
+              maxSupportedTransactionVersion: 1,
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(HELIUS_TIMEOUT_MS),
+      });
+
+      if (!rpcResponse.ok) {
+        return err(AppError.upstream("Solana RPC getTransaction returned an HTTP error."));
+      }
+
+      const parsedRpc = rpcGetTransactionReplySchema.safeParse(await rpcResponse.json());
+
+      if (!parsedRpc.success || parsedRpc.data.result === undefined || parsedRpc.data.result === null) {
+        return err(AppError.notFound("Transaction not found on Solana."));
+      }
+
+      const txResult = parsedRpc.data.result;
+      const failed = txResult.meta?.err !== undefined && txResult.meta?.err !== null;
+
+      return ok({
+        signature,
+        status: failed ? "failed" : "confirmed",
+        timestamp: txResult.blockTime ?? null,
+        type: "TRANSACTION",
+        description: failed ? "Failed Solana transaction" : "Confirmed Solana transaction",
+        protocol: null,
+        feeSol:
+          txResult.meta?.fee !== undefined && txResult.meta?.fee !== null
+            ? txResult.meta.fee / LAMPORTS_PER_SOL
+            : null,
+        tokenTransfers: [],
+      });
+    } catch (error) {
+      this.#logger.warn({
+        event: "solana.get_transaction_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("Failed to query Solana transaction details."));
     }
   }
 
