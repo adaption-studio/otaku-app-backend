@@ -298,6 +298,13 @@ export class AiChatApplicationService {
             onTokenDetailsFetched: (token) => {
               fetchedTokensByMint.set(token.address, token);
             },
+            onPreliminaryCard: (card) => {
+              writer.write({
+                type: "data-otaku-card",
+                id: "otaku-card",
+                data: card,
+              });
+            },
             clock: this.#clock,
             logger: this.#logger,
           });

@@ -14,6 +14,7 @@ import type {
 import {
   assistantTxProposalSchema,
   type AssistantTxProposal,
+  type OtakuCardContract,
   type TokenInfoContract,
 } from "@/domain/ai/schemas.ts";
 import type { MarketDiscoverTab } from "@/domain/market/ports.ts";
@@ -37,6 +38,7 @@ export interface OtakuAiToolDependencies {
   readonly rateLimiter?: RateLimiter | undefined;
   readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
   readonly onTokenDetailsFetched?: ((token: TokenInfoContract) => void) | undefined;
+  readonly onPreliminaryCard?: ((card: OtakuCardContract) => void) | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -422,6 +424,35 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
           ...token,
         }));
 
+        if (rankedTokens.length > 0 && deps.onPreliminaryCard !== undefined) {
+          const titleByCategory: Record<typeof category, string> = {
+            trending: "Trending Solana Tokens",
+            new_pairs: "New Solana Pairs",
+            market_cap: "Top Solana Market Cap",
+            volume: "Top Solana Volume",
+            top_picks: "Top Solana Picks",
+            gainers: "Top Solana Gainers",
+            stocks: "Tokenized Stocks on Solana",
+          };
+
+          deps.onPreliminaryCard({
+            type: "token_list",
+            title: titleByCategory[category],
+            category,
+            tokens: rankedTokens.slice(0, 6).map((token) => ({
+              name: token.name,
+              ticker: token.symbol,
+              mintAddress: token.address,
+              logoUrl: token.iconUrl || null,
+              priceUsd: token.price,
+              priceChange24h: token.priceChange,
+              marketCapUsd: token.marketCap,
+              volume24hUsd: token.volume,
+              isVerified: null,
+            })),
+          });
+        }
+
         return {
           ok: true,
           category,
@@ -452,6 +483,47 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
       }
 
       deps.onTokenDetailsFetched?.(result.value);
+
+      if (deps.onPreliminaryCard !== undefined) {
+        const tk = result.value;
+
+        deps.onPreliminaryCard({
+          type: "token_overview",
+          name: tk.name,
+          ticker: tk.symbol,
+          mintAddress: tk.address,
+          logoUrl: tk.iconUrl || null,
+          priceUsd: tk.price,
+          priceChange24h: tk.priceChange,
+          isVerified: tk.audit === "pass",
+          securityLevel: tk.audit === "pass" ? "healthy" : tk.audit === "warn" ? "low" : null,
+          securityLabel:
+            tk.audit === "pass"
+              ? "Verified Audit"
+              : tk.audit === "warn"
+                ? "Caution"
+                : null,
+          alert: tk.alert,
+          description: tk.description,
+          aiReview: null,
+          marketCapUsd: tk.marketCap,
+          liquidityUsd: tk.liquidity,
+          volume24hUsd: tk.volume,
+          dexPaid: tk.dexPaid,
+          insidersPct: tk.insiders,
+          devHoldingsPct: tk.devHoldings,
+          top10HoldersPct: tk.topHolders,
+          holderCount: tk.holderCount,
+          audit: tk.audit,
+          websiteUrl: tk.websiteUrl,
+          twitterUrl: tk.twitterUrl,
+          telegramUrl: tk.telegramUrl,
+          chartData:
+            tk.chartData !== null && tk.chartData.length >= 2
+              ? tk.chartData.map((pt) => ({ time: pt.time, value: pt.value }))
+              : null,
+        });
+      }
 
       // Keep raw chartData server-side for UI stream hydration so the LLM never wastes output tokens copying OHLCV arrays.
       return {

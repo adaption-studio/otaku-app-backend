@@ -128,6 +128,8 @@ export function buildAiRoutes(deps: AiRoutesDependencies) {
         const responseHeaders = new Headers(streamResult.value.headers);
 
         applySecurityHeaders(responseHeaders, headerPolicy);
+        responseHeaders.set("Cache-Control", "no-cache, no-transform");
+        responseHeaders.set("X-Accel-Buffering", "no");
 
         return new Response(streamResult.value.body, {
           status: streamResult.value.status,
