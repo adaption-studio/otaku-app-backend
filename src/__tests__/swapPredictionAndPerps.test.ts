@@ -77,7 +77,7 @@ async function registerWallet(baseUrl: URL) {
 
 function startTradingHarness() {
   const capturedJupiterRequests: { readonly path: string; readonly search: string; readonly body: string }[] = [];
-  const capturedPhoenixRequests: { readonly path: string; readonly body: string }[] = [];
+  const capturedPhoenixRequests: { readonly path: string; readonly search: string; readonly body: string }[] = [];
   const publishedEvents: string[] = [];
 
   const mockJupiter = Bun.serve({
@@ -151,7 +151,7 @@ function startTradingHarness() {
       const url = new URL(request.url);
       const body = request.method === "GET" ? "" : await request.text();
 
-      capturedPhoenixRequests.push({ path: url.pathname, body });
+      capturedPhoenixRequests.push({ path: url.pathname, search: url.search, body });
 
       if (url.pathname === "/v1/view/exchange/markets") {
         return Response.json([{ symbol: "SOL-USD", status: "active" }]);
@@ -166,7 +166,21 @@ function startTradingHarness() {
       }
 
       if (url.pathname.startsWith("/v1/candles_v2/")) {
-        return Response.json([{ t: 1700000000, c: "190.50" }]);
+        return Response.json({
+          symbol: "SOL",
+          timeframe: url.searchParams.get("timeframe") ?? "15m",
+          bars: [
+            {
+              time: 1700000000000,
+              open: 189.0,
+              high: 192.0,
+              low: 188.5,
+              close: 190.5,
+              isFinal: true,
+            },
+          ],
+          page: { hasMore: false },
+        });
       }
 
       if (url.pathname.startsWith("/v1/funding/overview/")) {
@@ -532,6 +546,18 @@ describe("Jupiter Swap v2, Jupiter Prediction v1 & Phoenix Trade Perpetuals E2E"
       expect(
         (await fetch(new URL("/api/v1/perps/markets/SOL-USD/candles?timeframe=15m&limit=50", harness.server.url), { headers })).status,
       ).toBe(200);
+
+      const candleReq = harness.capturedPhoenixRequests.find((req) =>
+        req.path.startsWith("/v1/candles_v2/"),
+      );
+
+      const candleSearch = new URLSearchParams(candleReq?.search ?? "");
+
+      expect(candleSearch.get("timeframe")).toBe("15m");
+      expect(candleSearch.get("limit")).toBe("50");
+      expect(candleSearch.get("includePartial")).toBe("true");
+      expect(Number(candleSearch.get("from"))).toBeGreaterThan(0);
+      expect(Number(candleSearch.get("to"))).toBeGreaterThan(Number(candleSearch.get("from")));
       expect(
         (await fetch(new URL("/api/v1/perps/markets/SOL-USD/funding", harness.server.url), { headers })).status,
       ).toBe(200);

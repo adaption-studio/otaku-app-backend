@@ -12,11 +12,11 @@ import type {
   TokenMaterialGenerator,
   WalletSummary,
 } from "@/domain/auth/ports.ts";
-import { pickDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
+import { normalizeAvatarUrl, pickDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
 import { validateSignedSiwsMessage } from "@/security/ed25519Verifier.ts";
 import { AppError } from "@/shared/errors.ts";
-import { err, ok, type Result } from "@/shared/result.ts";
+import { err, ok, some, type Result } from "@/shared/result.ts";
 
 const SIWS_NONCE_PREFIX = "siws:";
 
@@ -221,11 +221,19 @@ export class AuthApplicationService {
 
     this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
 
+    const normalizedAvatar = normalizeAvatarUrl(
+      wallet.avatarUrl.present ? wallet.avatarUrl.value : undefined,
+      wallet.publicKey,
+    );
+
     return {
       accessToken: issuedAccess.accessToken,
       refreshToken: rawRefreshToken,
       expiresInSeconds: issuedAccess.expiresInSeconds,
-      wallet,
+      wallet: {
+        ...wallet,
+        avatarUrl: some(normalizedAvatar),
+      },
     };
   }
 
@@ -256,11 +264,19 @@ export class AuthApplicationService {
 
     this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
 
+    const normalizedAvatar = normalizeAvatarUrl(
+      wallet.avatarUrl.present ? wallet.avatarUrl.value : undefined,
+      wallet.publicKey,
+    );
+
     return {
       accessToken: issuedAccess.accessToken,
       refreshToken: rawRefreshToken,
       expiresInSeconds: issuedAccess.expiresInSeconds,
-      wallet,
+      wallet: {
+        ...wallet,
+        avatarUrl: some(normalizedAvatar),
+      },
     };
   }
 

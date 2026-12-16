@@ -16,6 +16,31 @@ import { err, ok, type Result } from "@/shared/result.ts";
 
 const PHOENIX_TIMEOUT_MS = 10_000;
 
+function resolveTimeframeDurationMs(timeframe: string): number {
+  switch (timeframe) {
+    case "1s":
+      return 1_000;
+    case "5s":
+      return 5_000;
+    case "1m":
+      return 60_000;
+    case "5m":
+      return 300_000;
+    case "15m":
+      return 900_000;
+    case "30m":
+      return 1_800_000;
+    case "1h":
+      return 3_600_000;
+    case "4h":
+      return 14_400_000;
+    case "1d":
+      return 86_400_000;
+    default:
+      return 900_000;
+  }
+}
+
 export class HttpPhoenixPerpsGateway implements PhoenixPerpsGateway {
   readonly #config: PhoenixConfig;
 
@@ -113,9 +138,16 @@ export class HttpPhoenixPerpsGateway implements PhoenixPerpsGateway {
 
   async getCandles(query: PerpsCandlesQuery): Promise<Result<JsonValue, AppError>> {
     const url = new URL(`/v1/candles_v2/${encodeURIComponent(query.symbol)}`, this.#config.baseUrl);
+    const to = Date.now();
+    const boundedLimit = Math.max(1, Math.min(500, Math.trunc(query.limit)));
+    const lookbackBars = Math.max(boundedLimit + 4, 24);
+    const from = to - resolveTimeframeDurationMs(query.timeframe) * lookbackBars;
 
     url.searchParams.set("timeframe", query.timeframe);
-    url.searchParams.set("limit", String(query.limit));
+    url.searchParams.set("from", String(from));
+    url.searchParams.set("to", String(to));
+    url.searchParams.set("limit", String(boundedLimit));
+    url.searchParams.set("includePartial", "true");
 
     return await this.#requestJson(url, { method: "GET" });
   }

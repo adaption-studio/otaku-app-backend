@@ -28,6 +28,7 @@ export interface TokenCandlePoint {
   readonly high: number;
   readonly low: number;
   readonly close: number;
+  readonly volume?: number | undefined;
 }
 
 export interface TokenSocialLinksRecord {
@@ -47,6 +48,7 @@ export interface TokenDetailsView {
   readonly changeAmountUsd: number;
   readonly marketCapUsd: number;
   readonly liquidityUsd: number;
+  readonly volumeUsd: number;
   readonly volume24hUsd: number;
   readonly holders: number | null;
   readonly top10HoldersPct: number | null;

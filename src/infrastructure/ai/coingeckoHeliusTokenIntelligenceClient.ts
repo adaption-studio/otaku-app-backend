@@ -91,6 +91,13 @@ const cgOnchainTokenReplySchema = z.object({
                 h24: z.union([z.string(), z.number()]).nullable().optional(),
               })
               .optional(),
+            volume_usd: z
+              .object({
+                h1: z.union([z.string(), z.number()]).nullable().optional(),
+                h6: z.union([z.string(), z.number()]).nullable().optional(),
+                h24: z.union([z.string(), z.number()]).nullable().optional(),
+              })
+              .optional(),
             reserve_in_usd: z.union([z.string(), z.number()]).nullable().optional(),
           })
           .optional(),
@@ -953,6 +960,31 @@ export class CoinGeckoHeliusTokenIntelligenceClient
         : 0;
 
     const volume24hUsd = toNullableNumber(attrs?.volume_usd?.h24) ?? jupVol24h;
+
+    let candleVolumeSum = 0;
+
+    for (const candle of candles) {
+      if (candle.volume !== undefined && Number.isFinite(candle.volume) && candle.volume > 0) {
+        candleVolumeSum += candle.volume;
+      }
+    }
+
+    let volumeUsd = volume24hUsd;
+
+    if (timeframe === "1H") {
+      volumeUsd =
+        toNullableNumber(topPool?.volume_usd?.h1) ??
+        (candleVolumeSum > 0 ? candleVolumeSum : volume24hUsd);
+    } else if (timeframe === "6H") {
+      volumeUsd =
+        toNullableNumber(topPool?.volume_usd?.h6) ??
+        (candleVolumeSum > 0 ? candleVolumeSum : volume24hUsd);
+    } else if (timeframe === "12H" || timeframe === "7D" || timeframe === "30D" || timeframe === "ALL") {
+      volumeUsd = candleVolumeSum > 0 ? candleVolumeSum : volume24hUsd;
+    } else if (volume24hUsd <= 0 && candleVolumeSum > 0) {
+      volumeUsd = candleVolumeSum;
+    }
+
     const holders = jupMatch?.holderCount ?? null;
     const top10HoldersPct = safety?.top10HoldersPct ?? jupMatch?.audit?.topHoldersPercentage ?? null;
     const isVerified = jupMatch?.isVerified === true;
@@ -999,6 +1031,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
       changeAmountUsd,
       marketCapUsd,
       liquidityUsd,
+      volumeUsd,
       volume24hUsd,
       holders,
       top10HoldersPct,
@@ -1110,6 +1143,7 @@ export class CoinGeckoHeliusTokenIntelligenceClient
           high: row[2],
           low: row[3],
           close: row[4],
+          volume: row[5],
         });
       }
 

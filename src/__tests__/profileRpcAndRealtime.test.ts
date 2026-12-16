@@ -11,6 +11,10 @@ import type {
   PhoenixUpstreamSubscription,
   UpstreamMarketStreamRelay,
 } from "@/domain/realtime/ports.ts";
+import {
+  DEFAULT_USER_AVATARS,
+  normalizeAvatarUrl,
+} from "@/domain/profile/defaultAvatars.ts";
 import type { JsonRpcUpstreamResponse, SolanaRpcUpstream } from "@/domain/rpc/ports.ts";
 import {
   redactSensitiveText,
@@ -307,6 +311,18 @@ describe("User Profile, Cloudflare R2 S3 Avatar Upload, Secured RPC Proxy & Real
       expect(updated.data.language).toBe("ko");
       expect(updated.data.currency).toBe("EUR");
       expect(updated.data.transactionAlerts).toBe(false);
+      expect(updated.data.avatarUrl ?? "").toMatch(
+        /^https:\/\/mobile-app\.otakufinance\.trade\/avatars\/default\/p[1-6]\.png$/u,
+      );
+      expect(
+        normalizeAvatarUrl(
+          "https://mksgmowfilwndzebojup.supabase.co/storage/v1/object/public/profile/p3.png",
+          userA.wallet.publicKey,
+        ),
+      ).toBe(DEFAULT_USER_AVATARS[2] ?? "");
+      expect(
+        normalizeAvatarUrl("javascript:alert(1)", userA.wallet.publicKey),
+      ).toStartWith("https://mobile-app.otakufinance.trade/avatars/default/");
 
       const checkSelf = await fetch(
         new URL("/api/v1/user/username/check?username=satoshi_sol", server.url),

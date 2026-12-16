@@ -38,6 +38,7 @@ const cachedTokenDetailsSchema = z.object({
   changeAmountUsd: z.number(),
   marketCapUsd: z.number(),
   liquidityUsd: z.number(),
+  volumeUsd: z.number(),
   volume24hUsd: z.number(),
   holders: z.number().nullable(),
   top10HoldersPct: z.number().nullable(),
@@ -61,6 +62,7 @@ const cachedTokenDetailsSchema = z.object({
       high: z.number(),
       low: z.number(),
       close: z.number(),
+      volume: z.number().optional(),
     }),
   ),
   prices: z.array(z.number()),
@@ -405,7 +407,7 @@ export class MarketDiscoveryApplicationService {
       return err(AppError.upstream("Token details provider is not configured."));
     }
 
-    const cacheKey = `market:token_detail:v2:${cleanMint}:${input.timeframe}`;
+    const cacheKey = `market:token_detail:v3:${cleanMint}:${input.timeframe}`;
     const cached = await this.#cache.readString(cacheKey);
 
     if (cached.present) {

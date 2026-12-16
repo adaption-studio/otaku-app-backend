@@ -8,7 +8,7 @@ import type {
   UserProfileRecord,
   UserProfileRepository,
 } from "@/domain/profile/ports.ts";
-import { pickDeterministicDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
+import { normalizeAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
 import { isSupportedDisplayCurrency } from "@/domain/shared/currencies.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, some, type Result } from "@/shared/result.ts";
@@ -69,13 +69,16 @@ export interface ConfirmAvatarCommand {
 }
 
 function withDefaultAvatar(profile: UserProfileRecord): UserProfileRecord {
-  if (profile.avatarUrl.present) {
+  const raw = profile.avatarUrl.present ? profile.avatarUrl.value : undefined;
+  const resolved = normalizeAvatarUrl(raw, profile.publicKey);
+
+  if (profile.avatarUrl.present && profile.avatarUrl.value === resolved) {
     return profile;
   }
 
   return {
     ...profile,
-    avatarUrl: some(pickDeterministicDefaultAvatarUrl(profile.publicKey)),
+    avatarUrl: some(resolved),
   };
 }
 
