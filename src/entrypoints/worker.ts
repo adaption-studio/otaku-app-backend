@@ -1,9 +1,13 @@
+import { AgentMemoryExtractionService } from "@/application/ai/memoryExtractionService.ts";
 import { HeliusWebhookSyncService } from "@/application/portfolio/heliusWebhookSyncService.ts";
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
+import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
+import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
 import { createSqlClient } from "@/infrastructure/postgres/createSqlClient.ts";
 import { PostgresPushTokenRepository } from "@/infrastructure/postgres/postgresDappAndPushRepositories.ts";
 import { PostgresWebhookAddressRegistryRepository } from "@/infrastructure/postgres/postgresPortfolioAndWebhookRepositories.ts";
@@ -11,6 +15,7 @@ import { PostgresUserProfileRepository } from "@/infrastructure/postgres/postgre
 import { HttpExpoPushDeliveryGateway } from "@/infrastructure/push/expoPushClient.ts";
 import { createRedisClient } from "@/infrastructure/redis/createRedisClient.ts";
 import { RedisKeyValueCache } from "@/infrastructure/redis/redisKeyValueCache.ts";
+import { RedisStreamMemoryExtractionQueue } from "@/infrastructure/redis/redisMemoryQueue.ts";
 import { RedisStreamPushNotificationQueue } from "@/infrastructure/redis/redisPushQueue.ts";
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 
@@ -112,6 +117,66 @@ function bootWorker(): void {
     });
   });
 
+  const relateMemoryGraph =
+    config.relate.httpUrl.length > 0
+      ? new HttpRelateMemoryRepository(config.relate, logger)
+      : undefined;
+
+  if (relateMemoryGraph !== undefined) {
+    const embeddingClient = new AzureOpenAiEmbeddingClient(
+      config.ai,
+      config.relate.embeddingDimensions,
+      logger,
+    );
+
+    const memoryQueue = new RedisStreamMemoryExtractionQueue(redisQueue, logger);
+
+    const memoryExtractionService = new AgentMemoryExtractionService({
+      modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+      memoryGraph: relateMemoryGraph,
+      embeddingGenerator: embeddingClient.enabled ? embeddingClient : undefined,
+      clock,
+      logger,
+    });
+
+    const runMemoryExtractionLoop = async (): Promise<void> => {
+      await relateMemoryGraph.ensureSchema();
+      await memoryQueue.ensureConsumerGroup();
+
+      while (running) {
+        const batch = await memoryQueue.readNextBatch(consumerName, 10, 2_000);
+
+        for (const envelope of batch) {
+          const outcome = await memoryExtractionService.processJob(envelope.job);
+
+          if (outcome.ok) {
+            await memoryQueue.acknowledge(envelope.messageId);
+            logger.info({
+              event: "worker.memory_job_processed",
+              detail: `walletId=${envelope.job.walletId} facts=${outcome.value}`,
+            });
+          } else {
+            if (outcome.error.code === "VALIDATION_ERROR") {
+              await memoryQueue.acknowledge(envelope.messageId);
+            }
+
+            logger.warn({
+              event: "worker.memory_job_failed",
+              detail: `messageId=${envelope.messageId} code=${outcome.error.code}`,
+            });
+          }
+        }
+      }
+    };
+
+    void runMemoryExtractionLoop().catch((error) => {
+      logger.error({
+        event: "worker.memory_consumer_crashed",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+    });
+  }
+
   const heartbeatCron = Bun.cron(
     "*/5 * * * *",
     () => {
@@ -189,6 +254,34 @@ function bootWorker(): void {
     { tz: "UTC" },
   );
 
+  const memoryPruneCron = Bun.cron(
+    "30 3 * * *",
+    async () => {
+      if (relateMemoryGraph === undefined) {
+        return;
+      }
+
+      const pruned = await relateMemoryGraph.pruneStaleMemories({
+        maxActiveFactsPerWallet: 200,
+        maxClosedAgeDays: 30,
+        now: clock.nowDate(),
+      });
+
+      if (pruned.ok) {
+        logger.info({
+          event: "worker.relate_memory_pruned",
+          detail: `removed=${pruned.value}`,
+        });
+      } else {
+        logger.warn({
+          event: "worker.relate_memory_prune_failed",
+          detail: `code=${pruned.error.code} ${pruned.error.message}`,
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
+
   logger.info({
     event: "worker.started",
     detail: `Environment=${config.appEnv} consumer=${consumerName}`,
@@ -202,6 +295,7 @@ function bootWorker(): void {
     webhookReconcileCron.stop();
     newsRefreshCron.stop();
     kolRefreshCron.stop();
+    memoryPruneCron.stop();
     heliusWebhookSync.stop();
     redisCache.close();
     redisQueue.close();

@@ -14,6 +14,7 @@ import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
@@ -21,6 +22,7 @@ import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPr
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
 import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { PhoenixWebSocketRelay } from "@/infrastructure/phoenix/phoenixWsRelay.ts";
 import { createSqlClient, PostgresHealthProbe } from "@/infrastructure/postgres/createSqlClient.ts";
@@ -46,6 +48,7 @@ import {
 } from "@/infrastructure/redis/redisAuthStores.ts";
 import { RedisIdempotencyStore } from "@/infrastructure/redis/redisIdempotencyStore.ts";
 import { RedisKeyValueCache } from "@/infrastructure/redis/redisKeyValueCache.ts";
+import { RedisStreamMemoryExtractionQueue } from "@/infrastructure/redis/redisMemoryQueue.ts";
 import { RedisStreamPushNotificationQueue } from "@/infrastructure/redis/redisPushQueue.ts";
 import { RedisFixedWindowRateLimiter } from "@/infrastructure/redis/redisRateLimiter.ts";
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
@@ -270,6 +273,33 @@ function bootApi(): void {
     eventPublisher: realtimeHub,
   });
 
+  const relateMemoryGraph =
+    config.relate.httpUrl.length > 0
+      ? new HttpRelateMemoryRepository(config.relate, logger)
+      : undefined;
+
+  if (relateMemoryGraph !== undefined) {
+    void relateMemoryGraph.ensureSchema().then((schemaResult) => {
+      if (!schemaResult.ok) {
+        logger.warn({
+          event: "api.relate_schema_init_deferred",
+          detail: `code=${schemaResult.error.code} ${schemaResult.error.message}`,
+        });
+      }
+    });
+  }
+
+  const aiEmbeddingClient = new AzureOpenAiEmbeddingClient(
+    config.ai,
+    config.relate.embeddingDimensions,
+    logger,
+  );
+
+  const memoryExtractionQueue =
+    relateMemoryGraph !== undefined
+      ? new RedisStreamMemoryExtractionQueue(redisQueue, logger)
+      : undefined;
+
   const aiChatService = new AiChatApplicationService({
     modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
     maxSteps: config.ai.maxSteps,
@@ -288,6 +318,9 @@ function bootApi(): void {
       clock,
     }),
     rateLimiter,
+    memoryGraph: relateMemoryGraph,
+    embeddingGenerator: aiEmbeddingClient.enabled ? aiEmbeddingClient : undefined,
+    memoryExtractionQueue,
     clock,
     logger,
   });

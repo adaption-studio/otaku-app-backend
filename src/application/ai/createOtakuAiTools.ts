@@ -2,16 +2,22 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import { createOtakuExtendedToolExecutors } from "@/application/ai/otakuExtendedToolExecutors.ts";
+import {
+  containsPotentialSecret,
+  recordExplicitGraphMemory,
+} from "@/application/ai/memoryExtractionService.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type {
+  AgentMemoryGraphRepository,
   AiMemoryRepository,
   ChatHistoryRepository,
   CryptoNewsAndSocialGateway,
   SolanaTransferBuilder,
+  TextEmbeddingGenerator,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
 import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
@@ -43,6 +49,8 @@ export interface OtakuAiToolDependencies {
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
   readonly rateLimiter?: RateLimiter | undefined;
+  readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
+  readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
   readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
   readonly onTokenDetailsFetched?: ((token: TokenInfoContract) => void) | undefined;
   readonly onPreliminaryCard?: ((card: OtakuCardContract) => void) | undefined;
@@ -303,12 +311,34 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
             return { ok: false, error: "valueJson must be valid JSON or a plain string." };
           }
 
-          await deps.memoryRepository.setKey(
-            deps.walletId,
-            cleanKey,
-            parsedValue.data,
-            deps.clock.nowDate(),
-          );
+          const serializedValue = JSON.stringify(parsedValue.data);
+
+          if (containsPotentialSecret(cleanKey) || containsPotentialSecret(serializedValue)) {
+            deps.logger.warn({
+              event: "ai.tool.agent_memory_secret_blocked",
+              detail: `walletId=${deps.walletId}`,
+            });
+
+            return {
+              ok: false,
+              error: "Private keys, seed phrases, and mnemonics cannot be stored in memory.",
+            };
+          }
+
+          const now = deps.clock.nowDate();
+          await deps.memoryRepository.setKey(deps.walletId, cleanKey, parsedValue.data, now);
+
+          if (deps.memoryGraph !== undefined) {
+            await recordExplicitGraphMemory({
+              memoryGraph: deps.memoryGraph,
+              embeddingGenerator: deps.embeddingGenerator,
+              walletId: deps.walletId,
+              key: cleanKey,
+              serializedValue,
+              occurredAt: now,
+              logger: deps.logger,
+            });
+          }
 
           return { ok: true, message: `Saved memory key '${cleanKey}'.` };
         }
@@ -328,10 +358,36 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         if (cleanKey === "all") {
           await deps.memoryRepository.clearAll(deps.walletId);
 
+          if (deps.memoryGraph !== undefined) {
+            try {
+              await deps.memoryGraph.clearWalletMemory(deps.walletId);
+            } catch (graphError) {
+              deps.logger.warn({
+                event: "ai.tool.memory_graph_clear_failed",
+                detail: graphError instanceof Error ? graphError.message : String(graphError),
+              });
+            }
+          }
+
           return { ok: true, message: "Cleared all user memory." };
         }
 
         const removed = await deps.memoryRepository.deleteKey(deps.walletId, cleanKey);
+
+        if (deps.memoryGraph !== undefined) {
+          try {
+            await deps.memoryGraph.closeSlot({
+              walletId: deps.walletId,
+              slot: `kv/${cleanKey.toLowerCase()}`,
+              closedAt: deps.clock.nowDate(),
+            });
+          } catch (graphError) {
+            deps.logger.warn({
+              event: "ai.tool.memory_graph_close_slot_failed",
+              detail: graphError instanceof Error ? graphError.message : String(graphError),
+            });
+          }
+        }
 
         return { ok: true, removed, key: cleanKey };
       } catch (error) {

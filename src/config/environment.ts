@@ -52,7 +52,12 @@ export interface EnvironmentVariablesInput {
   readonly AZURE_AI_API_KEY?: string | undefined;
   readonly AI_MODEL_ID?: string | undefined;
   readonly AI_TITLE_MODEL_ID?: string | undefined;
+  readonly AI_EMBEDDING_MODEL_ID?: string | undefined;
   readonly AI_CHAT_MAX_STEPS?: string | undefined;
+  readonly RELATE_HTTP_URL?: string | undefined;
+  readonly RELATE_DATABASE?: string | undefined;
+  readonly RELATE_AUTH?: string | undefined;
+  readonly RELATE_EMBEDDING_DIMENSIONS?: string | undefined;
   readonly ZOOM_API_KEY?: string | undefined;
   readonly ZOOM_VOICE_WS_URL?: string | undefined;
   readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
@@ -104,7 +109,12 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     AZURE_AI_API_KEY: Bun.env["AZURE_AI_API_KEY"],
     AI_MODEL_ID: Bun.env["AI_MODEL_ID"],
     AI_TITLE_MODEL_ID: Bun.env["AI_TITLE_MODEL_ID"],
+    AI_EMBEDDING_MODEL_ID: Bun.env["AI_EMBEDDING_MODEL_ID"],
     AI_CHAT_MAX_STEPS: Bun.env["AI_CHAT_MAX_STEPS"],
+    RELATE_HTTP_URL: Bun.env["RELATE_HTTP_URL"],
+    RELATE_DATABASE: Bun.env["RELATE_DATABASE"],
+    RELATE_AUTH: Bun.env["RELATE_AUTH"],
+    RELATE_EMBEDDING_DIMENSIONS: Bun.env["RELATE_EMBEDDING_DIMENSIONS"],
     ZOOM_API_KEY: Bun.env["ZOOM_API_KEY"],
     ZOOM_VOICE_WS_URL: Bun.env["ZOOM_VOICE_WS_URL"],
     ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
@@ -164,7 +174,15 @@ export interface AzureAiConfig {
   readonly apiKey: string;
   readonly modelId: string;
   readonly titleModelId: string;
+  readonly embeddingModelId: string;
   readonly maxSteps: number;
+}
+
+export interface RelateMemoryConfig {
+  readonly httpUrl: string;
+  readonly database: string;
+  readonly auth: string;
+  readonly embeddingDimensions: number;
 }
 
 export interface ZoomVoiceConfig {
@@ -199,6 +217,7 @@ export interface AppConfig {
   readonly phoenix: PhoenixConfig;
   readonly expoPush: ExpoPushConfig;
   readonly ai: AzureAiConfig;
+  readonly relate: RelateMemoryConfig;
   readonly voice: ZoomVoiceConfig;
   readonly socialFeed: SocialFeedConfig;
   readonly jwtAccessSecret: string;
@@ -254,7 +273,23 @@ const rawEnvSchema = z.object({
   AZURE_AI_API_KEY: z.string().default(""),
   AI_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-mini"),
   AI_TITLE_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-nano"),
+  AI_EMBEDDING_MODEL_ID: z.string().trim().default(""),
   AI_CHAT_MAX_STEPS: z.coerce.number().int().min(1).max(10).default(6),
+  RELATE_HTTP_URL: z
+    .string()
+    .trim()
+    .refine(
+      (value) => value.length === 0 || value.startsWith("http://") || value.startsWith("https://"),
+      { message: "RELATE_HTTP_URL must start with http:// or https:// when set" },
+    )
+    .default(""),
+  RELATE_DATABASE: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_-]{1,32}$/u, "RELATE_DATABASE must be 1-32 alphanumeric/underscore/dash characters")
+    .default("neo4j"),
+  RELATE_AUTH: z.string().trim().default(""),
+  RELATE_EMBEDDING_DIMENSIONS: z.coerce.number().int().min(64).max(3072).default(512),
   ZOOM_API_KEY: z.string().default(""),
   ZOOM_VOICE_WS_URL: z.url().default("wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"),
   ZOOM_VOICE_AGENT_VOICE: z.string().trim().min(1).default("jenna"),
@@ -436,7 +471,14 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       apiKey: data.AZURE_AI_API_KEY.trim(),
       modelId: data.AI_MODEL_ID,
       titleModelId: data.AI_TITLE_MODEL_ID,
+      embeddingModelId: data.AI_EMBEDDING_MODEL_ID,
       maxSteps: data.AI_CHAT_MAX_STEPS,
+    },
+    relate: {
+      httpUrl: data.RELATE_HTTP_URL.replace(/\/+$/u, ""),
+      database: data.RELATE_DATABASE,
+      auth: data.RELATE_AUTH,
+      embeddingDimensions: data.RELATE_EMBEDDING_DIMENSIONS,
     },
     voice: {
       apiKey: data.ZOOM_API_KEY.trim(),

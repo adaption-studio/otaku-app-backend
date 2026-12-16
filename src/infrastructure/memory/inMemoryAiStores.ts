@@ -1,4 +1,5 @@
 import type {
+  AgentMemoryGraphRepository,
   AiMemoryRepository,
   ChatHistoryPage,
   ChatHistoryRepository,
@@ -6,11 +7,14 @@ import type {
   ChatSearchHitRecord,
   ChatSessionRecord,
   ChatSessionsPage,
+  RecalledMemoryFact,
+  RecordMemoryEpisodeInput,
   SyncChatMessageInput,
   SyncedChatMessageOutcome,
 } from "@/domain/ai/ports.ts";
+import { AppError } from "@/shared/errors.ts";
 import type { JsonObject, JsonValue } from "@/shared/json.ts";
-import { none, some, type Option } from "@/shared/result.ts";
+import { none, ok, some, type Option, type Result } from "@/shared/result.ts";
 
 export class InMemoryChatHistoryRepository implements ChatHistoryRepository {
   readonly #sessions = new Map<string, ChatSessionRecord>();
@@ -266,5 +270,276 @@ export class InMemoryAiMemoryRepository implements AiMemoryRepository {
 
   async clearAll(walletId: string): Promise<void> {
     this.#store.delete(walletId);
+  }
+}
+
+interface StoredGraphFact {
+  readonly id: string;
+  readonly walletId: string;
+  readonly slot: string;
+  readonly text: string;
+  readonly aboutNames: readonly string[];
+  readonly learnedFrom: string;
+  readonly recordedAt: Date;
+  readonly validFrom: Date;
+  readonly embedding: readonly number[] | null;
+  closedAt: Date | null;
+  validTo: Date | null;
+  readonly supersededIds: string[];
+}
+
+function cosineSimilarity(left: readonly number[], right: readonly number[]): number {
+  if (left.length === 0 || left.length !== right.length) {
+    return 0;
+  }
+
+  let dot = 0;
+  let normL = 0;
+  let normR = 0;
+
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i] ?? 0;
+    const b = right[i] ?? 0;
+    dot += a * b;
+    normL += a * a;
+    normR += b * b;
+  }
+
+  const denom = Math.sqrt(normL) * Math.sqrt(normR);
+
+  return denom > 0 ? dot / denom : 0;
+}
+
+export class InMemoryAgentMemoryGraphRepository implements AgentMemoryGraphRepository {
+  readonly #entitiesByScopedKey = new Map<string, { readonly name: string }>();
+  readonly #facts: StoredGraphFact[] = [];
+
+  async ensureSchema(): Promise<Result<true, AppError>> {
+    return ok(true);
+  }
+
+  async recordEpisodeAndFacts(input: RecordMemoryEpisodeInput): Promise<Result<number, AppError>> {
+    for (const ent of input.entities) {
+      const cleanKey = `${input.walletId}:${ent.key.trim().toLowerCase()}`;
+      this.#entitiesByScopedKey.set(cleanKey, { name: ent.name.trim() });
+    }
+
+    let persisted = 0;
+
+    for (const draft of input.facts) {
+      const cleanSlot = draft.slot.trim().toLowerCase();
+
+      const fullSlot = cleanSlot.startsWith(`${input.walletId}/`)
+        ? cleanSlot
+        : `${input.walletId}/${cleanSlot}`;
+
+      const supersededIds: string[] = [];
+
+      for (const existing of this.#facts) {
+        if (
+          existing.walletId === input.walletId &&
+          existing.slot === fullSlot &&
+          existing.closedAt === null
+        ) {
+          existing.closedAt = input.occurredAt;
+          existing.validTo = draft.validFrom;
+          supersededIds.push(existing.id);
+        }
+      }
+
+      const aboutNames: string[] = [];
+
+      for (const aboutKey of draft.aboutKeys) {
+        const match = this.#entitiesByScopedKey.get(`${input.walletId}:${aboutKey.trim().toLowerCase()}`);
+        aboutNames.push(match?.name ?? aboutKey.trim());
+      }
+
+      this.#facts.push({
+        id: draft.id,
+        walletId: input.walletId,
+        slot: fullSlot,
+        text: draft.text.trim(),
+        aboutNames,
+        learnedFrom: input.kind,
+        recordedAt: input.occurredAt,
+        validFrom: draft.validFrom,
+        embedding: draft.embedding,
+        closedAt: null,
+        validTo: null,
+        supersededIds,
+      });
+
+      persisted += 1;
+    }
+
+    return ok(persisted);
+  }
+
+  async closeSlot(input: {
+    readonly walletId: string;
+    readonly slot: string;
+    readonly closedAt: Date;
+  }): Promise<Result<boolean, AppError>> {
+    const cleanSlot = input.slot.trim().toLowerCase();
+
+    const fullSlot = cleanSlot.startsWith(`${input.walletId}/`)
+      ? cleanSlot
+      : `${input.walletId}/${cleanSlot}`;
+
+    let closed = false;
+
+    for (const fact of this.#facts) {
+      if (fact.walletId === input.walletId && fact.slot === fullSlot && fact.closedAt === null) {
+        fact.closedAt = input.closedAt;
+        fact.validTo = input.closedAt;
+        closed = true;
+      }
+    }
+
+    return ok(closed);
+  }
+
+  async recall(input: {
+    readonly walletId: string;
+    readonly queryVector: readonly number[] | null;
+    readonly queryText: string;
+    readonly limit: number;
+  }): Promise<Result<readonly RecalledMemoryFact[], AppError>> {
+    const factById = new Map<string, StoredGraphFact>();
+
+    for (const f of this.#facts) {
+      factById.set(f.id, f);
+    }
+
+    const candidates: Array<{ readonly fact: StoredGraphFact; readonly score: number }> = [];
+
+    for (const fact of this.#facts) {
+      if (fact.walletId !== input.walletId || fact.closedAt !== null) {
+        continue;
+      }
+
+      const score =
+        input.queryVector !== null && fact.embedding !== null
+          ? Number(cosineSimilarity(input.queryVector, fact.embedding).toFixed(4))
+          : 1;
+
+      candidates.push({ fact, score });
+    }
+
+    candidates.sort((left, right) => {
+      if (right.score !== left.score) {
+        return right.score - left.score;
+      }
+
+      return right.fact.recordedAt.getTime() - left.fact.recordedAt.getTime();
+    });
+
+    const slice = candidates.slice(0, Math.max(1, Math.min(12, Math.trunc(input.limit))));
+    const recalled: RecalledMemoryFact[] = [];
+
+    for (const entry of slice) {
+      const replaced: string[] = [];
+
+      for (const oldId of entry.fact.supersededIds) {
+        const prev = factById.get(oldId);
+
+        if (prev !== undefined) {
+          replaced.push(prev.text);
+        }
+      }
+
+      recalled.push({
+        id: entry.fact.id,
+        text: entry.fact.text,
+        slot: entry.fact.slot,
+        score: entry.score,
+        about: entry.fact.aboutNames,
+        learnedFrom: entry.fact.learnedFrom,
+        recordedAt: entry.fact.recordedAt.toISOString(),
+        replaced,
+      });
+    }
+
+    return ok(recalled);
+  }
+
+  async clearWalletMemory(walletId: string): Promise<Result<number, AppError>> {
+    let removed = 0;
+
+    for (let i = this.#facts.length - 1; i >= 0; i -= 1) {
+      if (this.#facts[i]?.walletId === walletId) {
+        this.#facts.splice(i, 1);
+        removed += 1;
+      }
+    }
+
+    for (const key of this.#entitiesByScopedKey.keys()) {
+      if (key.startsWith(`${walletId}:`)) {
+        this.#entitiesByScopedKey.delete(key);
+      }
+    }
+
+    return ok(removed);
+  }
+
+  async pruneStaleMemories(input: {
+    readonly maxActiveFactsPerWallet: number;
+    readonly maxClosedAgeDays: number;
+    readonly now: Date;
+  }): Promise<Result<number, AppError>> {
+    const cutoffMs = input.now.getTime() - input.maxClosedAgeDays * 86_400_000;
+    let pruned = 0;
+
+    for (let i = this.#facts.length - 1; i >= 0; i -= 1) {
+      const fact = this.#facts[i];
+
+      if (fact !== undefined && fact.closedAt !== null && fact.closedAt.getTime() < cutoffMs) {
+        this.#facts.splice(i, 1);
+        pruned += 1;
+      }
+    }
+
+    const activeByWallet = new Map<string, StoredGraphFact[]>();
+
+    for (const fact of this.#facts) {
+      if (fact.closedAt !== null) {
+        continue;
+      }
+
+      const list = activeByWallet.get(fact.walletId) ?? [];
+      list.push(fact);
+      activeByWallet.set(fact.walletId, list);
+    }
+
+    const excessIds = new Set<string>();
+
+    for (const list of activeByWallet.values()) {
+      if (list.length <= input.maxActiveFactsPerWallet) {
+        continue;
+      }
+
+      list.sort((left, right) => right.recordedAt.getTime() - left.recordedAt.getTime());
+
+      for (let i = input.maxActiveFactsPerWallet; i < list.length; i += 1) {
+        const excess = list[i];
+
+        if (excess !== undefined) {
+          excessIds.add(excess.id);
+        }
+      }
+    }
+
+    if (excessIds.size > 0) {
+      for (let i = this.#facts.length - 1; i >= 0; i -= 1) {
+        const fact = this.#facts[i];
+
+        if (fact !== undefined && excessIds.has(fact.id)) {
+          this.#facts.splice(i, 1);
+          pruned += 1;
+        }
+      }
+    }
+
+    return ok(pruned);
   }
 }

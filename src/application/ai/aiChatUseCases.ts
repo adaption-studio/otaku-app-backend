@@ -12,6 +12,10 @@ import {
 
 import { createOtakuAiTools } from "@/application/ai/createOtakuAiTools.ts";
 import {
+  containsPotentialSecret,
+  recordExplicitGraphMemory,
+} from "@/application/ai/memoryExtractionService.ts";
+import {
   createOtakuVoiceToolKit,
   type OtakuVoiceToolKit,
 } from "@/application/ai/otakuVoiceToolKit.ts";
@@ -21,6 +25,7 @@ import type { PortfolioApplicationService } from "@/application/portfolio/portfo
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type {
+  AgentMemoryGraphRepository,
   AiLanguageModelProvider,
   AiMemoryRepository,
   ChatHistoryPage,
@@ -28,9 +33,12 @@ import type {
   ChatSessionRecord,
   ChatSessionsPage,
   CryptoNewsAndSocialGateway,
+  MemoryExtractionQueue,
+  RecalledMemoryFact,
   SolanaTransferBuilder,
   SyncChatMessageInput,
   SyncedChatMessageOutcome,
+  TextEmbeddingGenerator,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
 import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
@@ -76,8 +84,26 @@ export interface AiChatServiceDependencies {
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
   readonly rateLimiter?: RateLimiter | undefined;
+  readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
+  readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
+  readonly memoryExtractionQueue?: MemoryExtractionQueue | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
+}
+
+function formatRecalledFactsBlock(facts: readonly RecalledMemoryFact[]): string {
+  if (facts.length === 0) {
+    return "";
+  }
+
+  const lines: string[] = ["\n\nRecalled Long-Term User Context (RelateDB):"];
+
+  for (const fact of facts) {
+    const aboutLabel = fact.about.length > 0 ? ` [${fact.about.join(", ")}]` : "";
+    lines.push(`- (${fact.slot})${aboutLabel}: ${fact.text}`);
+  }
+
+  return lines.join("\n").slice(0, 1_800);
 }
 
 const DEFAULT_UNTITLED_NAMES = new Set(["", "new chat", "untitled chat"]);
@@ -101,13 +127,19 @@ function sanitizeGeneratedTitle(raw: string, fallbackPrompt: string): string {
   return fallback.length > 0 ? fallback : "New Chat";
 }
 
-function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): string {
+function buildOtakuSystemPrompt(
+  publicKey: string,
+  savedMemory: JsonObject,
+  recalledFacts: readonly RecalledMemoryFact[] = [],
+): string {
   const memoryEntries = Object.entries(savedMemory);
 
   const memoryBlock =
     memoryEntries.length > 0
       ? `\n\nSaved User Memory:\n${JSON.stringify(savedMemory).slice(0, 2_000)}`
       : "";
+
+  const graphBlock = formatRecalledFactsBlock(recalledFacts);
 
   return [
     "You are Otaku Sensei, the non-custodial Solana AI assistant built into the Otaku Seeker mobile wallet.",
@@ -143,7 +175,26 @@ function buildOtakuSystemPrompt(publicKey: string, savedMemory: JsonObject): str
     "    - 'dca_schedule': Non-custodial DCA recurring order preview card (from previewDcaSchedule).",
     "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
     memoryBlock,
+    graphBlock,
   ].join("\n");
+}
+
+function extractLatestUserMessageText(messages: readonly IncomingChatMessage[]): string {
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    const msg = messages[idx];
+
+    if (msg === undefined || msg.role !== "user") {
+      continue;
+    }
+
+    const text = extractMessageText(msg).trim();
+
+    if (text.length > 0) {
+      return text;
+    }
+  }
+
+  return "";
 }
 
 function extractMessageText(message: IncomingChatMessage): string {
@@ -241,6 +292,10 @@ export class AiChatApplicationService {
   readonly #transactionGateway: TransactionHistoryGateway | undefined;
   readonly #newsSocialGateway: CryptoNewsAndSocialGateway | undefined;
   readonly #rateLimiter: RateLimiter | undefined;
+  readonly #memoryGraph: AgentMemoryGraphRepository | undefined;
+  readonly #embeddingGenerator: TextEmbeddingGenerator | undefined;
+  readonly #memoryExtractionQueue: MemoryExtractionQueue | undefined;
+  readonly #recentExtractionKeys = new Map<string, number>();
   readonly #clock: Clock;
   readonly #logger: Logger;
 
@@ -259,8 +314,119 @@ export class AiChatApplicationService {
     this.#transactionGateway = deps.transactionGateway;
     this.#newsSocialGateway = deps.newsSocialGateway;
     this.#rateLimiter = deps.rateLimiter;
+    this.#memoryGraph = deps.memoryGraph;
+    this.#embeddingGenerator = deps.embeddingGenerator;
+    this.#memoryExtractionQueue = deps.memoryExtractionQueue;
     this.#clock = deps.clock;
     this.#logger = deps.logger;
+  }
+
+  async #recallGraphFacts(walletId: string, queryText: string): Promise<readonly RecalledMemoryFact[]> {
+    if (this.#memoryGraph === undefined) {
+      return [];
+    }
+
+    const cleanQuery = queryText.trim().slice(0, 400);
+
+    try {
+      let queryVector: readonly number[] | null = null;
+
+      if (
+        cleanQuery.length > 0 &&
+        this.#embeddingGenerator !== undefined &&
+        this.#embeddingGenerator.enabled &&
+        !containsPotentialSecret(cleanQuery)
+      ) {
+        const embedResult = await this.#embeddingGenerator.embedText(cleanQuery);
+
+        if (embedResult.ok) {
+          queryVector = embedResult.value;
+        }
+      }
+
+      const recallResult = await this.#memoryGraph.recall({
+        walletId,
+        queryVector,
+        queryText: cleanQuery,
+        limit: 6,
+      });
+
+      if (!recallResult.ok) {
+        this.#logger.warn({
+          event: "ai.memory_graph_recall_failed",
+          detail: `code=${recallResult.error.code}`,
+        });
+
+        return [];
+      }
+
+      return recallResult.value;
+    } catch (error) {
+      this.#logger.warn({
+        event: "ai.memory_graph_recall_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+
+      return [];
+    }
+  }
+
+  #enqueueMemoryExtraction(input: {
+    readonly walletId: string;
+    readonly chatId: string;
+    readonly userText: string;
+    readonly assistantText: string;
+  }): void {
+    if (this.#memoryExtractionQueue === undefined) {
+      return;
+    }
+
+    const cleanUser = input.userText.trim();
+    const cleanAssistant = input.assistantText.trim();
+
+    if (cleanUser.length === 0) {
+      return;
+    }
+
+    if (containsPotentialSecret(cleanUser) || containsPotentialSecret(cleanAssistant)) {
+      this.#logger.warn({
+        event: "ai.memory_extraction_secret_blocked",
+        detail: `walletId=${input.walletId}`,
+      });
+
+      return;
+    }
+
+    const nowMs = this.#clock.nowMs();
+    const dedupeHasher = new Bun.CryptoHasher("sha256");
+    dedupeHasher.update(`${input.walletId}:${cleanUser}`);
+    const dedupeKey = dedupeHasher.digest("hex");
+    const lastSeenMs = this.#recentExtractionKeys.get(dedupeKey);
+
+    if (lastSeenMs !== undefined && nowMs - lastSeenMs < 120_000) {
+      return;
+    }
+
+    if (this.#recentExtractionKeys.size >= 500) {
+      this.#recentExtractionKeys.clear();
+    }
+
+    this.#recentExtractionKeys.set(dedupeKey, nowMs);
+
+    void this.#memoryExtractionQueue
+      .enqueue({
+        walletId: input.walletId,
+        chatId: input.chatId,
+        userText: cleanUser.slice(0, 1200),
+        assistantText: cleanAssistant.slice(0, 1200),
+        occurredAtIso: this.#clock.nowDate().toISOString(),
+      })
+      .catch((error) => {
+        this.#logger.warn({
+          event: "ai.memory_extraction_enqueue_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
 
   async streamChat(input: {
@@ -281,8 +447,14 @@ export class AiChatApplicationService {
       return modelResult;
     }
 
-    const savedMemory = await this.#memoryRepository.getAll(input.walletId);
-    const systemPrompt = buildOtakuSystemPrompt(input.publicKey, savedMemory);
+    const latestUserText = extractLatestUserMessageText(input.messages);
+
+    const [savedMemory, recalledFacts] = await Promise.all([
+      this.#memoryRepository.getAll(input.walletId),
+      this.#recallGraphFacts(input.walletId, latestUserText),
+    ]);
+
+    const systemPrompt = buildOtakuSystemPrompt(input.publicKey, savedMemory, recalledFacts);
     const startedAtMs = this.#clock.nowMs();
 
     try {
@@ -290,6 +462,7 @@ export class AiChatApplicationService {
         execute: async ({ writer }) => {
           const fetchedTokensByMint = new Map<string, TokenInfoContract>();
           let latestPreliminaryCard: OtakuCardContract | undefined = undefined;
+          let assistantSummaryForMemory = "";
 
           const tools = createOtakuAiTools({
             walletId: input.walletId,
@@ -306,6 +479,8 @@ export class AiChatApplicationService {
             transactionGateway: this.#transactionGateway,
             newsSocialGateway: this.#newsSocialGateway,
             rateLimiter: this.#rateLimiter,
+            memoryGraph: this.#memoryGraph,
+            embeddingGenerator: this.#embeddingGenerator,
             onTransactionProposal: (proposal) => {
               writer.write({
                 type: "data-tx-proposal",
@@ -341,7 +516,15 @@ export class AiChatApplicationService {
                 "Structured Otaku Sensei response containing a Markdown narrative and a typed UI card.",
               schema: otakuAgentResponseSchema,
             }),
-            onFinish: ({ finishReason, steps }) => {
+            onFinish: ({ finishReason, steps, text }) => {
+              this.#enqueueMemoryExtraction({
+                walletId: input.walletId,
+                chatId: `stream_${input.requestId}`,
+                userText: latestUserText,
+                assistantText:
+                  assistantSummaryForMemory.length > 0 ? assistantSummaryForMemory : text,
+              });
+
               this.#logger.info({
                 event: "ai.chat_completed",
                 requestId: input.requestId,
@@ -364,6 +547,8 @@ export class AiChatApplicationService {
             const structured = await result.output;
 
             if (structured !== undefined) {
+              assistantSummaryForMemory = structured.content;
+
               let hydratedCard: OtakuCardContract =
                 structured.card.type === "conversation" && latestPreliminaryCard !== undefined
                   ? latestPreliminaryCard
@@ -569,6 +754,23 @@ export class AiChatApplicationService {
       }
     }
 
+    const lastUserSync = [...input.messages]
+      .reverse()
+      .find((msg) => msg.role === "user" && msg.contentText.trim().length > 0);
+
+    const lastAssistantSync = [...input.messages]
+      .reverse()
+      .find((msg) => msg.role === "assistant" && msg.contentText.trim().length > 0);
+
+    if (lastUserSync !== undefined && lastAssistantSync !== undefined) {
+      this.#enqueueMemoryExtraction({
+        walletId: input.walletId,
+        chatId: input.chatId,
+        userText: lastUserSync.contentText,
+        assistantText: lastAssistantSync.contentText,
+      });
+    }
+
     return ok({
       syncedMessages: synced.value,
       title: updatedTitle,
@@ -636,19 +838,70 @@ export class AiChatApplicationService {
       return err(AppError.validation("Invalid AI memory key format."));
     }
 
-    await this.#memoryRepository.setKey(input.walletId, trimmed, input.value, this.#clock.nowDate());
+    const serializedValue = JSON.stringify(input.value);
+
+    if (containsPotentialSecret(trimmed) || containsPotentialSecret(serializedValue)) {
+      this.#logger.warn({
+        event: "ai.put_memory_secret_blocked",
+        detail: `walletId=${input.walletId}`,
+      });
+
+      return err(AppError.validation("Private keys, seed phrases, and mnemonics cannot be stored in memory."));
+    }
+
+    const now = this.#clock.nowDate();
+    await this.#memoryRepository.setKey(input.walletId, trimmed, input.value, now);
+
+    if (this.#memoryGraph !== undefined) {
+      await recordExplicitGraphMemory({
+        memoryGraph: this.#memoryGraph,
+        embeddingGenerator: this.#embeddingGenerator,
+        walletId: input.walletId,
+        key: trimmed,
+        serializedValue,
+        occurredAt: now,
+        logger: this.#logger,
+      });
+    }
 
     return ok(await this.#memoryRepository.getAll(input.walletId));
   }
 
   async clearMemory(walletId: string, key?: string): Promise<void> {
     if (key !== undefined && key.trim().length > 0 && key.trim() !== "all") {
-      await this.#memoryRepository.deleteKey(walletId, key.trim());
+      const cleanKey = key.trim();
+      await this.#memoryRepository.deleteKey(walletId, cleanKey);
+
+      if (this.#memoryGraph !== undefined) {
+        try {
+          await this.#memoryGraph.closeSlot({
+            walletId,
+            slot: `kv/${cleanKey.toLowerCase()}`,
+            closedAt: this.#clock.nowDate(),
+          });
+        } catch (error) {
+          this.#logger.warn({
+            event: "ai.clear_memory_graph_slot_failed",
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
 
       return;
     }
 
     await this.#memoryRepository.clearAll(walletId);
+
+    if (this.#memoryGraph !== undefined) {
+      try {
+        await this.#memoryGraph.clearWalletMemory(walletId);
+      } catch (error) {
+        this.#logger.warn({
+          event: "ai.clear_memory_graph_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 
   async createVoiceSessionContext(input: {
@@ -690,13 +943,19 @@ export class AiChatApplicationService {
       chatId = created.id;
     }
 
-    const savedMemory = await this.#memoryRepository.getAll(input.walletId);
+    const [savedMemory, recalledFacts] = await Promise.all([
+      this.#memoryRepository.getAll(input.walletId),
+      this.#recallGraphFacts(input.walletId, "wallet preferences trading goals"),
+    ]);
+
     const memoryEntries = Object.entries(savedMemory);
 
     const memoryBlock =
       memoryEntries.length > 0
         ? `\nSaved User Memory:\n${JSON.stringify(savedMemory).slice(0, 1_500)}`
         : "";
+
+    const graphBlock = formatRecalledFactsBlock(recalledFacts);
 
     const instructions = [
       "You are Otaku Sensei, the live speech-to-speech Solana AI voice assistant inside the Otaku Seeker mobile wallet.",
@@ -715,6 +974,7 @@ export class AiChatApplicationService {
       "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
       "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
       memoryBlock,
+      graphBlock,
     ].join("\n");
 
     const toolKit = createOtakuVoiceToolKit({
@@ -732,6 +992,8 @@ export class AiChatApplicationService {
       transactionGateway: this.#transactionGateway,
       newsSocialGateway: this.#newsSocialGateway,
       rateLimiter: this.#rateLimiter,
+      memoryGraph: this.#memoryGraph,
+      embeddingGenerator: this.#embeddingGenerator,
       clock: this.#clock,
       logger: this.#logger,
     });

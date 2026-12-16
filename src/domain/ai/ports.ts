@@ -214,3 +214,80 @@ export interface AiLanguageModelProvider {
   resolveModel(): Promise<Result<LanguageModel, AppError>>;
   resolveTitleModel?(): Promise<Result<LanguageModel, AppError>>;
 }
+
+export interface MemoryEntityRef {
+  readonly key: string;
+  readonly name: string;
+  readonly entityType: string;
+}
+
+export interface MemoryFactDraft {
+  readonly id: string;
+  readonly slot: string;
+  readonly text: string;
+  readonly aboutKeys: readonly string[];
+  readonly validFrom: Date;
+  readonly embedding: readonly number[] | null;
+}
+
+export interface RecordMemoryEpisodeInput {
+  readonly walletId: string;
+  readonly sessionId: string;
+  readonly episodeId: string;
+  readonly kind: "message" | "tool_call" | "explicit_memory";
+  readonly occurredAt: Date;
+  readonly text: string;
+  readonly entities: readonly MemoryEntityRef[];
+  readonly facts: readonly MemoryFactDraft[];
+}
+
+export interface RecalledMemoryFact {
+  readonly id: string;
+  readonly text: string;
+  readonly slot: string;
+  readonly score: number;
+  readonly about: readonly string[];
+  readonly learnedFrom: string;
+  readonly recordedAt: string;
+  readonly replaced: readonly string[];
+}
+
+export interface AgentMemoryGraphRepository {
+  ensureSchema(): Promise<Result<true, AppError>>;
+  recordEpisodeAndFacts(input: RecordMemoryEpisodeInput): Promise<Result<number, AppError>>;
+  closeSlot(input: {
+    readonly walletId: string;
+    readonly slot: string;
+    readonly closedAt: Date;
+  }): Promise<Result<boolean, AppError>>;
+  recall(input: {
+    readonly walletId: string;
+    readonly queryVector: readonly number[] | null;
+    readonly queryText: string;
+    readonly limit: number;
+  }): Promise<Result<readonly RecalledMemoryFact[], AppError>>;
+  clearWalletMemory(walletId: string): Promise<Result<number, AppError>>;
+  pruneStaleMemories(input: {
+    readonly maxActiveFactsPerWallet: number;
+    readonly maxClosedAgeDays: number;
+    readonly now: Date;
+  }): Promise<Result<number, AppError>>;
+}
+
+export interface TextEmbeddingGenerator {
+  readonly enabled: boolean;
+  readonly dimensions: number;
+  embedText(text: string): Promise<Result<readonly number[], AppError>>;
+}
+
+export interface MemoryExtractionJob {
+  readonly walletId: string;
+  readonly chatId: string;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly occurredAtIso: string;
+}
+
+export interface MemoryExtractionQueue {
+  enqueue(job: MemoryExtractionJob): Promise<void>;
+}

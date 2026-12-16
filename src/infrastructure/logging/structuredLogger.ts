@@ -28,6 +28,8 @@ interface SerializedLogRecord {
 
 const BEARER_REDACTION_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu;
 
+const BASIC_REDACTION_PATTERN = /Basic\s+[A-Za-z0-9._~+/-]+=*/giu;
+
 const PROTOCOL_TOKEN_PATTERN = /otaku\.[A-Za-z0-9._~+/-]+=*/giu;
 
 const QUERY_SECRET_PATTERN = /([?&](?:[\w-]*api[-_]?key|token|secret)=)[^&\s]+/giu;
@@ -35,6 +37,7 @@ const QUERY_SECRET_PATTERN = /([?&](?:[\w-]*api[-_]?key|token|secret)=)[^&\s]+/g
 export function redactSensitiveText(text: string): string {
   return text
     .replaceAll(BEARER_REDACTION_PATTERN, "Bearer [REDACTED]")
+    .replaceAll(BASIC_REDACTION_PATTERN, "Basic [REDACTED]")
     .replaceAll(PROTOCOL_TOKEN_PATTERN, "otaku.[REDACTED]")
     .replaceAll(QUERY_SECRET_PATTERN, "$1[REDACTED]");
 }
