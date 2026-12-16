@@ -1,6 +1,11 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { simulateReadableStream } from "ai";
+import {
+  parseJsonEventStream,
+  readUIMessageStream,
+  simulateReadableStream,
+  uiMessageChunkSchema,
+} from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 
@@ -762,6 +767,48 @@ describe("Jupiter Studio Token Launch & Streaming Skeleton Data Parts", () => {
         expect(sseText).toContain('"type":"data-tx-proposal"');
         expect(sseText).toContain('"submitMode":"jupiter_studio"');
         expect(sseText).toContain('"status":"ready"');
+
+        // Verify 100% conformance with official AI SDK v7 parseJsonEventStream + uiMessageChunkSchema + readUIMessageStream
+        const rawBytesStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(sseText));
+            controller.close();
+          },
+        });
+
+        const observedChunkTypes: string[] = [];
+
+        const validatedChunkStream = parseJsonEventStream({
+          stream: rawBytesStream,
+          schema: uiMessageChunkSchema,
+        }).pipeThrough(
+          new TransformStream({
+            transform(parsed, controller) {
+              expect(parsed.success).toBe(true);
+
+              if (parsed.success) {
+                observedChunkTypes.push(parsed.value.type);
+                controller.enqueue(parsed.value);
+              }
+            },
+          }),
+        );
+
+        let finalAssembledPartsCount = 0;
+
+        for await (const assembledMessage of readUIMessageStream({
+          stream: validatedChunkStream,
+        })) {
+          finalAssembledPartsCount = assembledMessage.parts.length;
+        }
+
+        expect(observedChunkTypes[0]).toBe("start");
+        expect(observedChunkTypes[observedChunkTypes.length - 1]).toBe("finish");
+        expect(observedChunkTypes.indexOf("text-end")).toBeGreaterThan(-1);
+        expect(observedChunkTypes.indexOf("text-end")).toBeLessThan(
+          observedChunkTypes.lastIndexOf("finish"),
+        );
+        expect(finalAssembledPartsCount).toBeGreaterThan(0);
       }
     } finally {
       await mockUpstream.stop(true);

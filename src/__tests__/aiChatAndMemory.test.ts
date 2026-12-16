@@ -925,7 +925,11 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
 
       const streamTextBody = await streamRes.text();
 
-      expect(streamTextBody).toContain("SOL is looking strong today");
+      const reassembledDelta = [...streamTextBody.matchAll(/"delta":"((?:\\.|[^"\\])*)"/gu)]
+        .map((m) => JSON.parse(`"${m[1] ?? ""}"`))
+        .join("");
+
+      expect(reassembledDelta).toContain("SOL is looking strong today");
       expect(streamTextBody).toContain('"type":"data-otaku-card"');
       expect(streamTextBody).toContain('"type":"conversation"');
       expect(streamTextBody).toContain('"type":"finish"');

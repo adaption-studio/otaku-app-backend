@@ -3,6 +3,7 @@ import {
   createUIMessageStreamResponse,
   generateText,
   Output,
+  smoothStream,
   stepCountIs,
   streamText,
   type ModelMessage,
@@ -470,6 +471,8 @@ export class AiChatApplicationService {
     try {
       const stream = createUIMessageStream<OtakuUIMessage>({
         execute: async ({ writer }) => {
+          writer.write({ type: "start" });
+
           const fetchedTokensByMint = new Map<string, TokenInfoContract>();
 
           const preliminaryCardState: PreliminaryCardSlot = {
@@ -545,6 +548,10 @@ export class AiChatApplicationService {
             messages: modelMessages,
             tools,
             stopWhen: stepCountIs(this.#maxSteps),
+            experimental_transform: smoothStream({
+              delayInMs: 10,
+              chunking: "word",
+            }),
             output: Output.object({
               name: "OtakuAgentResponse",
               description:
@@ -576,7 +583,12 @@ export class AiChatApplicationService {
             },
           });
 
-          writer.merge(result.toUIMessageStream({ sendFinish: false }));
+          for await (const chunk of result.toUIMessageStream<OtakuUIMessage>({
+            sendStart: false,
+            sendFinish: false,
+          })) {
+            writer.write(chunk);
+          }
 
           try {
             const structured = await result.output;

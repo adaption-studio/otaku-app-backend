@@ -727,7 +727,11 @@ describe("RelateDB Bi-Temporal Graph + Vector Memory", () => {
     if (streamRes.ok) {
       const bodyText = await streamRes.value.text();
 
-      expect(bodyText).toContain("Using your 20 bps preference.");
+      const reassembledDelta = [...bodyText.matchAll(/"delta":"((?:\\.|[^"\\])*)"/gu)]
+        .map((m) => JSON.parse(`"${m[1] ?? ""}"`))
+        .join("");
+
+      expect(reassembledDelta).toContain("Using your 20 bps preference.");
     }
 
     expect(capturedSystemPrompts[0]).toContain("Recalled Long-Term User Context (RelateDB):");
