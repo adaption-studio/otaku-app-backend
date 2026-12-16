@@ -278,14 +278,76 @@ export const tokenLaunchCardSchema = z.object({
   name: z.string().describe("Proposed token name"),
   ticker: z.string().describe("Proposed token ticker symbol"),
   description: z.string().describe("Short token pitch or description"),
-  platform: z.enum(["pump", "bags", "bonk"]).describe("Target Solana launchpad"),
+  platform: z
+    .enum(["jupiter_studio", "pump", "bags", "bonk"])
+    .describe("Target Solana launchpad (prefer 'jupiter_studio')"),
+  preset: z
+    .enum(["meme", "indie", "custom"])
+    .nullable()
+    .describe("Jupiter Studio bonding curve preset ('meme', 'indie', 'custom'), or null"),
+  mintAddress: z
+    .string()
+    .nullable()
+    .describe("Generated Jupiter Studio mint address once prepared, or null"),
+  initialMarketCapUsd: z
+    .number()
+    .nullable()
+    .describe("Bonding curve starting market cap in USD/quote units, or null"),
+  migrationMarketCapUsd: z
+    .number()
+    .nullable()
+    .describe("Bonding curve graduation market cap in USD/quote units, or null"),
+  antiSniping: z
+    .boolean()
+    .nullable()
+    .describe("Whether Jupiter Studio anti-sniping protection is enabled, or null"),
+  feeBps: z
+    .number()
+    .nullable()
+    .describe("Creator fee tier in basis points (100 or 200), or null"),
+  isLpLocked: z
+    .boolean()
+    .nullable()
+    .describe("Whether graduated LP tokens are locked, or null"),
+  studioUrl: z
+    .string()
+    .nullable()
+    .describe("Direct HTTPS URL on jup.ag/studio once mint is generated, or null"),
   imageUrl: z.string().nullable().describe("Token artwork HTTPS URL, or null"),
   initialBuySol: z.number().nullable().describe("Optional initial dev buy in SOL, or null"),
   websiteUrl: z.string().nullable().describe("Project website HTTPS URL, or null"),
   twitterUrl: z.string().nullable().describe("Project X/Twitter HTTPS URL, or null"),
   telegramUrl: z.string().nullable().describe("Project Telegram HTTPS URL, or null"),
-  status: z.enum(["preview", "ready"]).describe("Preview preparation status"),
+  status: z.enum(["preview", "ready"]).describe("Preview or unsigned transaction readiness status"),
 });
+
+export const cardLoadingSchema = z.object({
+  cardType: z.enum([
+    "token_overview",
+    "token_list",
+    "token_comparison",
+    "portfolio_snapshot",
+    "wallet_preview",
+    "wallet_tx_history",
+    "nft_collection",
+    "nft_item",
+    "swap_preview",
+    "prediction_market",
+    "perp_market",
+    "transaction_receipt",
+    "pnl_overview",
+    "token_launch",
+    "social_feed",
+    "tweet",
+    "limit_order",
+    "dca_schedule",
+  ]),
+  toolName: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  status: z.enum(["loading", "ready", "error"]),
+});
+
+export type CardLoadingContract = z.infer<typeof cardLoadingSchema>;
 
 export const socialFeedItemSchema = z.object({
   id: z.string().describe("Unique item identifier"),
@@ -456,7 +518,14 @@ export const incomingChatPartSchema = z.discriminatedUnion("type", [
 
 export const assistantTxProposalSchema = z.object({
   id: z.string().trim().min(1).max(128),
-  kind: z.enum(["swap", "transfer", "perp_order", "predict_order", "transaction"]),
+  kind: z.enum([
+    "swap",
+    "transfer",
+    "perp_order",
+    "predict_order",
+    "token_launch",
+    "transaction",
+  ]),
   transactionBase64: z
     .string()
     .trim()
@@ -464,6 +533,13 @@ export const assistantTxProposalSchema = z.object({
     .max(16_384)
     .regex(/^[A-Za-z0-9+/]+={0,2}$/u),
   advisoryTitle: z.string().trim().max(120).optional(),
+  submitMode: z.enum(["rpc", "jupiter_studio"]).optional(),
+  studioMeta: z
+    .object({
+      mint: z.string().trim().min(32).max(44),
+      content: z.string().trim().max(500).optional(),
+    })
+    .optional(),
 });
 
 export type AssistantTxProposal = z.infer<typeof assistantTxProposalSchema>;

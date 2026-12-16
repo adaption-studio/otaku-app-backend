@@ -753,6 +753,11 @@ export class VoiceAgentHub {
             type: "tool.start",
             name: toolName,
           });
+          sendClientEvent(session.clientWs, {
+            type: "card.loading",
+            toolName,
+            status: "loading",
+          });
           void this.#executeSharedVoiceTool(session, callId, toolName, event.arguments ?? "{}");
         }
 
@@ -814,24 +819,15 @@ export class VoiceAgentHub {
     session.pendingCallIds.delete(callId);
 
     if (outcome.txProposal !== undefined) {
-      const proposal =
-        outcome.txProposal.advisoryTitle !== undefined
-          ? {
-              id: outcome.txProposal.id,
-              kind: outcome.txProposal.kind,
-              transactionBase64: outcome.txProposal.transactionBase64,
-              advisoryTitle: outcome.txProposal.advisoryTitle,
-            }
-          : {
-              id: outcome.txProposal.id,
-              kind: outcome.txProposal.kind,
-              transactionBase64: outcome.txProposal.transactionBase64,
-            };
+      const sanitizedJson: JsonValue = JSON.parse(JSON.stringify(outcome.txProposal));
+      const parsedProposal = jsonValueSchema.safeParse(sanitizedJson);
 
-      sendClientEvent(session.clientWs, {
-        type: "tx.proposal",
-        proposal,
-      });
+      if (parsedProposal.success) {
+        sendClientEvent(session.clientWs, {
+          type: "tx.proposal",
+          proposal: parsedProposal.data,
+        });
+      }
     }
 
     sendClientEvent(session.clientWs, {

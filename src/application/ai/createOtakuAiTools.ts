@@ -11,6 +11,7 @@ import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type {
   AgentMemoryGraphRepository,
   AiMemoryRepository,
@@ -24,15 +25,17 @@ import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
 import {
   assistantTxProposalSchema,
   type AssistantTxProposal,
+  type CardLoadingContract,
   type OtakuCardContract,
   type TokenInfoContract,
+  type TokenLaunchCardContract,
 } from "@/domain/ai/schemas.ts";
 import type { MarketDiscoverTab } from "@/domain/market/ports.ts";
 import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
 import { parseDecimalToBaseUnits } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { decodeSolanaPublicKey } from "@/security/base58.ts";
-import { jsonValueSchema } from "@/shared/json.ts";
+import { jsonValueSchema, type JsonValue } from "@/shared/json.ts";
 
 export interface OtakuAiToolDependencies {
   readonly walletId: string;
@@ -42,6 +45,7 @@ export interface OtakuAiToolDependencies {
   readonly marketService: MarketDiscoveryApplicationService;
   readonly tokenIntelligence: TokenIntelligenceGateway;
   readonly swapService?: SwapApplicationService | undefined;
+  readonly studioService?: StudioApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
@@ -51,6 +55,7 @@ export interface OtakuAiToolDependencies {
   readonly rateLimiter?: RateLimiter | undefined;
   readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
   readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
+  readonly onCardLoading?: ((loading: CardLoadingContract) => void) | undefined;
   readonly onTransactionProposal?: ((proposal: AssistantTxProposal) => void) | undefined;
   readonly onTokenDetailsFetched?: ((token: TokenInfoContract) => void) | undefined;
   readonly onPreliminaryCard?: ((card: OtakuCardContract) => void) | undefined;
@@ -230,12 +235,123 @@ async function enforcePrepareQuota(deps: OtakuAiToolDependencies): Promise<strin
   return undefined;
 }
 
+const STUDIO_SOL_MINT = "So11111111111111111111111111111111111111112";
+
+const STUDIO_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+const ALLOCATION_PALETTE: readonly string[] = [
+  "#27C840",
+  "#3B82F6",
+  "#F59E0B",
+  "#A855F7",
+  "#EC4899",
+];
+
+function safeOptionalHttpsUrl(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+
+  const trimmed = raw.trim();
+
+  if (!trimmed.startsWith("https://")) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+const predictionListEnvelopeSchema = z.object({
+  data: z
+    .array(
+      z.object({
+        eventId: z.string().optional(),
+        id: z.string().optional(),
+        title: z.string().optional(),
+        metadata: z
+          .object({
+            title: z.string().optional(),
+            imageUrl: z.string().nullable().optional(),
+          })
+          .optional(),
+        imageUrl: z.string().nullable().optional(),
+        category: z.string().optional(),
+        volumeUsd: z.union([z.number(), z.string()]).optional(),
+        isLive: z.boolean().optional(),
+        markets: z
+          .array(
+            z.object({
+              marketId: z.string().optional(),
+              id: z.string().optional(),
+              title: z.string().optional(),
+              metadata: z.object({ title: z.string().optional() }).optional(),
+              pricing: z
+                .object({
+                  buyYesPriceUsd: z.number().optional(),
+                  buyNoPriceUsd: z.number().optional(),
+                })
+                .optional(),
+            }),
+          )
+          .optional(),
+      }),
+    )
+    .optional(),
+});
+
+const perpMarketRowSchema = z.object({
+  symbol: z.string(),
+  baseSymbol: z.string().optional(),
+  markPriceUsd: z.number().optional(),
+  markPrice: z.number().optional(),
+  change24hPct: z.number().nullable().optional(),
+  fundingRatePct: z.number().nullable().optional(),
+  openInterestUsd: z.number().nullable().optional(),
+  maxLeverage: z.number().nullable().optional(),
+});
+
+const perpMarketsEnvelopeSchema = z.object({
+  markets: z.union([
+    z.array(perpMarketRowSchema),
+    z.object({ markets: z.array(perpMarketRowSchema) }),
+    z.object({ data: z.array(perpMarketRowSchema) }),
+  ]),
+});
+
+function extractPerpMarketRows(overviewValue: JsonValue) {
+  const parsed = perpMarketsEnvelopeSchema.safeParse(overviewValue);
+
+  if (!parsed.success) {
+    return [];
+  }
+
+  const inner = parsed.data.markets;
+
+  if (Array.isArray(inner)) {
+    return inner;
+  }
+
+  if ("markets" in inner) {
+    return inner.markets;
+  }
+
+  return inner.data;
+}
+
 function finalizeAndEmitProposal(
   deps: OtakuAiToolDependencies,
   input: {
     readonly kind: AssistantTxProposal["kind"];
     readonly transactionBase64: string;
     readonly advisoryTitle: string;
+    readonly submitMode?: "rpc" | "jupiter_studio" | undefined;
+    readonly studioMeta?: { readonly mint: string; readonly content?: string | undefined } | undefined;
   },
 ): { readonly ok: true; readonly proposal: AssistantTxProposal } | { readonly ok: false; readonly error: string } {
   const cleanTitle = input.advisoryTitle.trim().slice(0, 120);
@@ -245,6 +361,8 @@ function finalizeAndEmitProposal(
     kind: input.kind,
     transactionBase64: input.transactionBase64,
     advisoryTitle: cleanTitle.length > 0 ? cleanTitle : undefined,
+    submitMode: input.submitMode,
+    studioMeta: input.studioMeta,
   });
 
   if (!parsed.success) {
@@ -277,6 +395,7 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
     chatRepository: deps.chatRepository,
     transactionGateway: deps.transactionGateway,
     newsSocialGateway: deps.newsSocialGateway,
+    onCardLoading: deps.onCardLoading,
     onPreliminaryCard: deps.onPreliminaryCard,
   });
 
@@ -431,6 +550,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
       readonly sortBy?: MarketSortBy | undefined;
     }) => {
       try {
+        deps.onCardLoading?.({
+          cardType: "token_list",
+          toolName: "getMarketData",
+          label: "Fetching live Solana market data…",
+          status: "loading",
+        });
+
         const tab = mapCategoryToMarketTab(category);
 
         const effectiveSortBy: MarketSortBy =
@@ -551,6 +677,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         };
       }
 
+      deps.onCardLoading?.({
+        cardType: "token_overview",
+        toolName: "getTokenDetails",
+        label: "Fetching token metrics, chart & audit…",
+        status: "loading",
+      });
+
       const result = await deps.tokenIntelligence.fetchTokenDetails(cleanMint);
 
       if (!result.ok) {
@@ -635,6 +768,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         minChange24hPct !== null ||
         sortBy !== "relevance";
 
+      deps.onCardLoading?.({
+        cardType: "token_list",
+        toolName: "searchTokens",
+        label: `Searching Solana tokens for '${query.trim()}'…`,
+        status: "loading",
+      });
+
       const result = await deps.tokenIntelligence.searchTokens(
         query.trim(),
         hasFilters ? Math.max(limit, 20) : limit,
@@ -669,6 +809,25 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
           ...token,
         }));
 
+      if (rankedTokens.length > 0 && deps.onPreliminaryCard !== undefined) {
+        deps.onPreliminaryCard({
+          type: "token_list",
+          title: `Search: ${query.trim()}`,
+          category: "search",
+          tokens: rankedTokens.slice(0, 6).map((token) => ({
+            name: token.name,
+            ticker: token.symbol,
+            mintAddress: token.address,
+            logoUrl: safeOptionalHttpsUrl(token.iconUrl),
+            priceUsd: token.price,
+            priceChange24h: token.priceChange,
+            marketCapUsd: token.marketCap,
+            volume24hUsd: token.volume,
+            isVerified: null,
+          })),
+        });
+      }
+
       return {
         ok: true,
         sortBy,
@@ -683,6 +842,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
       if (!decodeSolanaPublicKey(cleanMint).ok) {
         return { ok: false, error: "Invalid Solana token mint address." };
       }
+
+      deps.onCardLoading?.({
+        cardType: "token_overview",
+        toolName: "checkTokenSafety",
+        label: "Auditing on-chain token safety…",
+        status: "loading",
+      });
 
       const result = await deps.tokenIntelligence.checkTokenSafety(cleanMint);
 
@@ -700,6 +866,15 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: "Invalid Solana wallet address." };
       }
 
+      const isOwnWallet = target === deps.publicKey;
+
+      deps.onCardLoading?.({
+        cardType: isOwnWallet ? "portfolio_snapshot" : "wallet_preview",
+        toolName: "analyzeWallet",
+        label: isOwnWallet ? "Inspecting your portfolio…" : "Inspecting wallet balances…",
+        status: "loading",
+      });
+
       const portfolio = await deps.portfolioService.getUnifiedPortfolio({
         walletId: deps.walletId,
         publicKey: target,
@@ -708,6 +883,48 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       if (!portfolio.ok) {
         return { ok: false, error: portfolio.error.message };
+      }
+
+      if (deps.onPreliminaryCard !== undefined) {
+        if (isOwnWallet) {
+          const totalUsd = Math.max(0.0001, portfolio.value.totalBalance);
+
+          deps.onPreliminaryCard({
+            type: "portfolio_snapshot",
+            totalValueUsd: portfolio.value.totalBalance,
+            change24hPct: portfolio.value.totalChange.percentage,
+            allocations: portfolio.value.items.slice(0, 5).map((item, idx) => ({
+              symbol: item.symbol,
+              mintAddress: item.mintAddress,
+              percentage: Math.min(100, Math.max(0, (item.numericValue / totalUsd) * 100)),
+              valueUsd: item.numericValue,
+              color: ALLOCATION_PALETTE[idx % ALLOCATION_PALETTE.length] ?? "#3B82F6",
+            })),
+            topMovers: portfolio.value.items.slice(0, 4).map((item) => ({
+              symbol: item.symbol,
+              mintAddress: item.mintAddress,
+              change24hPct: item.change,
+            })),
+          });
+        } else {
+          const nativeSolItem = portfolio.value.items.find((item) => item.symbol === "SOL");
+
+          deps.onPreliminaryCard({
+            type: "wallet_preview",
+            address: target,
+            domainName: null,
+            totalValueUsd: portfolio.value.totalBalance,
+            solBalance: nativeSolItem !== undefined ? nativeSolItem.balance : 0,
+            holdings: portfolio.value.items.slice(0, 8).map((item) => ({
+              symbol: item.symbol,
+              mintAddress: item.mintAddress,
+              logoUrl: safeOptionalHttpsUrl(item.icon),
+              amount: item.amount,
+              valueUsd: item.numericValue,
+            })),
+            recentActivity: [],
+          });
+        }
       }
 
       return {
@@ -735,6 +952,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: "Invalid Solana wallet address." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "wallet_tx_history",
+        toolName: "getWalletTransactionHistory",
+        label: "Loading recent on-chain activity…",
+        status: "loading",
+      });
+
       const result = await deps.portfolioService.getTransactionHistory({
         publicKey: target,
         limit,
@@ -742,6 +966,29 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       if (!result.ok) {
         return { ok: false, error: result.error.message };
+      }
+
+      if (deps.onPreliminaryCard !== undefined) {
+        deps.onPreliminaryCard({
+          type: "wallet_tx_history",
+          walletAddress: target,
+          transactions: result.value.items.slice(0, 10).map((item) => {
+            const firstOut = item.tokenTransfers.find((t) => t.direction === "out");
+            const firstIn = item.tokenTransfers.find((t) => t.direction === "in");
+
+            return {
+              signature: item.signature,
+              txType: item.type,
+              description: item.description ?? item.type,
+              timestamp: item.timestamp,
+              inputSymbol: firstOut?.symbol ?? null,
+              inputAmount: firstOut !== undefined ? String(Number(firstOut.amount.toFixed(6))) : null,
+              outputSymbol: firstIn?.symbol ?? null,
+              outputAmount: firstIn !== undefined ? String(Number(firstIn.amount.toFixed(6))) : null,
+              status: "confirmed",
+            };
+          }),
+        });
       }
 
       return {
@@ -763,10 +1010,34 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
     },
 
     getNftCollection: async ({ collectionId }: { readonly collectionId: string }) => {
+      deps.onCardLoading?.({
+        cardType: "nft_collection",
+        toolName: "getNftCollection",
+        label: "Fetching NFT collection stats…",
+        status: "loading",
+      });
+
       const result = await deps.portfolioService.getNftCollectionStats(collectionId.trim());
 
       if (!result.ok) {
         return { ok: false, error: result.error.message };
+      }
+
+      if (deps.onPreliminaryCard !== undefined) {
+        const col = result.value;
+
+        deps.onPreliminaryCard({
+          type: "nft_collection",
+          name: col.name,
+          collectionSlug: col.coingeckoId || null,
+          bannerUrl: safeOptionalHttpsUrl(col.bannerImageUrl),
+          iconUrl: safeOptionalHttpsUrl(col.smallImageUrl),
+          floorPriceSol: col.floorPriceNative,
+          floorPriceUsd: col.floorPriceUsd,
+          floorChange24hPct: col.floorChange24hPct,
+          volume24hUsd: col.volume24hUsd,
+          totalSupply: null,
+        });
       }
 
       return { ok: true, collection: result.value };
@@ -787,6 +1058,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: "Swap quoting is currently unavailable." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "swap_preview",
+        toolName: "quoteSwap",
+        label: "Fetching live Jupiter swap quote…",
+        status: "loading",
+      });
+
       const result = await deps.swapService.getQuote({
         inputMint: inputMint.trim(),
         outputMint: outputMint.trim(),
@@ -796,6 +1074,37 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       if (!result.ok) {
         return { ok: false, error: result.error.message };
+      }
+
+      if (deps.onPreliminaryCard !== undefined) {
+        const q = result.value;
+
+        deps.onPreliminaryCard({
+          type: "swap_preview",
+          inputMint: q.inputMint,
+          inputSymbol:
+            q.inputMint === STUDIO_SOL_MINT
+              ? "SOL"
+              : q.inputMint === STUDIO_USDC_MINT
+                ? "USDC"
+                : q.inputMint.slice(0, 4),
+          inputLogoUrl: null,
+          inputAmount: String(q.inAmount),
+          outputMint: q.outputMint,
+          outputSymbol:
+            q.outputMint === STUDIO_SOL_MINT
+              ? "SOL"
+              : q.outputMint === STUDIO_USDC_MINT
+                ? "USDC"
+                : q.outputMint.slice(0, 4),
+          outputLogoUrl: null,
+          estimatedOutputAmount: String(q.outAmount),
+          rateLabel: q.quoteResponse.router ?? "Jupiter Swap v2",
+          slippageBps: q.slippageBps,
+          priceImpactPct: q.priceImpactPct,
+          networkFeeLabel: "On-device Biometric Approval",
+          routeLabel: q.quoteResponse.router ?? "Jupiter Swap v2",
+        });
       }
 
       return { ok: true, quote: result.value };
@@ -814,6 +1123,13 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: "Prediction markets are currently unavailable." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "prediction_market",
+        toolName: "searchPredictionMarkets",
+        label: "Checking live prediction market odds…",
+        status: "loading",
+      });
+
       const result = await deps.predictionService.listMarkets({
         query: query?.trim() || undefined,
         category: category?.trim() || undefined,
@@ -825,6 +1141,38 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: result.error.message };
       }
 
+      if (deps.onPreliminaryCard !== undefined) {
+        const parsedEnv = predictionListEnvelopeSchema.safeParse(result.value);
+        const firstEvent = parsedEnv.success ? parsedEnv.data.data?.[0] : undefined;
+
+        if (firstEvent !== undefined) {
+          const outcomes = (firstEvent.markets ?? []).slice(0, 4).map((m, idx) => {
+            const yesPrice = m.pricing?.buyYesPriceUsd ?? 0.5;
+            const noPrice = m.pricing?.buyNoPriceUsd ?? Math.max(0, 1 - yesPrice);
+
+            return {
+              marketId: m.marketId ?? m.id ?? `outcome_${idx}`,
+              name: m.metadata?.title ?? m.title ?? `Outcome ${idx + 1}`,
+              probabilityPct: Math.round(yesPrice * 100),
+              yesCents: Math.round(yesPrice * 100),
+              noCents: Math.round(noPrice * 100),
+            };
+          });
+
+          deps.onPreliminaryCard({
+            type: "prediction_market",
+            eventId: firstEvent.eventId ?? firstEvent.id ?? "prediction",
+            title: firstEvent.metadata?.title ?? firstEvent.title ?? "Prediction Market",
+            imageUrl: safeOptionalHttpsUrl(firstEvent.metadata?.imageUrl ?? firstEvent.imageUrl),
+            category: firstEvent.category ?? category ?? "crypto",
+            volumeUsd:
+              firstEvent.volumeUsd !== undefined ? `$${String(firstEvent.volumeUsd)}` : "$0",
+            isLive: firstEvent.isLive ?? true,
+            outcomes,
+          });
+        }
+      }
+
       return { ok: true, markets: result.value };
     },
 
@@ -833,11 +1181,38 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         return { ok: false, error: "Perpetual markets are currently unavailable." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "perp_market",
+        toolName: "getPerpMarkets",
+        label: "Fetching Phoenix perp markets…",
+        status: "loading",
+      });
+
       const cleanSymbol = symbol?.trim().toUpperCase();
 
       if (cleanSymbol !== undefined && cleanSymbol.length > 0) {
         const bookResult = await deps.perpsService.getOrderbook(cleanSymbol);
         const overviewResult = await deps.perpsService.listMarketsOverview();
+
+        if (overviewResult.ok && deps.onPreliminaryCard !== undefined) {
+          const rows = extractPerpMarketRows(overviewResult.value);
+
+          const matched = rows.find((m) => m.symbol.toUpperCase() === cleanSymbol) ?? rows[0];
+
+          if (matched !== undefined) {
+            deps.onPreliminaryCard({
+              type: "perp_market",
+              marketSymbol: matched.symbol,
+              baseSymbol: matched.baseSymbol ?? matched.symbol.split("-")[0] ?? matched.symbol,
+              logoUrl: null,
+              markPriceUsd: matched.markPriceUsd ?? matched.markPrice ?? 0,
+              change24hPct: matched.change24hPct ?? null,
+              fundingRatePct: matched.fundingRatePct ?? null,
+              openInterestUsd: matched.openInterestUsd ?? null,
+              maxLeverage: matched.maxLeverage ?? null,
+            });
+          }
+        }
 
         return {
           ok: overviewResult.ok,
@@ -852,6 +1227,25 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
 
       if (!overviewResult.ok) {
         return { ok: false, error: overviewResult.error.message };
+      }
+
+      if (deps.onPreliminaryCard !== undefined) {
+        const rows = extractPerpMarketRows(overviewResult.value);
+        const firstPerp = rows[0];
+
+        if (firstPerp !== undefined) {
+          deps.onPreliminaryCard({
+            type: "perp_market",
+            marketSymbol: firstPerp.symbol,
+            baseSymbol: firstPerp.baseSymbol ?? firstPerp.symbol.split("-")[0] ?? firstPerp.symbol,
+            logoUrl: null,
+            markPriceUsd: firstPerp.markPriceUsd ?? firstPerp.markPrice ?? 0,
+            change24hPct: firstPerp.change24hPct ?? null,
+            fundingRatePct: firstPerp.fundingRatePct ?? null,
+            openInterestUsd: firstPerp.openInterestUsd ?? null,
+            maxLeverage: firstPerp.maxLeverage ?? null,
+          });
+        }
       }
 
       return { ok: true, overview: overviewResult.value };
@@ -1148,6 +1542,131 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         size: size.trim(),
       };
     },
+
+    prepareTokenLaunch: async ({
+      name,
+      ticker,
+      description,
+      preset = "meme",
+      quoteToken = "USDC",
+      initialMarketCapUsd = null,
+      migrationMarketCapUsd = null,
+      antiSniping = null,
+      feeBps = 100,
+      websiteUrl = null,
+      twitterUrl = null,
+      telegramUrl = null,
+    }: {
+      readonly name: string;
+      readonly ticker: string;
+      readonly description: string;
+      readonly preset?: "meme" | "indie" | "custom" | undefined;
+      readonly quoteToken?: "USDC" | "SOL" | undefined;
+      readonly initialMarketCapUsd?: number | null | undefined;
+      readonly migrationMarketCapUsd?: number | null | undefined;
+      readonly antiSniping?: boolean | null | undefined;
+      readonly feeBps?: 100 | 200 | undefined;
+      readonly websiteUrl?: string | null | undefined;
+      readonly twitterUrl?: string | null | undefined;
+      readonly telegramUrl?: string | null | undefined;
+    }) => {
+      if (deps.studioService === undefined) {
+        return { ok: false, error: "Jupiter Studio token launch is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const cleanName = name.trim().slice(0, 48);
+      const cleanTicker = ticker.trim().replace(/^\$+/u, "").toUpperCase().slice(0, 12);
+      const cleanDesc = description.trim().slice(0, 280);
+
+      if (cleanName.length === 0 || cleanTicker.length === 0 || cleanDesc.length === 0) {
+        return { ok: false, error: "Token name, ticker, and description are required." };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "token_launch",
+        toolName: "prepareTokenLaunch",
+        label: `Preparing $${cleanTicker} on Jupiter Studio…`,
+        status: "loading",
+      });
+
+      const prepared = await deps.studioService.prepareTokenLaunch({
+        creatorPublicKey: deps.publicKey,
+        tokenName: cleanName,
+        tokenSymbol: cleanTicker,
+        description: cleanDesc,
+        preset,
+        quoteMint: quoteToken === "SOL" ? STUDIO_SOL_MINT : STUDIO_USDC_MINT,
+        initialMarketCap: initialMarketCapUsd ?? undefined,
+        migrationMarketCap: migrationMarketCapUsd ?? undefined,
+        antiSniping: antiSniping ?? undefined,
+        feeBps,
+        websiteUrl: safeOptionalHttpsUrl(websiteUrl) ?? undefined,
+        twitterUrl: safeOptionalHttpsUrl(twitterUrl) ?? undefined,
+        telegramUrl: safeOptionalHttpsUrl(telegramUrl) ?? undefined,
+      });
+
+      if (!prepared.ok) {
+        return { ok: false, error: prepared.error.message };
+      }
+
+      const launch = prepared.value;
+
+      const card: TokenLaunchCardContract = {
+        type: "token_launch",
+        name: cleanName,
+        ticker: cleanTicker,
+        description: cleanDesc,
+        platform: "jupiter_studio",
+        preset: launch.preset,
+        mintAddress: launch.mint,
+        initialMarketCapUsd: launch.initialMarketCap,
+        migrationMarketCapUsd: launch.migrationMarketCap,
+        antiSniping: launch.antiSniping,
+        feeBps: launch.feeBps,
+        isLpLocked: launch.isLpLocked,
+        studioUrl: launch.studioUrl,
+        imageUrl: safeOptionalHttpsUrl(launch.imageUrl),
+        initialBuySol: null,
+        websiteUrl: safeOptionalHttpsUrl(websiteUrl),
+        twitterUrl: safeOptionalHttpsUrl(twitterUrl),
+        telegramUrl: safeOptionalHttpsUrl(telegramUrl),
+        status: "ready",
+      };
+
+      deps.onPreliminaryCard?.(card);
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "token_launch",
+        transactionBase64: launch.transactionBase64,
+        advisoryTitle: `Launch ${cleanName} ($${cleanTicker}) on Jupiter Studio`,
+        submitMode: "jupiter_studio",
+        studioMeta: {
+          mint: launch.mint,
+          content: cleanDesc,
+        },
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        mint: launch.mint,
+        studioUrl: launch.studioUrl,
+        preset: launch.preset,
+        card,
+      };
+    },
   };
 }
 
@@ -1429,6 +1948,29 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
       execute: executors.preparePerpOrder,
     }),
 
+    prepareTokenLaunch: tool({
+      description:
+        "Prepare an unsigned non-custodial Jupiter Studio Dynamic Bonding Curve token launch transaction and upload token metadata for on-device Biometric/PIN approval. Use whenever the user asks to launch, create, or deploy a token on Solana.",
+      strict: true,
+      inputSchema: z.object({
+        name: z.string().min(1).max(48).describe("Token display name."),
+        ticker: z.string().min(1).max(12).describe("Token ticker symbol without leading $."),
+        description: z.string().min(1).max(280).describe("Token description or utility."),
+        preset: z
+          .enum(["meme", "indie", "custom"])
+          .describe("Bonding curve preset: 'meme' (16k->69k USDC), 'indie' (32k->240k USDC, vested), or 'custom'."),
+        quoteToken: z.enum(["USDC", "SOL"]).describe("Bonding curve quote currency ('USDC' recommended)."),
+        initialMarketCapUsd: z.number().min(1000).max(1_000_000).nullable().describe("Starting market cap for 'custom' preset, or null."),
+        migrationMarketCapUsd: z.number().min(5000).max(10_000_000).nullable().describe("Graduation market cap for 'custom' preset, or null."),
+        antiSniping: z.boolean().nullable().describe("Enable anti-sniping fee curve, or null for preset default."),
+        feeBps: z.union([z.literal(100), z.literal(200)]).describe("Creator swap fee in basis points (100 = 1%, 200 = 2%)."),
+        websiteUrl: z.string().nullable().describe("Optional HTTPS website URL, or null."),
+        twitterUrl: z.string().nullable().describe("Optional HTTPS X/Twitter URL, or null."),
+        telegramUrl: z.string().nullable().describe("Optional HTTPS Telegram URL, or null."),
+      }),
+      execute: executors.prepareTokenLaunch,
+    }),
+
     getTransactionDetails: tool({
       description:
         "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC, returning a transaction_receipt card.",
@@ -1517,13 +2059,13 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     previewTokenLaunch: tool({
       description:
-        "Prepare a non-custodial Solana token launch preview card (Pump.fun, Bags.fm, or LetsBonk) with metadata and launch settings without deploying or signing.",
+        "Prepare a non-custodial Solana token launch preview card (prefer 'jupiter_studio') with metadata and curve settings without creating a transaction yet.",
       strict: true,
       inputSchema: z.object({
         name: z.string().min(1).max(48).describe("Token display name."),
         ticker: z.string().min(1).max(12).describe("Token ticker symbol."),
         description: z.string().min(1).max(280).describe("Project description."),
-        platform: z.enum(["pump", "bags", "bonk"]).describe("Launchpad venue."),
+        platform: z.enum(["jupiter_studio", "pump", "bags", "bonk"]).describe("Launchpad venue ('jupiter_studio' default)."),
         imageUrl: z.string().nullable().describe("Optional HTTPS artwork URL, or null."),
         initialBuySol: z.number().min(0).max(1000).nullable().describe("Optional initial SOL buy amount, or null."),
         websiteUrl: z.string().nullable().describe("Optional HTTPS website URL, or null."),

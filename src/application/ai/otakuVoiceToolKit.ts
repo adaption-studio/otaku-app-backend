@@ -147,6 +147,25 @@ const preparePerpOrderArgsSchema = z.object({
   maxSlippageBps: z.coerce.number().int().min(1).max(5000).nullable().default(null),
 });
 
+const prepareTokenLaunchArgsSchema = z.object({
+  name: z.string().min(1).max(48),
+  ticker: z.string().min(1).max(12),
+  description: z.string().min(1).max(280),
+  preset: z.enum(["meme", "indie", "custom"]).default("meme"),
+  quoteToken: z.enum(["USDC", "SOL"]).default("USDC"),
+  initialMarketCapUsd: z.coerce.number().min(1000).max(1_000_000).nullable().default(null),
+  migrationMarketCapUsd: z.coerce.number().min(5000).max(10_000_000).nullable().default(null),
+  antiSniping: z.boolean().nullable().default(null),
+  feeBps: z
+    .coerce
+    .number()
+    .refine((val): val is 100 | 200 => val === 100 || val === 200, "feeBps must be 100 or 200")
+    .default(100),
+  websiteUrl: z.string().nullable().default(null),
+  twitterUrl: z.string().nullable().default(null),
+  telegramUrl: z.string().nullable().default(null),
+});
+
 const getTransactionDetailsArgsSchema = z.object({
   signature: z.string().min(64).max(96),
 });
@@ -192,7 +211,7 @@ const previewTokenLaunchArgsSchema = z.object({
   name: z.string().min(1).max(48),
   ticker: z.string().min(1).max(12),
   description: z.string().min(1).max(280),
-  platform: z.enum(["pump", "bags", "bonk"]),
+  platform: z.enum(["jupiter_studio", "pump", "bags", "bonk"]).default("jupiter_studio"),
   imageUrl: z.string().nullable().default(null),
   initialBuySol: z.coerce.number().min(0).max(1000).nullable().default(null),
   websiteUrl: z.string().nullable().default(null),
@@ -486,6 +505,30 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   },
   {
     type: "function",
+    name: "prepareTokenLaunch",
+    description:
+      "Prepare an unsigned non-custodial Jupiter Studio bonding curve token launch transaction and upload token metadata for on-device Biometric review & signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        ticker: { type: "string" },
+        description: { type: "string" },
+        preset: { type: "string", enum: ["meme", "indie", "custom"] },
+        quoteToken: { type: "string", enum: ["USDC", "SOL"] },
+        initialMarketCapUsd: { type: ["number", "null"] },
+        migrationMarketCapUsd: { type: ["number", "null"] },
+        antiSniping: { type: ["boolean", "null"] },
+        feeBps: { type: "integer", enum: [100, 200] },
+        websiteUrl: { type: ["string", "null"] },
+        twitterUrl: { type: ["string", "null"] },
+        telegramUrl: { type: ["string", "null"] },
+      },
+      required: ["name", "ticker", "description"],
+    },
+  },
+  {
+    type: "function",
     name: "getTransactionDetails",
     description: "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC.",
     parameters: {
@@ -588,7 +631,7 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         name: { type: "string" },
         ticker: { type: "string" },
         description: { type: "string" },
-        platform: { type: "string", enum: ["pump", "bags", "bonk"] },
+        platform: { type: "string", enum: ["jupiter_studio", "pump", "bags", "bonk"] },
         imageUrl: { type: ["string", "null"] },
         initialBuySol: { type: ["number", "null"] },
         websiteUrl: { type: ["string", "null"] },
@@ -969,6 +1012,23 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             }
 
             const result = await buildTxExecutors().preparePerpOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "prepareTokenLaunch": {
+            const parsed = prepareTokenLaunchArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareTokenLaunch arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareTokenLaunch(parsed.data);
             const normalized = jsonValueSchema.safeParse(result);
 
             return serializeSafeResult(

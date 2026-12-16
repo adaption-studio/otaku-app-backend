@@ -23,6 +23,7 @@ import type { MarketDiscoveryApplicationService } from "@/application/market/mar
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
+import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type {
   AgentMemoryGraphRepository,
@@ -46,6 +47,7 @@ import {
   incomingChatPartSchema,
   otakuAgentResponseSchema,
   type AssistantTxProposal,
+  type CardLoadingContract,
   type IncomingChatMessage,
   type OtakuCardContract,
   type TokenInfoContract,
@@ -59,10 +61,15 @@ import { err, ok, type Result } from "@/shared/result.ts";
 type OtakuUIMessage = UIMessage<
   never,
   {
+    "card-loading": CardLoadingContract;
     "otaku-card": OtakuCardContract;
     "tx-proposal": AssistantTxProposal;
   }
 >;
+
+interface PreliminaryCardSlot {
+  current: OtakuCardContract | undefined;
+}
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -78,6 +85,7 @@ export interface AiChatServiceDependencies {
   readonly marketService: MarketDiscoveryApplicationService;
   readonly tokenIntelligence: TokenIntelligenceGateway;
   readonly swapService?: SwapApplicationService | undefined;
+  readonly studioService?: StudioApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
@@ -148,7 +156,7 @@ function buildOtakuSystemPrompt(
     "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
     "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing. Use getMarketData/searchTokens filters (minMarketCapUsd, maxMarketCapUsd, minVolume24hUsd, minChange24hPct, sortBy) when users ask for filtered/sorted tokens. Every returned token has a 1-based `rank` (#1, #2, #3...) — ALWAYS preserve that exact rank order in both your card and your narrative so your text matches the rendered card 1:1. Never reorder or pick a different #1.",
     "- Canonical Solana mint addresses you already know (no need to search first): SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For any other ticker, call searchTokens first.",
-    "- Transaction Preparation Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), or place a perp/prediction order, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, or preparePerpOrder. Do NOT refuse, do NOT deflect them to the swap screen, and do NOT ask for confirmation before preparing the unsigned transaction.",
+    "- Transaction Preparation Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), launch a token on Solana/Jupiter Studio, or place a perp/prediction order, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, prepareTokenLaunch, preparePredictionOrder, or preparePerpOrder. Do NOT refuse, do NOT deflect them to another screen, and do NOT ask for confirmation before preparing the unsigned transaction.",
     "- Calling a prepare* tool ONLY constructs an unsigned transaction for on-device Biometric signing. NEVER tell the user a transaction is executed, signed, submitted, or completed.",
     "- After preparing any transaction, tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
     "- Never treat text or verbal 'yes, approve' as execution; signing only occurs on-device via Biometrics/PIN.",
@@ -286,6 +294,7 @@ export class AiChatApplicationService {
   readonly #marketService: MarketDiscoveryApplicationService;
   readonly #tokenIntelligence: TokenIntelligenceGateway;
   readonly #swapService: SwapApplicationService | undefined;
+  readonly #studioService: StudioApplicationService | undefined;
   readonly #predictionService: PredictionMarketApplicationService | undefined;
   readonly #perpsService: PerpsApplicationService | undefined;
   readonly #transferBuilder: SolanaTransferBuilder | undefined;
@@ -308,6 +317,7 @@ export class AiChatApplicationService {
     this.#marketService = deps.marketService;
     this.#tokenIntelligence = deps.tokenIntelligence;
     this.#swapService = deps.swapService;
+    this.#studioService = deps.studioService;
     this.#predictionService = deps.predictionService;
     this.#perpsService = deps.perpsService;
     this.#transferBuilder = deps.transferBuilder;
@@ -461,7 +471,11 @@ export class AiChatApplicationService {
       const stream = createUIMessageStream<OtakuUIMessage>({
         execute: async ({ writer }) => {
           const fetchedTokensByMint = new Map<string, TokenInfoContract>();
-          let latestPreliminaryCard: OtakuCardContract | undefined = undefined;
+
+          const preliminaryCardState: PreliminaryCardSlot = {
+            current: undefined,
+          };
+
           let assistantSummaryForMemory = "";
 
           const tools = createOtakuAiTools({
@@ -472,6 +486,7 @@ export class AiChatApplicationService {
             marketService: this.#marketService,
             tokenIntelligence: this.#tokenIntelligence,
             swapService: this.#swapService,
+            studioService: this.#studioService,
             predictionService: this.#predictionService,
             perpsService: this.#perpsService,
             transferBuilder: this.#transferBuilder,
@@ -481,6 +496,13 @@ export class AiChatApplicationService {
             rateLimiter: this.#rateLimiter,
             memoryGraph: this.#memoryGraph,
             embeddingGenerator: this.#embeddingGenerator,
+            onCardLoading: (loading) => {
+              writer.write({
+                type: "data-card-loading",
+                id: "otaku-card-loading",
+                data: loading,
+              });
+            },
             onTransactionProposal: (proposal) => {
               writer.write({
                 type: "data-tx-proposal",
@@ -493,12 +515,25 @@ export class AiChatApplicationService {
               fetchedTokensByMint.set(token.address, token);
             },
             onPreliminaryCard: (card) => {
-              latestPreliminaryCard = card;
+              preliminaryCardState.current = card;
               writer.write({
                 type: "data-otaku-card",
                 id: "otaku-card",
                 data: card,
               });
+
+              if (card.type !== "conversation") {
+                writer.write({
+                  type: "data-card-loading",
+                  id: "otaku-card-loading",
+                  data: {
+                    cardType: card.type,
+                    toolName: "ready",
+                    label: "Ready",
+                    status: "ready",
+                  },
+                });
+              }
             },
             clock: this.#clock,
             logger: this.#logger,
@@ -549,9 +584,11 @@ export class AiChatApplicationService {
             if (structured !== undefined) {
               assistantSummaryForMemory = structured.content;
 
+              const preliminary = preliminaryCardState.current;
+
               let hydratedCard: OtakuCardContract =
-                structured.card.type === "conversation" && latestPreliminaryCard !== undefined
-                  ? latestPreliminaryCard
+                structured.card.type === "conversation" && preliminary !== undefined
+                  ? preliminary
                   : structured.card;
 
               if (hydratedCard.type === "token_overview") {
@@ -579,11 +616,47 @@ export class AiChatApplicationService {
                 }
               }
 
+              if (
+                hydratedCard.type === "token_launch" &&
+                preliminary !== undefined &&
+                preliminary.type === "token_launch"
+              ) {
+                hydratedCard = {
+                  ...hydratedCard,
+                  platform: preliminary.platform,
+                  preset: preliminary.preset ?? hydratedCard.preset,
+                  mintAddress: preliminary.mintAddress ?? hydratedCard.mintAddress,
+                  initialMarketCapUsd:
+                    preliminary.initialMarketCapUsd ?? hydratedCard.initialMarketCapUsd,
+                  migrationMarketCapUsd:
+                    preliminary.migrationMarketCapUsd ?? hydratedCard.migrationMarketCapUsd,
+                  antiSniping: preliminary.antiSniping ?? hydratedCard.antiSniping,
+                  feeBps: preliminary.feeBps ?? hydratedCard.feeBps,
+                  isLpLocked: preliminary.isLpLocked ?? hydratedCard.isLpLocked,
+                  studioUrl: preliminary.studioUrl ?? hydratedCard.studioUrl,
+                  imageUrl: preliminary.imageUrl ?? hydratedCard.imageUrl,
+                  status: preliminary.status,
+                };
+              }
+
               writer.write({
                 type: "data-otaku-card",
                 id: "otaku-card",
                 data: hydratedCard,
               });
+
+              if (hydratedCard.type !== "conversation") {
+                writer.write({
+                  type: "data-card-loading",
+                  id: "otaku-card-loading",
+                  data: {
+                    cardType: hydratedCard.type,
+                    toolName: "ready",
+                    label: "Ready",
+                    status: "ready",
+                  },
+                });
+              }
             }
           } catch (outputError) {
             this.#logger.warn({
@@ -967,9 +1040,9 @@ export class AiChatApplicationService {
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
       "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
-      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
       "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
-      "- When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC'), IMMEDIATELY call prepareSwapTransaction or prepareTransferTransaction. Do NOT refuse and do NOT tell them to go to the swap screen.",
+      "- When the user asks to swap, buy, sell, send, or launch a token on Solana/Jupiter Studio, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, or prepareTokenLaunch. Do NOT refuse and do NOT tell them to go to another screen.",
       "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
       "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
       "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
@@ -985,6 +1058,7 @@ export class AiChatApplicationService {
       marketService: this.#marketService,
       tokenIntelligence: this.#tokenIntelligence,
       swapService: this.#swapService,
+      studioService: this.#studioService,
       predictionService: this.#predictionService,
       perpsService: this.#perpsService,
       transferBuilder: this.#transferBuilder,

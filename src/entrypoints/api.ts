@@ -11,6 +11,7 @@ import { ProfileApplicationService } from "@/application/profile/profileUseCases
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
+import { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
@@ -19,6 +20,7 @@ import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelPr
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
+import { HttpJupiterStudioGateway } from "@/infrastructure/jupiter/jupiterStudioClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
@@ -261,6 +263,10 @@ function bootApi(): void {
     eventPublisher: realtimeHub,
   });
 
+  const studioService = new StudioApplicationService({
+    gateway: new HttpJupiterStudioGateway(config.jupiter, logger),
+  });
+
   const predictionService = new PredictionMarketApplicationService({
     gateway: new HttpJupiterPredictionGateway(config.jupiter),
     cache,
@@ -309,6 +315,7 @@ function bootApi(): void {
     marketService,
     tokenIntelligence: tokenIntelligenceClient,
     swapService,
+    studioService,
     predictionService,
     perpsService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
@@ -357,6 +364,7 @@ function bootApi(): void {
       rpcProxyService,
       rpcTokenService,
       swapService,
+      studioService,
       predictionService,
       perpsService,
       realtimeHub,

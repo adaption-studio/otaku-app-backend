@@ -7,6 +7,7 @@ import type {
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
 import type {
+  CardLoadingContract,
   DcaScheduleCardContract,
   LimitOrderCardContract,
   OtakuCardContract,
@@ -40,6 +41,7 @@ export interface ExtendedToolExecutorDeps {
   readonly chatRepository?: ChatHistoryRepository | undefined;
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
+  readonly onCardLoading?: ((loading: CardLoadingContract) => void) | undefined;
   readonly onPreliminaryCard?: ((card: OtakuCardContract) => void) | undefined;
 }
 
@@ -161,6 +163,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       if (deps.transactionGateway?.fetchTransactionBySignature === undefined) {
         return { ok: false, error: "Transaction parsing gateway is currently unavailable." };
       }
+
+      deps.onCardLoading?.({
+        cardType: "transaction_receipt",
+        toolName: "getTransactionDetails",
+        label: "Decoding Solana transaction receipt…",
+        status: "loading",
+      });
 
       const result = await deps.transactionGateway.fetchTransactionBySignature(cleanSig);
 
@@ -315,6 +324,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         return { ok: false, error: "Invalid Solana token mint address." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "pnl_overview",
+        toolName: "getTokenPnl",
+        label: "Calculating wallet PnL…",
+        status: "loading",
+      });
+
       const [portfolioResult, historyResult] = await Promise.all([
         deps.portfolioService.getUnifiedPortfolio({
           walletId: deps.walletId,
@@ -460,6 +476,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         return { ok: false, error: "DEX pool discovery is currently unavailable." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "token_list",
+        toolName: "searchTokensByDex",
+        label: `Scanning ${dex.toUpperCase()} pools on Solana…`,
+        status: "loading",
+      });
+
       const result = await deps.tokenIntelligence.fetchDexPools(dex, Math.max(limit, 15));
 
       if (!result.ok) {
@@ -529,6 +552,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         return { ok: false, error: "Crypto news feed is currently unavailable." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "social_feed",
+        toolName: "getLatestCryptoNews",
+        label: "Fetching latest crypto news…",
+        status: "loading",
+      });
+
       const result = await deps.newsSocialGateway.fetchLatestCryptoNews({
         category,
         query: query?.trim() || undefined,
@@ -570,6 +600,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       if (deps.newsSocialGateway === undefined) {
         return { ok: false, error: "Social feed gateway is currently unavailable." };
       }
+
+      deps.onCardLoading?.({
+        cardType: "social_feed",
+        toolName: "getSolanaKolPosts",
+        label: "Fetching Solana KOL insights…",
+        status: "loading",
+      });
 
       const result = await deps.newsSocialGateway.fetchSolanaKolPosts({
         tier,
@@ -623,6 +660,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       if (deps.newsSocialGateway === undefined) {
         return { ok: false, error: "X/Twitter search gateway is currently unavailable." };
       }
+
+      deps.onCardLoading?.({
+        cardType: "social_feed",
+        toolName: "searchTwitter",
+        label: "Searching X posts…",
+        status: "loading",
+      });
 
       const result = await deps.newsSocialGateway.searchTwitter({
         query: query.trim(),
@@ -689,7 +733,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       name,
       ticker,
       description,
-      platform,
+      platform = "jupiter_studio",
       imageUrl,
       initialBuySol,
       websiteUrl,
@@ -699,7 +743,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       readonly name: string;
       readonly ticker: string;
       readonly description: string;
-      readonly platform: "pump" | "bags" | "bonk";
+      readonly platform?: "jupiter_studio" | "pump" | "bags" | "bonk" | undefined;
       readonly imageUrl: string | null;
       readonly initialBuySol: number | null;
       readonly websiteUrl: string | null;
@@ -718,12 +762,29 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         return { ok: false, error: "initialBuySol must be between 0 and 1000 SOL." };
       }
 
+      deps.onCardLoading?.({
+        cardType: "token_launch",
+        toolName: "previewTokenLaunch",
+        label: `Preparing $${cleanTicker} launch preview…`,
+        status: "loading",
+      });
+
+      const isStudio = platform === "jupiter_studio";
+
       const card: TokenLaunchCardContract = {
         type: "token_launch",
         name: cleanName.slice(0, 48),
         ticker: cleanTicker.slice(0, 12),
         description: cleanDesc.slice(0, 280),
         platform,
+        preset: isStudio ? "meme" : null,
+        mintAddress: null,
+        initialMarketCapUsd: isStudio ? 16_000 : null,
+        migrationMarketCapUsd: isStudio ? 69_000 : null,
+        antiSniping: isStudio ? false : null,
+        feeBps: isStudio ? 100 : null,
+        isLpLocked: isStudio ? true : null,
+        studioUrl: null,
         imageUrl: safeHttpsOrNull(imageUrl),
         initialBuySol: initialBuySol ?? null,
         websiteUrl: safeHttpsOrNull(websiteUrl),
@@ -737,7 +798,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       return {
         ok: true,
         card,
-        nonCustodialNote: "Preview prepared. No token mint was created or signed server-side.",
+        nonCustodialNote: "Preview prepared. Tap Launch on Jupiter Studio or use prepareTokenLaunch to sign.",
       };
     },
 
@@ -777,6 +838,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
       if (orderType === "single" && triggerPriceUsd === null) {
         return { ok: false, error: "triggerPriceUsd is required for single limit orders." };
       }
+
+      deps.onCardLoading?.({
+        cardType: "limit_order",
+        toolName: "previewLimitOrder",
+        label: "Preparing limit order preview…",
+        status: "loading",
+      });
 
       const [inResolved, outResolved] = await Promise.all([
         resolveMintAndMeta(deps.tokenIntelligence, inputToken),
@@ -861,6 +929,13 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
 
       const boundedOrders = Math.max(2, Math.min(365, Math.trunc(orderCount)));
       const boundedInterval = Math.max(60, Math.min(31_536_000, Math.trunc(intervalSeconds)));
+
+      deps.onCardLoading?.({
+        cardType: "dca_schedule",
+        toolName: "previewDcaSchedule",
+        label: "Preparing DCA schedule preview…",
+        status: "loading",
+      });
 
       const [inResolved, outResolved] = await Promise.all([
         resolveMintAndMeta(deps.tokenIntelligence, inputToken),
