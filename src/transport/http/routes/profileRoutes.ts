@@ -216,7 +216,29 @@ export function buildProfileRoutes(deps: ProfileRoutesDependencies) {
 
         const url = new URL(request.url);
         const rawUsername = url.searchParams.get("username") ?? "";
-        const result = await deps.profileService.checkUsernameAvailability(rawUsername);
+
+        let excludeWalletId: string | undefined;
+
+        const authHeader = request.headers.get("authorization") ?? "";
+
+        if (authHeader.toLowerCase().startsWith("bearer ")) {
+          const optionalAuth = await authenticateBearerRequest({
+            request,
+            requestId: headerPolicy.requestId,
+            accessTokenService: deps.accessTokenService,
+            revocationStore: deps.revocationStore,
+            logger: deps.logger,
+          });
+
+          if (optionalAuth.ok) {
+            excludeWalletId = optionalAuth.value.walletId;
+          }
+        }
+
+        const result = await deps.profileService.checkUsernameAvailability(
+          rawUsername,
+          excludeWalletId,
+        );
 
         if (!result.ok) {
           return createAppErrorResponse(result.error, headerPolicy);

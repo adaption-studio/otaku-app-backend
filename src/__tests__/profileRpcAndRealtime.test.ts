@@ -308,6 +308,24 @@ describe("User Profile, Cloudflare R2 S3 Avatar Upload, Secured RPC Proxy & Real
       expect(updated.data.currency).toBe("EUR");
       expect(updated.data.transactionAlerts).toBe(false);
 
+      const checkSelf = await fetch(
+        new URL("/api/v1/user/username/check?username=satoshi_sol", server.url),
+        { headers: { Authorization: `Bearer ${userA.accessToken}` } },
+      );
+
+      const selfBody = z.object({ available: z.boolean() }).parse(await checkSelf.json());
+
+      expect(selfBody.available).toBe(true);
+
+      const checkOther = await fetch(
+        new URL("/api/v1/user/username/check?username=SATOSHI_SOL", server.url),
+        { headers: { Authorization: `Bearer ${userB.accessToken}` } },
+      );
+
+      const otherBody = z.object({ available: z.boolean() }).parse(await checkOther.json());
+
+      expect(otherBody.available).toBe(false);
+
       const checkTaken = await fetch(
         new URL("/api/v1/user/username/check?username=SATOSHI_SOL", server.url),
       );

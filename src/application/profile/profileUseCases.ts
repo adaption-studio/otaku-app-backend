@@ -107,7 +107,7 @@ export class ProfileApplicationService {
     if (!USERNAME_PATTERN.test(normalized)) {
       return err(
         AppError.validation(
-          "Username must be 3 to 24 characters using only letters, numbers, and underscores.",
+          "Username must be 3 to 14 characters using only letters, numbers, and underscores.",
         ),
       );
     }
@@ -124,7 +124,7 @@ export class ProfileApplicationService {
       if (!USERNAME_PATTERN.test(normalized)) {
         return err(
           AppError.validation(
-            "Username must be 3 to 24 characters using only letters, numbers, and underscores.",
+            "Username must be 3 to 14 characters using only letters, numbers, and underscores.",
           ),
         );
       }
