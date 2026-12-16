@@ -33,6 +33,20 @@ const challengeEnvelopeSchema = z.object({
   }),
 });
 
+const siwsChallengeEnvelopeSchema = z.object({
+  success: z.literal(true),
+  siwsPayload: z.object({
+    domain: z.string(),
+    statement: z.string(),
+    uri: z.string(),
+    version: z.literal("1"),
+    chainId: z.string(),
+    nonce: z.string(),
+    issuedAt: z.string(),
+    expirationTime: z.string(),
+  }),
+});
+
 const authSessionEnvelopeSchema = z.object({
   success: z.literal(true),
   accessToken: z.string(),
@@ -595,6 +609,155 @@ describe("Phase 1 E2E HTTP Integration: SIWS Auth, Token Rotation & Referrals", 
       expect(combinedLogs.includes("security.access_denied")).toBe(true);
       expect(combinedLogs.includes("security.rate_limited")).toBe(true);
       expect(combinedLogs.includes(secretForgedToken)).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("supports 1-tap Solana Mobile SIWS challenge + verify with replay and field-tampering protection (OWASP A07)", async () => {
+    const { server } = startPhase1TestHarness();
+
+    try {
+      const wallet = await createTestWallet();
+
+      const chRes1 = await fetch(new URL("/api/v1/auth/siws/challenge", server.url), {
+        method: "POST",
+      });
+
+      expect(chRes1.status).toBe(200);
+      const { siwsPayload } = siwsChallengeEnvelopeSchema.parse(await chRes1.json());
+
+      const builtMessage = [
+        `${siwsPayload.domain} wants you to sign in with your Solana account:`,
+        wallet.publicKey,
+        "",
+        siwsPayload.statement,
+        "",
+        `URI: ${siwsPayload.uri}`,
+        `Version: ${siwsPayload.version}`,
+        `Chain ID: solana:${siwsPayload.chainId}`,
+        `Nonce: ${siwsPayload.nonce}`,
+        `Issued At: ${siwsPayload.issuedAt}`,
+        `Expiration Time: ${siwsPayload.expirationTime}`,
+      ].join("\n");
+
+      const signedMessageBase64 = Buffer.from(builtMessage, "utf-8").toString("base64");
+      const signature = await wallet.signChallenge(builtMessage);
+
+      // Cross-endpoint isolation: SIWS nonce must fail against legacy /api/v1/auth/verify.
+      const crossRes = await fetch(new URL("/api/v1/auth/verify", server.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: wallet.publicKey,
+          signature,
+          nonce: siwsPayload.nonce,
+        }),
+      });
+
+      expect(crossRes.status).toBe(401);
+
+      const verifyRes = await fetch(new URL("/api/v1/auth/siws/verify", server.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: wallet.publicKey,
+          signedMessageBase64,
+          signature,
+          nonce: siwsPayload.nonce,
+        }),
+      });
+
+      expect(verifyRes.status).toBe(200);
+      const session1 = authSessionEnvelopeSchema.parse(await verifyRes.json());
+
+      expect(session1.wallet.publicKey).toBe(wallet.publicKey);
+
+      // Single-use nonce replay must fail with 401 INVALID_NONCE.
+      const replayRes = await fetch(new URL("/api/v1/auth/siws/verify", server.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: wallet.publicKey,
+          signedMessageBase64,
+          signature,
+          nonce: siwsPayload.nonce,
+        }),
+      });
+
+      expect(replayRes.status).toBe(401);
+
+      // Returning 1-tap SIWS preserves existing wallet profile and blocks tampered domain/signature.
+      const chRes2 = await fetch(new URL("/api/v1/auth/siws/challenge", server.url), {
+        method: "POST",
+      });
+
+      const { siwsPayload: payload2 } = siwsChallengeEnvelopeSchema.parse(await chRes2.json());
+
+      const tamperedMessage = [
+        "evil.phishing.example wants you to sign in with your Solana account:",
+        wallet.publicKey,
+        "",
+        payload2.statement,
+        "",
+        `URI: ${payload2.uri}`,
+        `Version: ${payload2.version}`,
+        `Nonce: ${payload2.nonce}`,
+        `Issued At: ${payload2.issuedAt}`,
+        `Expiration Time: ${payload2.expirationTime}`,
+      ].join("\n");
+
+      const tamperedSig = await wallet.signChallenge(tamperedMessage);
+
+      const tamperedRes = await fetch(new URL("/api/v1/auth/siws/verify", server.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: wallet.publicKey,
+          signedMessageBase64: Buffer.from(tamperedMessage, "utf-8").toString("base64"),
+          signature: tamperedSig,
+          nonce: payload2.nonce,
+        }),
+      });
+
+      expect(tamperedRes.status).toBe(401);
+
+      const chRes3 = await fetch(new URL("/api/v1/auth/siws/challenge", server.url), {
+        method: "POST",
+      });
+
+      const { siwsPayload: payload3 } = siwsChallengeEnvelopeSchema.parse(await chRes3.json());
+
+      const returningMsg = [
+        `${payload3.domain} wants you to sign in with your Solana account:`,
+        wallet.publicKey,
+        "",
+        payload3.statement,
+        "",
+        `URI: ${payload3.uri}`,
+        `Version: ${payload3.version}`,
+        `Chain ID: ${payload3.chainId}`,
+        `Nonce: ${payload3.nonce}`,
+        `Issued At: ${payload3.issuedAt}`,
+        `Expiration Time: ${payload3.expirationTime}`,
+      ].join("\n");
+
+      const returningRes = await fetch(new URL("/api/v1/auth/siws/verify", server.url), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          publicKey: wallet.publicKey,
+          signedMessageBase64: Buffer.from(returningMsg, "utf-8").toString("base64"),
+          signature: await wallet.signChallenge(returningMsg),
+          nonce: payload3.nonce,
+        }),
+      });
+
+      expect(returningRes.status).toBe(200);
+      const session2 = authSessionEnvelopeSchema.parse(await returningRes.json());
+
+      expect(session2.wallet.id).toBe(session1.wallet.id);
+      expect(session2.wallet.username).toBe(session1.wallet.username);
     } finally {
       await server.stop(true);
     }

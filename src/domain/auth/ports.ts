@@ -15,9 +15,27 @@ export interface SignatureVerificationQuery {
   readonly signatureBase58: string;
 }
 
+export interface RawSignatureVerificationQuery {
+  readonly publicKeyBase58: string;
+  readonly messageBytes: Uint8Array;
+  readonly signatureBase58: string;
+}
+
 export interface SignatureVerifier {
   isValidPublicKey(publicKeyBase58: string): boolean;
   verifyMessageSignature(query: SignatureVerificationQuery): Promise<boolean>;
+  verifyMessageBytesSignature(query: RawSignatureVerificationQuery): Promise<boolean>;
+}
+
+export interface SiwsChallengePayload {
+  readonly domain: string;
+  readonly statement: string;
+  readonly uri: string;
+  readonly version: string;
+  readonly chainId: string;
+  readonly nonce: string;
+  readonly issuedAt: string;
+  readonly expirationTime: string;
 }
 
 export interface AccessTokenClaims {

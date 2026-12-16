@@ -32,6 +32,13 @@ const verifyProofSchema = z.object({
   nonce: z.string().trim().min(16).max(128),
 });
 
+const siwsVerifyProofSchema = z.object({
+  publicKey: z.string().trim().min(32).max(44),
+  signedMessageBase64: z.string().trim().min(16).max(8192),
+  signature: z.string().trim().min(64).max(128),
+  nonce: z.string().trim().min(16).max(128),
+});
+
 const refreshTokenBodySchema = z.object({
   refreshToken: z.string().trim().min(20).max(256),
 });
@@ -127,6 +134,101 @@ export function buildAuthRoutes(deps: AuthRoutesDependencies) {
             },
             requestId: headerPolicy.requestId,
           },
+        });
+      },
+    },
+
+    "/api/v1/auth/siws/challenge": {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const clientIp = resolveClientIp({
+          request,
+          server,
+          trustProxyHeaders: deps.trustProxyHeaders,
+        });
+
+        const ipBlocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: { scopeKey: `auth:siws_challenge:ip:${clientIp}`, maxRequests: 15, windowSeconds: 60 },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (ipBlocked.present) {
+          return ipBlocked.value;
+        }
+
+        const challengeResult = await deps.authService.requestSiwsChallenge();
+
+        if (!challengeResult.ok) {
+          return createAppErrorResponse(challengeResult.error, headerPolicy);
+        }
+
+        return createSecuredJsonResponse({
+          status: 200,
+          headerPolicy,
+          body: {
+            success: true,
+            siwsPayload: challengeResult.value,
+            requestId: headerPolicy.requestId,
+          },
+        });
+      },
+    },
+
+    "/api/v1/auth/siws/verify": {
+      POST: async (request: Request, server: ClientIpResolverServer): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const clientIp = resolveClientIp({
+          request,
+          server,
+          trustProxyHeaders: deps.trustProxyHeaders,
+        });
+
+        const ipBlocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: { scopeKey: `auth:siws_verify:ip:${clientIp}`, maxRequests: 15, windowSeconds: 60 },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (ipBlocked.present) {
+          return ipBlocked.value;
+        }
+
+        const bodyResult = await parseJsonBody(request, siwsVerifyProofSchema);
+
+        if (!bodyResult.ok) {
+          return createAppErrorResponse(bodyResult.error, headerPolicy);
+        }
+
+        const pubkeyBlocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `auth:siws_verify:pub:${bodyResult.value.publicKey}`,
+            maxRequests: 10,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (pubkeyBlocked.present) {
+          return pubkeyBlocked.value;
+        }
+
+        const verifyResult = await deps.authService.verifySiwsSignIn(bodyResult.value);
+
+        if (!verifyResult.ok) {
+          return createAppErrorResponse(verifyResult.error, headerPolicy);
+        }
+
+        return createSecuredJsonResponse({
+          status: 200,
+          headerPolicy,
+          body: serializeAuthSession(verifyResult.value, headerPolicy.requestId),
         });
       },
     },

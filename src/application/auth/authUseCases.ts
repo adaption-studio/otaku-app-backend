@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 import type {
   AccessTokenClaims,
   AccessTokenRevocationStore,
@@ -5,14 +7,37 @@ import type {
   AuthWalletRepository,
   ChallengeNonceStore,
   SignatureVerifier,
+  SiwsChallengePayload,
   StoredChallenge,
   TokenMaterialGenerator,
   WalletSummary,
 } from "@/domain/auth/ports.ts";
 import { pickDefaultAvatarUrl } from "@/domain/profile/defaultAvatars.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
+import { validateSignedSiwsMessage } from "@/security/ed25519Verifier.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
+
+const SIWS_NONCE_PREFIX = "siws:";
+
+const SIWS_STATEMENT = "Sign in to Otaku Wallet.";
+
+const SIWS_CHAIN_ID = "mainnet";
+
+const MAX_SIWS_MESSAGE_BYTES = 4096;
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/u;
+
+const storedSiwsPayloadSchema = z.object({
+  domain: z.string().min(1),
+  statement: z.string().min(1),
+  uri: z.string().min(1),
+  version: z.literal("1"),
+  chainId: z.string().min(1),
+  nonce: z.string().min(16),
+  issuedAt: z.string().min(1),
+  expirationTime: z.string().min(1),
+});
 
 export interface AuthPolicyConfig {
   readonly siwsDomain: string;
@@ -46,6 +71,13 @@ export interface AuthUseCaseDependencies {
 
 export interface SignedChallengeProof {
   readonly publicKey: string;
+  readonly signature: string;
+  readonly nonce: string;
+}
+
+export interface SiwsSignInProof {
+  readonly publicKey: string;
+  readonly signedMessageBase64: string;
   readonly signature: string;
   readonly nonce: string;
 }
@@ -164,14 +196,40 @@ export class AuthApplicationService {
     return ok(challenge);
   }
 
-  async registerWallet(proof: SignedChallengeProof): Promise<Result<EstablishedAuthSession, AppError>> {
-    const verifiedChallenge = await consumeAndVerifyProof(this.#deps, proof);
+  async #issueSessionForExistingWallet(
+    wallet: WalletSummary,
+  ): Promise<EstablishedAuthSession> {
+    const rawRefreshToken = this.#deps.tokenMaterial.generateOpaqueRefreshToken();
+    const refreshTokenHash = this.#deps.tokenMaterial.hashRefreshToken(rawRefreshToken);
 
-    if (!verifiedChallenge.ok) {
-      return verifiedChallenge;
-    }
+    const sessionExpiresAt = new Date(
+      this.#deps.clock.nowMs() + this.#deps.policy.refreshTokenTtlSeconds * 1000,
+    );
 
-    const publicKey = verifiedChallenge.value.publicKey;
+    await this.#deps.walletRepository.createSessionForExistingWallet({
+      sessionId: this.#deps.tokenMaterial.nextId(),
+      walletId: wallet.id,
+      familyId: this.#deps.tokenMaterial.nextId(),
+      refreshTokenHash,
+      sessionExpiresAt,
+    });
+
+    const issuedAccess = this.#deps.accessTokenService.issueAccessToken({
+      walletId: wallet.id,
+      publicKey: wallet.publicKey,
+    });
+
+    this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
+
+    return {
+      accessToken: issuedAccess.accessToken,
+      refreshToken: rawRefreshToken,
+      expiresInSeconds: issuedAccess.expiresInSeconds,
+      wallet,
+    };
+  }
+
+  async #createWalletSession(publicKey: string): Promise<EstablishedAuthSession> {
     const rawRefreshToken = this.#deps.tokenMaterial.generateOpaqueRefreshToken();
     const refreshTokenHash = this.#deps.tokenMaterial.hashRefreshToken(rawRefreshToken);
 
@@ -198,12 +256,168 @@ export class AuthApplicationService {
 
     this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
 
-    return ok({
+    return {
       accessToken: issuedAccess.accessToken,
       refreshToken: rawRefreshToken,
       expiresInSeconds: issuedAccess.expiresInSeconds,
       wallet,
+    };
+  }
+
+  async requestSiwsChallenge(): Promise<Result<SiwsChallengePayload, AppError>> {
+    const nowMs = this.#deps.clock.nowMs();
+    const issuedAt = new Date(nowMs).toISOString();
+
+    const expirationTime = new Date(
+      nowMs + this.#deps.policy.challengeTtlSeconds * 1000,
+    ).toISOString();
+
+    const nonce = this.#deps.tokenMaterial.generateChallengeNonce();
+
+    const payload: SiwsChallengePayload = {
+      domain: this.#deps.policy.siwsDomain,
+      statement: SIWS_STATEMENT,
+      uri: this.#deps.policy.publicBaseUrl,
+      version: "1",
+      chainId: SIWS_CHAIN_ID,
+      nonce,
+      issuedAt,
+      expirationTime,
+    };
+
+    const challenge: StoredChallenge = {
+      nonce: `${SIWS_NONCE_PREFIX}${nonce}`,
+      publicKey: "*",
+      timestamp: nowMs,
+      expiresAtIso: expirationTime,
+      message: JSON.stringify(payload),
+    };
+
+    await this.#deps.nonceStore.saveChallenge(
+      challenge,
+      this.#deps.policy.challengeTtlSeconds,
+    );
+
+    return ok(payload);
+  }
+
+  async verifySiwsSignIn(proof: SiwsSignInProof): Promise<Result<EstablishedAuthSession, AppError>> {
+    const publicKey = proof.publicKey.trim();
+
+    if (!this.#deps.signatureVerifier.isValidPublicKey(publicKey)) {
+      return err(AppError.validation("Invalid Solana public key."));
+    }
+
+    const cleanBase64 = proof.signedMessageBase64.trim();
+
+    if (
+      cleanBase64.length === 0 ||
+      cleanBase64.length % 4 !== 0 ||
+      !BASE64_PATTERN.test(cleanBase64)
+    ) {
+      return err(AppError.validation("Invalid signed SIWS message encoding."));
+    }
+
+    const rawMessageBytes = new Uint8Array(Buffer.from(cleanBase64, "base64"));
+
+    if (
+      rawMessageBytes.byteLength === 0 ||
+      rawMessageBytes.byteLength > MAX_SIWS_MESSAGE_BYTES
+    ) {
+      return err(AppError.validation("Signed SIWS message size is out of bounds."));
+    }
+
+    const consumed = await this.#deps.nonceStore.consumeChallenge(
+      `${SIWS_NONCE_PREFIX}${proof.nonce.trim()}`,
+    );
+
+    if (!consumed.present) {
+      this.#deps.auditSink.onAuthFailure("siws_nonce_missing_or_expired");
+
+      return err(AppError.invalidNonce());
+    }
+
+    let expectedPayload: SiwsChallengePayload;
+
+    try {
+      const parsed = storedSiwsPayloadSchema.safeParse(JSON.parse(consumed.value.message));
+
+      if (!parsed.success) {
+        this.#deps.auditSink.onAuthFailure("siws_payload_corrupted");
+
+        return err(AppError.invalidNonce());
+      }
+
+      expectedPayload = parsed.data;
+    } catch {
+      this.#deps.auditSink.onAuthFailure("siws_payload_corrupted");
+
+      return err(AppError.invalidNonce());
+    }
+
+    const expiresAtMs = Date.parse(expectedPayload.expirationTime);
+
+    if (Number.isNaN(expiresAtMs) || expiresAtMs <= this.#deps.clock.nowMs()) {
+      this.#deps.auditSink.onAuthFailure("siws_challenge_expired");
+
+      return err(AppError.invalidNonce("SIWS challenge has expired."));
+    }
+
+    let signedMessageText: string;
+
+    try {
+      signedMessageText = new TextDecoder("utf-8", { fatal: true }).decode(rawMessageBytes);
+    } catch {
+      return err(AppError.validation("Signed SIWS message must be valid UTF-8."));
+    }
+
+    const fieldsValid = validateSignedSiwsMessage({
+      signedMessageText,
+      expectedPublicKey: publicKey,
+      expectedDomain: expectedPayload.domain,
+      expectedUri: expectedPayload.uri,
+      expectedStatement: expectedPayload.statement,
+      expectedNonce: expectedPayload.nonce,
+      expectedIssuedAt: expectedPayload.issuedAt,
+      expectedExpirationTime: expectedPayload.expirationTime,
+      expectedChainId: expectedPayload.chainId,
     });
+
+    if (!fieldsValid) {
+      this.#deps.auditSink.onAuthFailure("siws_message_fields_mismatch");
+
+      return err(AppError.unauthorized("Signed SIWS message does not match issued challenge."));
+    }
+
+    const verified = await this.#deps.signatureVerifier.verifyMessageBytesSignature({
+      publicKeyBase58: publicKey,
+      messageBytes: rawMessageBytes,
+      signatureBase58: proof.signature.trim(),
+    });
+
+    if (!verified) {
+      this.#deps.auditSink.onAuthFailure("siws_invalid_ed25519_signature");
+
+      return err(AppError.unauthorized("Invalid SIWS wallet signature."));
+    }
+
+    const existingWallet = await this.#deps.walletRepository.findWalletByPublicKey(publicKey);
+
+    if (existingWallet.present) {
+      return ok(await this.#issueSessionForExistingWallet(existingWallet.value));
+    }
+
+    return ok(await this.#createWalletSession(publicKey));
+  }
+
+  async registerWallet(proof: SignedChallengeProof): Promise<Result<EstablishedAuthSession, AppError>> {
+    const verifiedChallenge = await consumeAndVerifyProof(this.#deps, proof);
+
+    if (!verifiedChallenge.ok) {
+      return verifiedChallenge;
+    }
+
+    return ok(await this.#createWalletSession(verifiedChallenge.value.publicKey));
   }
 
   async verifyReturningWallet(
@@ -223,35 +437,7 @@ export class AuthApplicationService {
       return err(AppError.walletNotFound());
     }
 
-    const wallet = walletOption.value;
-    const rawRefreshToken = this.#deps.tokenMaterial.generateOpaqueRefreshToken();
-    const refreshTokenHash = this.#deps.tokenMaterial.hashRefreshToken(rawRefreshToken);
-
-    const sessionExpiresAt = new Date(
-      this.#deps.clock.nowMs() + this.#deps.policy.refreshTokenTtlSeconds * 1000,
-    );
-
-    await this.#deps.walletRepository.createSessionForExistingWallet({
-      sessionId: this.#deps.tokenMaterial.nextId(),
-      walletId: wallet.id,
-      familyId: this.#deps.tokenMaterial.nextId(),
-      refreshTokenHash,
-      sessionExpiresAt,
-    });
-
-    const issuedAccess = this.#deps.accessTokenService.issueAccessToken({
-      walletId: wallet.id,
-      publicKey: wallet.publicKey,
-    });
-
-    this.#deps.walletLifecycleHook?.onWalletRegistered(wallet.publicKey);
-
-    return ok({
-      accessToken: issuedAccess.accessToken,
-      refreshToken: rawRefreshToken,
-      expiresInSeconds: issuedAccess.expiresInSeconds,
-      wallet,
-    });
+    return ok(await this.#issueSessionForExistingWallet(walletOption.value));
   }
 
   async refreshSession(rawRefreshToken: string): Promise<Result<EstablishedAuthSession, AppError>> {
