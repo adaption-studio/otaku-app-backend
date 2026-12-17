@@ -238,6 +238,15 @@ const previewDcaScheduleArgsSchema = z.object({
   intervalSeconds: z.coerce.number().int().min(60).max(31_536_000),
 });
 
+const scanWalletTokenAccountsArgsSchema = z.object({
+  mode: z.enum(["all", "empty", "burnable"]).default("all"),
+});
+
+const prepareTokenCleanupArgsSchema = z.object({
+  mode: z.enum(["close_empty", "burn_and_close"]),
+  tokenAccounts: z.array(z.string().min(32).max(44)).min(1).max(48),
+});
+
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
@@ -674,6 +683,32 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         intervalSeconds: { type: "integer", minimum: 60, maximum: 31536000 },
       },
       required: ["inputToken", "outputToken", "totalAmount", "orderCount", "intervalSeconds"],
+    },
+  },
+  {
+    type: "function",
+    name: "scanWalletTokenAccounts",
+    description:
+      "Scan the authenticated user's wallet for empty SPL/Token-2022 accounts to reclaim locked rent SOL (~0.00204 SOL per account) and burnable tokens, rendering an interactive selection card.",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["all", "empty", "burnable"] },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "prepareTokenCleanupTransaction",
+    description:
+      "Build an unsigned non-custodial SPL Token / Token-2022 close-empty or burn-and-close transaction for on-device Biometric review & signing with 0% protocol fee.",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["close_empty", "burn_and_close"] },
+        tokenAccounts: { type: "array", items: { type: "string" } },
+      },
+      required: ["mode", "tokenAccounts"],
     },
   },
 ];
@@ -1166,6 +1201,39 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             const normalized = jsonValueSchema.safeParse(result);
 
             return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "scanWalletTokenAccounts": {
+            const parsed = scanWalletTokenAccountsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid scanWalletTokenAccounts arguments.");
+            }
+
+            const result = await executors.scanWalletTokenAccounts(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareTokenCleanupTransaction": {
+            const parsed = prepareTokenCleanupArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(
+                toolName,
+                "Invalid prepareTokenCleanupTransaction arguments.",
+              );
+            }
+
+            const result = await buildTxExecutors().prepareTokenCleanupTransaction(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
           }
 
           default:

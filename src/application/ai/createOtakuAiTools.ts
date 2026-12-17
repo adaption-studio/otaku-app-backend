@@ -6,6 +6,7 @@ import {
   containsPotentialSecret,
   recordExplicitGraphMemory,
 } from "@/application/ai/memoryExtractionService.ts";
+import type { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
@@ -46,6 +47,7 @@ export interface OtakuAiToolDependencies {
   readonly tokenIntelligence: TokenIntelligenceGateway;
   readonly swapService?: SwapApplicationService | undefined;
   readonly studioService?: StudioApplicationService | undefined;
+  readonly cleanupService?: TokenCleanupApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
@@ -1667,6 +1669,122 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         card,
       };
     },
+
+    scanWalletTokenAccounts: async ({
+      mode = "all",
+    }: {
+      readonly mode?: "all" | "empty" | "burnable" | undefined;
+    }) => {
+      if (deps.cleanupService === undefined) {
+        return { ok: false, error: "Wallet account cleanup is currently unavailable." };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "token_cleanup",
+        toolName: "scanWalletTokenAccounts",
+        label: "Scanning token accounts & reclaimable rent…",
+        status: "loading",
+      });
+
+      const scanRes = await deps.cleanupService.scanAccounts({
+        walletId: deps.walletId,
+        publicKey: deps.publicKey,
+        mode,
+      });
+
+      if (!scanRes.ok) {
+        return { ok: false, error: scanRes.error.message };
+      }
+
+      deps.onPreliminaryCard?.(scanRes.value.card);
+
+      return {
+        ok: true,
+        emptyAccountCount: scanRes.value.emptyAccountCount,
+        burnableAccountCount: scanRes.value.burnableAccountCount,
+        totalReclaimableSol: scanRes.value.totalReclaimableSol,
+        preselectedEmptyAccounts: scanRes.value.preselectedEmptyAccounts,
+        card: scanRes.value.card,
+      };
+    },
+
+    prepareTokenCleanupTransaction: async ({
+      mode,
+      tokenAccounts,
+    }: {
+      readonly mode: "close_empty" | "burn_and_close";
+      readonly tokenAccounts: readonly string[];
+    }) => {
+      if (deps.cleanupService === undefined) {
+        return { ok: false, error: "Wallet account cleanup is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "token_cleanup",
+        toolName: "prepareTokenCleanupTransaction",
+        label:
+          mode === "burn_and_close"
+            ? "Building unsigned burn & account-close transaction…"
+            : "Building unsigned rent-reclaim transaction…",
+        status: "loading",
+      });
+
+      const preparedRes = await deps.cleanupService.prepareCleanup({
+        walletId: deps.walletId,
+        publicKey: deps.publicKey,
+        mode,
+        tokenAccounts,
+      });
+
+      if (!preparedRes.ok) {
+        return { ok: false, error: preparedRes.error.message };
+      }
+
+      const { prepared, card } = preparedRes.value;
+      const firstBatch = prepared.batches[0];
+
+      if (firstBatch === undefined) {
+        return { ok: false, error: "No cleanup transaction batch was produced." };
+      }
+
+      deps.onPreliminaryCard?.(card);
+
+      const verb = prepared.mode === "burn_and_close" ? "Burn & Reclaim" : "Reclaim";
+
+      const advisoryTitle =
+        prepared.batches.length > 1
+          ? `${verb} ${firstBatch.estimatedReclaimSol} SOL (${firstBatch.accountCount} accts · Batch 1/${prepared.batches.length})`
+          : `${verb} +${firstBatch.estimatedReclaimSol} SOL (${firstBatch.accountCount} ${firstBatch.accountCount === 1 ? "account" : "accounts"})`;
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "token_cleanup",
+        transactionBase64: firstBatch.transactionBase64,
+        advisoryTitle,
+        submitMode: "rpc",
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        mode: prepared.mode,
+        totalAccounts: prepared.totalAccounts,
+        totalBatches: prepared.batches.length,
+        totalEstimatedReclaimSol: prepared.totalEstimatedReclaimSol,
+        awaitingOnDeviceApproval: true,
+        card,
+      };
+    },
   };
 }
 
@@ -2104,6 +2222,35 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         intervalSeconds: z.number().int().min(60).max(31_536_000).describe("Seconds between rounds (e.g. 86400 for daily)."),
       }),
       execute: executors.previewDcaSchedule,
+    }),
+
+    scanWalletTokenAccounts: tool({
+      description:
+        "Scan the authenticated user's Solana wallet for empty SPL / Token-2022 accounts to reclaim locked rent SOL (~0.00204 SOL each) and tokens eligible to burn-and-close. Renders an interactive selection card where the user can pick accounts or tokens to clean up.",
+      strict: true,
+      inputSchema: z.object({
+        mode: z
+          .enum(["all", "empty", "burnable"])
+          .describe("Scan filter: 'all' (empty + burnable), 'empty' (zero-balance only), or 'burnable' (non-empty dust/tokens)."),
+      }),
+      execute: executors.scanWalletTokenAccounts,
+    }),
+
+    prepareTokenCleanupTransaction: tool({
+      description:
+        "Build an unsigned native SPL Token / Token-2022 transaction to reclaim SOL rent from empty accounts ('close_empty') or burn specific dust tokens and close their accounts ('burn_and_close') with 0% protocol fee for on-device Biometric/PIN signing. Always call scanWalletTokenAccounts first and never pass non-zero valuable tokens unless explicitly confirmed by the user.",
+      strict: true,
+      inputSchema: z.object({
+        mode: z
+          .enum(["close_empty", "burn_and_close"])
+          .describe("'close_empty' (never burns, zero-balance accounts only) or 'burn_and_close' (permanently burns balance + closes account)."),
+        tokenAccounts: z
+          .array(z.string().min(32).max(44))
+          .min(1)
+          .max(48)
+          .describe("Selected token account (ATA) addresses returned by scanWalletTokenAccounts."),
+      }),
+      execute: executors.prepareTokenCleanupTransaction,
     }),
   };
 }

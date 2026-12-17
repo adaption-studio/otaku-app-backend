@@ -986,7 +986,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         expect(search.value[0]?.symbol).toBe("BONK");
       }
 
-      expect(Object.keys(executors).length).toBe(27);
+      expect(Object.keys(executors).length).toBe(29);
       expect(
         Object.keys(
           createOtakuAiTools({
@@ -1000,7 +1000,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
             logger: harness.logger,
           }),
         ).length,
-      ).toBe(27);
+      ).toBe(29);
 
       // Verify AzureOpenAiModelProvider resolves model with API key and fails closed without it
       const configuredProvider = new AzureOpenAiModelProvider(harness.config.ai, harness.logger);
@@ -1733,7 +1733,7 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
         logger: harness.logger,
       });
 
-      expect(voiceKit.definitions.length).toBe(27);
+      expect(voiceKit.definitions.length).toBe(29);
 
       // 1. getTransactionDetails (valid & invalid signature)
       const badTx = await voiceKit.execute("getTransactionDetails", JSON.stringify({ signature: "bad" }));

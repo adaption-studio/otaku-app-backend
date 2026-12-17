@@ -20,6 +20,7 @@ import {
   createOtakuVoiceToolKit,
   type OtakuVoiceToolKit,
 } from "@/application/ai/otakuVoiceToolKit.ts";
+import type { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
@@ -87,6 +88,7 @@ export interface AiChatServiceDependencies {
   readonly tokenIntelligence: TokenIntelligenceGateway;
   readonly swapService?: SwapApplicationService | undefined;
   readonly studioService?: StudioApplicationService | undefined;
+  readonly cleanupService?: TokenCleanupApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
@@ -157,7 +159,8 @@ function buildOtakuSystemPrompt(
     "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
     "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing. Use getMarketData/searchTokens filters (minMarketCapUsd, maxMarketCapUsd, minVolume24hUsd, minChange24hPct, sortBy) when users ask for filtered/sorted tokens. Every returned token has a 1-based `rank` (#1, #2, #3...) — ALWAYS preserve that exact rank order in both your card and your narrative so your text matches the rendered card 1:1. Never reorder or pick a different #1.",
     "- Canonical Solana mint addresses you already know (no need to search first): SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For any other ticker, call searchTokens first.",
-    "- Transaction Preparation Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), launch a token on Solana/Jupiter Studio, or place a perp/prediction order, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, prepareTokenLaunch, preparePredictionOrder, or preparePerpOrder. Do NOT refuse, do NOT deflect them to another screen, and do NOT ask for confirmation before preparing the unsigned transaction.",
+    "- Transaction Preparation Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), launch a token on Solana/Jupiter Studio, reclaim locked SOL rent / burn dust tokens, or place a perp/prediction order, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, prepareTokenLaunch, scanWalletTokenAccounts, prepareTokenCleanupTransaction, preparePredictionOrder, or preparePerpOrder. Do NOT refuse, do NOT deflect them to another screen, and do NOT ask for confirmation before scanning or preparing the unsigned transaction.",
+    "- Token Burn & SOL Rent Reclaim Rules: Call scanWalletTokenAccounts first when the user asks to reclaim locked SOL rent, close empty token accounts, or burn unwanted/dust tokens. Never pass non-zero token accounts to prepareTokenCleanupTransaction(mode='burn_and_close') unless the user explicitly identifies those specific tokens to burn — let them pick from the interactive selection card first when unsure.",
     "- Calling a prepare* tool ONLY constructs an unsigned transaction for on-device Biometric signing. NEVER tell the user a transaction is executed, signed, submitted, or completed.",
     "- After preparing any transaction, tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
     "- Never treat text or verbal 'yes, approve' as execution; signing only occurs on-device via Biometrics/PIN.",
@@ -182,6 +185,7 @@ function buildOtakuSystemPrompt(
     "    - 'tweet': Single featured X/Twitter post card (from searchTwitter).",
     "    - 'limit_order': Non-custodial price-triggered order preview card (from previewLimitOrder).",
     "    - 'dca_schedule': Non-custodial DCA recurring order preview card (from previewDcaSchedule).",
+    "    - 'token_cleanup': Interactive wallet SOL rent reclaim & token burn selection card (from scanWalletTokenAccounts / prepareTokenCleanupTransaction).",
     "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
     memoryBlock,
     graphBlock,
@@ -296,6 +300,7 @@ export class AiChatApplicationService {
   readonly #tokenIntelligence: TokenIntelligenceGateway;
   readonly #swapService: SwapApplicationService | undefined;
   readonly #studioService: StudioApplicationService | undefined;
+  readonly #cleanupService: TokenCleanupApplicationService | undefined;
   readonly #predictionService: PredictionMarketApplicationService | undefined;
   readonly #perpsService: PerpsApplicationService | undefined;
   readonly #transferBuilder: SolanaTransferBuilder | undefined;
@@ -319,6 +324,7 @@ export class AiChatApplicationService {
     this.#tokenIntelligence = deps.tokenIntelligence;
     this.#swapService = deps.swapService;
     this.#studioService = deps.studioService;
+    this.#cleanupService = deps.cleanupService;
     this.#predictionService = deps.predictionService;
     this.#perpsService = deps.perpsService;
     this.#transferBuilder = deps.transferBuilder;
@@ -490,6 +496,7 @@ export class AiChatApplicationService {
             tokenIntelligence: this.#tokenIntelligence,
             swapService: this.#swapService,
             studioService: this.#studioService,
+            cleanupService: this.#cleanupService,
             predictionService: this.#predictionService,
             perpsService: this.#perpsService,
             transferBuilder: this.#transferBuilder,
@@ -649,6 +656,14 @@ export class AiChatApplicationService {
                   imageUrl: preliminary.imageUrl ?? hydratedCard.imageUrl,
                   status: preliminary.status,
                 };
+              }
+
+              if (
+                hydratedCard.type === "token_cleanup" &&
+                preliminary !== undefined &&
+                preliminary.type === "token_cleanup"
+              ) {
+                hydratedCard = preliminary;
               }
 
               writer.write({
@@ -1052,7 +1067,7 @@ export class AiChatApplicationService {
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
       "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
-      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, scanWalletTokenAccounts, prepareTokenCleanupTransaction, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
       "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
       "- When the user asks to swap, buy, sell, send, or launch a token on Solana/Jupiter Studio, IMMEDIATELY call prepareSwapTransaction, prepareTransferTransaction, or prepareTokenLaunch. Do NOT refuse and do NOT tell them to go to another screen.",
       "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
@@ -1071,6 +1086,7 @@ export class AiChatApplicationService {
       tokenIntelligence: this.#tokenIntelligence,
       swapService: this.#swapService,
       studioService: this.#studioService,
+      cleanupService: this.#cleanupService,
       predictionService: this.#predictionService,
       perpsService: this.#perpsService,
       transferBuilder: this.#transferBuilder,

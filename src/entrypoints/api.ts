@@ -12,6 +12,7 @@ import { PushNotificationApplicationService } from "@/application/push/pushUseCa
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
+import { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
@@ -56,6 +57,7 @@ import { RedisFixedWindowRateLimiter } from "@/infrastructure/redis/redisRateLim
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
 import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
+import { SolanaRpcTokenCleanupGateway } from "@/infrastructure/solana/splBurnCloseBuilder.ts";
 import { SolanaRpcTransferBuilder } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import { CloudflareR2AvatarStorage } from "@/infrastructure/storage/r2AvatarStorage.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
@@ -267,6 +269,11 @@ function bootApi(): void {
     gateway: new HttpJupiterStudioGateway(config.jupiter, logger),
   });
 
+  const cleanupService = new TokenCleanupApplicationService({
+    cleanupGateway: new SolanaRpcTokenCleanupGateway(solanaRpcUpstream),
+    portfolioService,
+  });
+
   const predictionService = new PredictionMarketApplicationService({
     gateway: new HttpJupiterPredictionGateway(config.jupiter),
     cache,
@@ -316,6 +323,7 @@ function bootApi(): void {
     tokenIntelligence: tokenIntelligenceClient,
     swapService,
     studioService,
+    cleanupService,
     predictionService,
     perpsService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
@@ -365,6 +373,7 @@ function bootApi(): void {
       rpcTokenService,
       swapService,
       studioService,
+      cleanupService,
       predictionService,
       perpsService,
       realtimeHub,

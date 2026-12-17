@@ -341,6 +341,7 @@ export const cardLoadingSchema = z.object({
     "tweet",
     "limit_order",
     "dca_schedule",
+    "token_cleanup",
   ]),
   toolName: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -415,6 +416,38 @@ export const dcaScheduleCardSchema = z.object({
   status: z.enum(["preview", "active"]).describe("Non-custodial preview status"),
 });
 
+export const tokenCleanupAccountSchema = z.object({
+  tokenAccount: z.string().describe("Associated or SPL token account Base58 address"),
+  mint: z.string().describe("SPL / Token-2022 mint address"),
+  name: z.string().describe("Token display name"),
+  ticker: z.string().describe("Token ticker symbol"),
+  logoUrl: z.string().nullable().describe("Token icon HTTPS URL, or null"),
+  balanceUi: z.number().describe("Human-readable balance in the token account"),
+  rawAmount: z.string().describe("Raw base-unit integer balance string"),
+  decimals: z.number().int().min(0).max(18).describe("Token decimals"),
+  usdValue: z.number().nullable().describe("Estimated USD value of balance, or null"),
+  rentSol: z.number().describe("Reclaimable account rent in SOL (~0.002039)"),
+  tokenProgram: z.enum(["spl_token", "token_2022"]).describe("Owning Solana token program"),
+  isEmpty: z.boolean().describe("True when balance is zero"),
+  canBurn: z.boolean().describe("True when account is eligible for burn+close"),
+  isFrozen: z.boolean().describe("True when frozen by mint authority"),
+  isWrappedSol: z.boolean().describe("True when mint is native Wrapped SOL"),
+  ineligibleReason: z.string().nullable().describe("Reason if non-closable/non-burnable, or null"),
+});
+
+export const tokenCleanupCardSchema = z.object({
+  type: z.literal("token_cleanup"),
+  title: z.string().describe("Card heading, e.g. 'Reclaim SOL & Clean Wallet'"),
+  mode: z.enum(["all", "close_empty", "burn_and_close"]).describe("Active cleanup filter mode"),
+  totalAccounts: z.number().int().nonnegative().describe("Total discovered empty + burnable accounts"),
+  emptyAccountCount: z.number().int().nonnegative().describe("Count of zero-balance closable accounts"),
+  burnableAccountCount: z.number().int().nonnegative().describe("Count of non-zero burnable accounts"),
+  totalReclaimableSol: z.number().nonnegative().describe("Total reclaimable SOL across eligible accounts"),
+  accounts: z.array(tokenCleanupAccountSchema).max(30).describe("Selectable token accounts in wallet"),
+  selectedAccounts: z.array(z.string()).max(48).describe("Pre-selected token account addresses (empty accounts only)"),
+  status: z.enum(["select", "ready"]).describe("Interactive selection or prepared unsigned tx status"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -435,6 +468,7 @@ export const otakuCardSchema = z.union([
   tweetCardSchema,
   limitOrderCardSchema,
   dcaScheduleCardSchema,
+  tokenCleanupCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -503,6 +537,8 @@ export type LimitOrderCardContract = z.infer<typeof limitOrderCardSchema>;
 
 export type DcaScheduleCardContract = z.infer<typeof dcaScheduleCardSchema>;
 
+export type TokenCleanupCardContract = z.infer<typeof tokenCleanupCardSchema>;
+
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("text"),
@@ -524,6 +560,7 @@ export const assistantTxProposalSchema = z.object({
     "perp_order",
     "predict_order",
     "token_launch",
+    "token_cleanup",
     "transaction",
   ]),
   transactionBase64: z

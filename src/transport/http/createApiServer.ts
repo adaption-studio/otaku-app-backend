@@ -1,5 +1,6 @@
 import type { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
 import type { AuthApplicationService } from "@/application/auth/authUseCases.ts";
+import type { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import type { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
 import type { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -29,6 +30,7 @@ import {
 } from "@/transport/http/envelope.ts";
 import { buildAiRoutes } from "@/transport/http/routes/aiRoutes.ts";
 import { buildAuthRoutes } from "@/transport/http/routes/authRoutes.ts";
+import { buildCleanupRoutes } from "@/transport/http/routes/cleanupRoutes.ts";
 import { buildDappRoutes } from "@/transport/http/routes/dappRoutes.ts";
 import { buildMarketRoutes } from "@/transport/http/routes/marketRoutes.ts";
 import { buildPerpsRoutes } from "@/transport/http/routes/perpsRoutes.ts";
@@ -66,6 +68,7 @@ export interface TradingAndWalletHttpServices {
   readonly rpcTokenService?: ScopedRpcTokenService | undefined;
   readonly swapService?: SwapApplicationService | undefined;
   readonly studioService?: StudioApplicationService | undefined;
+  readonly cleanupService?: TokenCleanupApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
@@ -231,6 +234,19 @@ export function createApiServer(
         })
       : undefined;
 
+  const cleanupRoutes =
+    phase1 !== undefined && trading?.cleanupService !== undefined
+      ? buildCleanupRoutes({
+          cleanupService: trading.cleanupService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const predictionRoutes =
     phase1 !== undefined && trading?.predictionService !== undefined
       ? buildPredictionRoutes({
@@ -334,6 +350,7 @@ export function createApiServer(
     ...rpcRoutes,
     ...swapRoutes,
     ...studioRoutes,
+    ...cleanupRoutes,
     ...predictionRoutes,
     ...perpsRoutes,
     ...portfolioRoutes,

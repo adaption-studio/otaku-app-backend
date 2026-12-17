@@ -11,13 +11,13 @@ import { decodeBase58, decodeSolanaPublicKey } from "@/security/base58.ts";
 import { AppError } from "@/shared/errors.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
 
-const SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
+export const SOL_MINT_ADDRESS = "So11111111111111111111111111111111111111112";
 
 const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 
-const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
-const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+export const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 const ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 
@@ -74,12 +74,12 @@ const multipleAccountsReplySchema = z.object({
     .optional(),
 });
 
-interface InstructionAccountSpec {
+export interface InstructionAccountSpec {
   readonly address: string;
   readonly isWritable: boolean;
 }
 
-interface RawInstructionSpec {
+export interface RawInstructionSpec {
   readonly programId: string;
   readonly accounts: readonly InstructionAccountSpec[];
   readonly data: Uint8Array;
@@ -114,7 +114,7 @@ function encodeU32LE(value: number): Uint8Array {
   return new Uint8Array(buf);
 }
 
-function encodeU64LE(value: bigint): Uint8Array {
+export function encodeU64LE(value: bigint): Uint8Array {
   const buf = new ArrayBuffer(8);
 
   new DataView(buf).setBigUint64(0, value, true);
