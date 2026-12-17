@@ -28,6 +28,7 @@ import type { PredictionMarketApplicationService } from "@/application/predictio
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
+import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type {
   AgentMemoryGraphRepository,
   AiLanguageModelProvider,
@@ -93,6 +94,7 @@ export interface AiChatServiceDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly triggerService?: TriggerOrderApplicationService | undefined;
+  readonly yieldService?: YieldApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
@@ -161,7 +163,7 @@ function buildOtakuSystemPrompt(
     "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
     "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing. Use getMarketData/searchTokens filters (minMarketCapUsd, maxMarketCapUsd, minVolume24hUsd, minChange24hPct, sortBy) when users ask for filtered/sorted tokens. Every returned token has a 1-based `rank` (#1, #2, #3...) — ALWAYS preserve that exact rank order in both your card and your narrative so your text matches the rendered card 1:1. Never reorder or pick a different #1.",
     "- Canonical Solana mint addresses you already know (no need to search first): SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For any other ticker, call searchTokens first.",
-    "- Transaction Preparation & Position Management Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), launch a token on Solana/Jupiter Studio, create or cancel real on-chain limit/TP/SL orders or DCA schedules (prepareCreateLimitOrder / getOpenLimitOrders / prepareCancelLimitOrder / prepareCreateDcaOrder / getActiveDcaOrders / prepareCancelDcaOrder), check or claim Studio creator trading fees (getStudioCreatorFees / prepareClaimStudioFees), check or close/claim prediction positions (getMyPredictionPositions / prepareClosePredictionPosition / prepareClaimPredictionWinnings), check or close Phoenix perp positions (getMyPerpPositions / prepareClosePerpPosition), reclaim locked SOL rent / burn dust tokens (scanWalletTokenAccounts / prepareTokenCleanupTransaction), or place a perp/prediction order, IMMEDIATELY call the appropriate tool. Do NOT refuse, do NOT deflect them to another screen, and when closing/claiming a prediction position or cancelling a limit/DCA order without an ID, call getMyPredictionPositions / getOpenLimitOrders / getActiveDcaOrders first. If a Trigger tool responds with requiresTriggerAuth=true, instruct the user to tap the Connect button on the rendered card to sign the one-time Jupiter Trigger authorization challenge.",
+    "- Transaction Preparation & Position Management Tools: When the user asks to swap, buy, sell, or send tokens (e.g. 'swap 1 SOL to USDC', 'send 0.5 SOL to toly.sol'), launch a token on Solana/Jupiter Studio, stake SOL / earn yield / lend USDC or manage staking positions (getSolanaYields / getYieldValidators / getMyYieldPositions / prepareEnterYield / prepareExitYield / prepareManageYield), create or cancel real on-chain limit/TP/SL orders or DCA schedules (prepareCreateLimitOrder / getOpenLimitOrders / prepareCancelLimitOrder / prepareCreateDcaOrder / getActiveDcaOrders / prepareCancelDcaOrder), check or claim Studio creator trading fees (getStudioCreatorFees / prepareClaimStudioFees), check or close/claim prediction positions (getMyPredictionPositions / prepareClosePredictionPosition / prepareClaimPredictionWinnings), check or close Phoenix perp positions (getMyPerpPositions / prepareClosePerpPosition), reclaim locked SOL rent / burn dust tokens (scanWalletTokenAccounts / prepareTokenCleanupTransaction), or place a perp/prediction order, IMMEDIATELY call the appropriate tool. Do NOT refuse, do NOT deflect them to another screen, and when closing/claiming a prediction position, unstaking/claiming yield rewards, or cancelling a limit/DCA order without an ID, call getMyPredictionPositions / getMyYieldPositions / getOpenLimitOrders / getActiveDcaOrders first. If a Trigger tool responds with requiresTriggerAuth=true, instruct the user to tap the Connect button on the rendered card to sign the one-time Jupiter Trigger authorization challenge.",
     "- Token Burn & SOL Rent Reclaim Rules: Call scanWalletTokenAccounts first when the user asks to reclaim locked SOL rent, close empty token accounts, or burn unwanted/dust tokens. Never pass non-zero token accounts to prepareTokenCleanupTransaction(mode='burn_and_close') unless the user explicitly identifies those specific tokens to burn — let them pick from the interactive selection card first when unsure.",
     "- Calling a prepare* tool ONLY constructs an unsigned transaction for on-device Biometric signing. NEVER tell the user a transaction is executed, signed, submitted, or completed.",
     "- After preparing any transaction, tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
@@ -193,6 +195,8 @@ function buildOtakuSystemPrompt(
     "    - 'prediction_positions': Interactive prediction positions & claimable winnings card (from getMyPredictionPositions).",
     "    - 'perp_positions': Interactive open Phoenix Trade perpetual positions card (from getMyPerpPositions).",
     "    - 'studio_fees': Interactive Jupiter Studio creator trading fee balance & claim card (from getStudioCreatorFees / prepareClaimStudioFees).",
+    "    - 'yield_opportunities': Interactive Solana staking & DeFi earn opportunities card with quick-stake controls (from getSolanaYields).",
+    "    - 'yield_positions': Interactive user staking/lending balances & claim/withdraw actions card (from getMyYieldPositions).",
     "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
     memoryBlock,
     graphBlock,
@@ -311,6 +315,7 @@ export class AiChatApplicationService {
   readonly #predictionService: PredictionMarketApplicationService | undefined;
   readonly #perpsService: PerpsApplicationService | undefined;
   readonly #triggerService: TriggerOrderApplicationService | undefined;
+  readonly #yieldService: YieldApplicationService | undefined;
   readonly #transferBuilder: SolanaTransferBuilder | undefined;
   readonly #transactionGateway: TransactionHistoryGateway | undefined;
   readonly #newsSocialGateway: CryptoNewsAndSocialGateway | undefined;
@@ -336,6 +341,7 @@ export class AiChatApplicationService {
     this.#predictionService = deps.predictionService;
     this.#perpsService = deps.perpsService;
     this.#triggerService = deps.triggerService;
+    this.#yieldService = deps.yieldService;
     this.#transferBuilder = deps.transferBuilder;
     this.#transactionGateway = deps.transactionGateway;
     this.#newsSocialGateway = deps.newsSocialGateway;
@@ -509,6 +515,7 @@ export class AiChatApplicationService {
             predictionService: this.#predictionService,
             perpsService: this.#perpsService,
             triggerService: this.#triggerService,
+            yieldService: this.#yieldService,
             transferBuilder: this.#transferBuilder,
             chatRepository: this.#chatRepository,
             transactionGateway: this.#transactionGateway,
@@ -676,7 +683,9 @@ export class AiChatApplicationService {
                   hydratedCard.type === "limit_order" ||
                   hydratedCard.type === "dca_schedule" ||
                   hydratedCard.type === "limit_orders_list" ||
-                  hydratedCard.type === "dca_orders_list") &&
+                  hydratedCard.type === "dca_orders_list" ||
+                  hydratedCard.type === "yield_opportunities" ||
+                  hydratedCard.type === "yield_positions") &&
                 preliminary !== undefined &&
                 preliminary.type === hydratedCard.type
               ) {
@@ -1084,9 +1093,9 @@ export class AiChatApplicationService {
       "Security & Tool Rules:",
       "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
       "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
-      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, prepareCreateLimitOrder, getOpenLimitOrders, prepareCancelLimitOrder, prepareCreateDcaOrder, getActiveDcaOrders, prepareCancelDcaOrder, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, getMyPredictionPositions, prepareClosePredictionPosition, prepareClaimPredictionWinnings, getMyPerpPositions, prepareClosePerpPosition, getStudioCreatorFees, prepareClaimStudioFees, scanWalletTokenAccounts, prepareTokenCleanupTransaction, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
+      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, prepareCreateLimitOrder, getOpenLimitOrders, prepareCancelLimitOrder, prepareCreateDcaOrder, getActiveDcaOrders, prepareCancelDcaOrder, getSolanaYields, getYieldValidators, getMyYieldPositions, prepareEnterYield, prepareExitYield, prepareManageYield, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, getMyPredictionPositions, prepareClosePredictionPosition, prepareClaimPredictionWinnings, getMyPerpPositions, prepareClosePerpPosition, getStudioCreatorFees, prepareClaimStudioFees, scanWalletTokenAccounts, prepareTokenCleanupTransaction, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
       "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
-      "- When the user asks to swap, buy, sell, send, launch a token, create or cancel a limit/TP/SL order or DCA schedule, check/claim Studio creator fees, close a perp position, or close/claim prediction winnings, IMMEDIATELY use the corresponding tool (call getMyPredictionPositions / getOpenLimitOrders / getActiveDcaOrders first if the ID is unknown). Do NOT refuse and do NOT tell them to go to another screen.",
+      "- When the user asks to swap, buy, sell, send, stake SOL / earn yield, launch a token, create or cancel a limit/TP/SL order or DCA schedule, check/claim Studio creator fees, close a perp position, or close/claim prediction winnings, IMMEDIATELY use the corresponding tool (call getMyPredictionPositions / getMyYieldPositions / getOpenLimitOrders / getActiveDcaOrders first if the ID is unknown). Do NOT refuse and do NOT tell them to go to another screen.",
       "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
       "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
       "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
@@ -1107,6 +1116,7 @@ export class AiChatApplicationService {
       predictionService: this.#predictionService,
       perpsService: this.#perpsService,
       triggerService: this.#triggerService,
+      yieldService: this.#yieldService,
       transferBuilder: this.#transferBuilder,
       chatRepository: this.#chatRepository,
       transactionGateway: this.#transactionGateway,

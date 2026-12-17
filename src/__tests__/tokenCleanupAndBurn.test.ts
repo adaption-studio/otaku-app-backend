@@ -693,7 +693,7 @@ describe("SPL Token / Token-2022 Burn & SOL Rent Reclaim", () => {
         logger,
       });
 
-      expect(voiceKit.definitions.length).toBe(42);
+      expect(voiceKit.definitions.length).toBe(48);
 
       const voiceScan = await voiceKit.execute(
         "scanWalletTokenAccounts",

@@ -14,6 +14,7 @@ import type { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
+import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type { AppConfig } from "@/config/environment.ts";
 import type {
   AccessTokenRevocationStore,
@@ -45,6 +46,7 @@ import { buildStudioRoutes } from "@/transport/http/routes/studioRoutes.ts";
 import { buildSwapRoutes } from "@/transport/http/routes/swapRoutes.ts";
 import { buildTriggerRoutes } from "@/transport/http/routes/triggerRoutes.ts";
 import { buildWebhookRoutes } from "@/transport/http/routes/webhookRoutes.ts";
+import { buildYieldRoutes } from "@/transport/http/routes/yieldRoutes.ts";
 import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
 import type { VoiceAgentHub, VoiceSocketData } from "@/transport/ws/voiceAgentHub.ts";
 
@@ -74,6 +76,7 @@ export interface TradingAndWalletHttpServices {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly triggerService?: TriggerOrderApplicationService | undefined;
+  readonly yieldService?: YieldApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
   readonly voiceAgentHub?: VoiceAgentHub | undefined;
 }
@@ -289,6 +292,19 @@ export function createApiServer(
         })
       : undefined;
 
+  const yieldRoutes =
+    phase1 !== undefined && trading?.yieldService !== undefined
+      ? buildYieldRoutes({
+          yieldService: trading.yieldService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const portfolioRoutes =
     phase1 !== undefined && trading?.portfolioService !== undefined
       ? buildPortfolioAndWalletRoutes({
@@ -370,6 +386,7 @@ export function createApiServer(
     ...predictionRoutes,
     ...perpsRoutes,
     ...triggerRoutes,
+    ...yieldRoutes,
     ...portfolioRoutes,
     ...marketRoutes,
     ...webhookRoutes,

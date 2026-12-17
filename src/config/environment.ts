@@ -46,6 +46,8 @@ export interface EnvironmentVariablesInput {
   readonly PHOENIX_API_BASE_URL?: string | undefined;
   readonly PHOENIX_WS_URL?: string | undefined;
   readonly PHOENIX_BUILDER_CODE?: string | undefined;
+  readonly YIELD_XYZ_API_BASE_URL?: string | undefined;
+  readonly YIELD_XYZ_API_KEY?: string | undefined;
   readonly EXPO_PUSH_API_URL?: string | undefined;
   readonly EXPO_ACCESS_TOKEN?: string | undefined;
   readonly AZURE_AI_ENDPOINT?: string | undefined;
@@ -103,6 +105,8 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     PHOENIX_API_BASE_URL: Bun.env["PHOENIX_API_BASE_URL"],
     PHOENIX_WS_URL: Bun.env["PHOENIX_WS_URL"],
     PHOENIX_BUILDER_CODE: Bun.env["PHOENIX_BUILDER_CODE"],
+    YIELD_XYZ_API_BASE_URL: Bun.env["YIELD_XYZ_API_BASE_URL"],
+    YIELD_XYZ_API_KEY: Bun.env["YIELD_XYZ_API_KEY"],
     EXPO_PUSH_API_URL: Bun.env["EXPO_PUSH_API_URL"],
     EXPO_ACCESS_TOKEN: Bun.env["EXPO_ACCESS_TOKEN"],
     AZURE_AI_ENDPOINT: Bun.env["AZURE_AI_ENDPOINT"],
@@ -164,6 +168,11 @@ export interface PhoenixConfig {
   readonly builderCode: string;
 }
 
+export interface YieldXyzConfig {
+  readonly apiBaseUrl: string;
+  readonly apiKey: string;
+}
+
 export interface ExpoPushConfig {
   readonly apiUrl: string;
   readonly accessToken: string;
@@ -215,6 +224,7 @@ export interface AppConfig {
   readonly jupiter: JupiterConfig;
   readonly coingecko: CoingeckoConfig;
   readonly phoenix: PhoenixConfig;
+  readonly yieldXyz: YieldXyzConfig;
   readonly expoPush: ExpoPushConfig;
   readonly ai: AzureAiConfig;
   readonly relate: RelateMemoryConfig;
@@ -267,6 +277,8 @@ const rawEnvSchema = z.object({
   PHOENIX_API_BASE_URL: z.url().default("https://perp-api.phoenix.trade"),
   PHOENIX_WS_URL: z.url().default("wss://perp-api.phoenix.trade/v1/ws"),
   PHOENIX_BUILDER_CODE: z.string().default(""),
+  YIELD_XYZ_API_BASE_URL: z.url().default("https://api.yield.xyz"),
+  YIELD_XYZ_API_KEY: z.string().default(""),
   EXPO_PUSH_API_URL: z.url().default("https://exp.host/--/api/v2/push/send"),
   EXPO_ACCESS_TOKEN: z.string().default(""),
   AZURE_AI_ENDPOINT: z.url().default("https://change-me.services.ai.azure.com/openai/v1"),
@@ -461,6 +473,10 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       baseUrl: data.PHOENIX_API_BASE_URL.replace(/\/+$/u, ""),
       wsUrl: data.PHOENIX_WS_URL,
       builderCode: data.PHOENIX_BUILDER_CODE.trim(),
+    },
+    yieldXyz: {
+      apiBaseUrl: data.YIELD_XYZ_API_BASE_URL.replace(/\/+$/u, ""),
+      apiKey: data.YIELD_XYZ_API_KEY.trim(),
     },
     expoPush: {
       apiUrl: data.EXPO_PUSH_API_URL,

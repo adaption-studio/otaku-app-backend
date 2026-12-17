@@ -642,7 +642,7 @@ describe("Position Management & Jupiter Studio Creator Fees (E2E)", () => {
         logger,
       });
 
-      expect(Object.keys(executors).length).toBe(42);
+      expect(Object.keys(executors).length).toBe(48);
 
       // Prediction positions + close + claim
       const predList = await executors.getMyPredictionPositions();
@@ -717,7 +717,7 @@ describe("Position Management & Jupiter Studio Creator Fees (E2E)", () => {
       expect(proposals.at(-1)?.kind).toBe("studio_claim_fee");
       expect(cards.some((c) => c.type === "studio_fees" && c.status === "ready")).toBe(true);
 
-      // 4. Live Voice Tool Kit Parity (42 declarations + captures proposals without exposing base64)
+      // 4. Live Voice Tool Kit Parity (48 declarations + captures proposals without exposing base64)
       const voiceKit = createOtakuVoiceToolKit({
         walletId: "w_positions_voice",
         publicKey: wallet.publicKey,
@@ -733,7 +733,7 @@ describe("Position Management & Jupiter Studio Creator Fees (E2E)", () => {
         logger,
       });
 
-      expect(voiceKit.definitions.length).toBe(42);
+      expect(voiceKit.definitions.length).toBe(48);
 
       const vPerpClose = await voiceKit.execute(
         "prepareClosePerpPosition",

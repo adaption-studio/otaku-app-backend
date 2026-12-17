@@ -14,6 +14,7 @@ export interface VoiceToolExecutionResult {
   readonly outputJson: string;
   readonly structured: JsonValue;
   readonly txProposal?: AssistantTxProposal | undefined;
+  readonly txProposals?: readonly AssistantTxProposal[] | undefined;
 }
 
 export interface OtakuVoiceToolKit {
@@ -309,6 +310,43 @@ const prepareCreateDcaOrderArgsSchema = z.object({
   dcaMode: z.enum(["time_based", "price_conditional"]).default("time_based"),
   minPriceUsd: z.coerce.number().positive().nullable().default(null),
   maxPriceUsd: z.coerce.number().positive().nullable().default(null),
+});
+
+const getSolanaYieldsArgsSchema = z.object({
+  type: z
+    .enum(["staking", "restaking", "lending", "vault", "liquid-staking"])
+    .nullable()
+    .default(null),
+  token: z.string().max(44).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(12).nullable().default(8),
+});
+
+const getYieldValidatorsArgsSchema = z.object({
+  yieldId: z.string().min(3).max(96),
+  limit: z.coerce.number().int().min(1).max(25).nullable().default(8),
+});
+
+const getMyYieldPositionsArgsSchema = z.object({
+  yieldId: z.string().min(3).max(96).nullable().default(null),
+});
+
+const prepareEnterYieldArgsSchema = z.object({
+  yieldId: z.string().min(3).max(96),
+  amount: z.string().min(1).max(40),
+  validatorAddress: z.string().min(32).max(44).nullable().default(null),
+});
+
+const prepareExitYieldArgsSchema = z.object({
+  yieldId: z.string().min(3).max(96),
+  amount: z.string().min(1).max(40).nullable().default(null),
+  validatorAddress: z.string().min(32).max(44).nullable().default(null),
+});
+
+const prepareManageYieldArgsSchema = z.object({
+  yieldId: z.string().min(3).max(96),
+  action: z.string().min(1).max(64),
+  passthrough: z.string().min(1).max(4096),
+  amount: z.string().min(1).max(40).nullable().default(null),
 });
 
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
@@ -969,6 +1007,97 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
       required: ["orderId"],
     },
   },
+  {
+    type: "function",
+    name: "getSolanaYields",
+    description:
+      "List top live Solana staking, liquid staking (Marinade), and DeFi lending/vault yield opportunities via Yield.xyz.",
+    parameters: {
+      type: "object",
+      properties: {
+        type: {
+          type: ["string", "null"],
+          enum: ["staking", "restaking", "lending", "vault", "liquid-staking", null],
+        },
+        token: { type: ["string", "null"] },
+        limit: { type: ["integer", "null"], minimum: 1, maximum: 12 },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "getYieldValidators",
+    description:
+      "List preferred Solana validators with APY, commission, and TVL for native SOL staking yields.",
+    parameters: {
+      type: "object",
+      properties: {
+        yieldId: { type: "string" },
+        limit: { type: ["integer", "null"], minimum: 1, maximum: 25 },
+      },
+      required: ["yieldId"],
+    },
+  },
+  {
+    type: "function",
+    name: "getMyYieldPositions",
+    description:
+      "Fetch the user's active, exiting, withdrawable, and claimable Solana staking and earn positions.",
+    parameters: {
+      type: "object",
+      properties: {
+        yieldId: { type: ["string", "null"] },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareEnterYield",
+    description:
+      "Build unsigned Solana transaction(s) to stake SOL or deposit into a Yield.xyz yield/vault for on-device Biometric signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        yieldId: { type: "string" },
+        amount: { type: "string" },
+        validatorAddress: { type: ["string", "null"] },
+      },
+      required: ["yieldId", "amount"],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareExitYield",
+    description:
+      "Build unsigned Solana transaction(s) to unstake or withdraw from a Yield.xyz position for on-device Biometric signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        yieldId: { type: "string" },
+        amount: { type: ["string", "null"] },
+        validatorAddress: { type: ["string", "null"] },
+      },
+      required: ["yieldId"],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareManageYield",
+    description:
+      "Build unsigned Solana transaction(s) for a pending Yield.xyz lifecycle action (WITHDRAW, CLAIM_REWARDS, etc.) for on-device Biometric signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        yieldId: { type: "string" },
+        action: { type: "string" },
+        passthrough: { type: "string" },
+        amount: { type: ["string", "null"] },
+      },
+      required: ["yieldId", "action", "passthrough"],
+    },
+  },
 ];
 
 function parseToolArgsObject(rawJson: string): JsonObject | undefined {
@@ -985,6 +1114,7 @@ function serializeSafeResult(
   toolName: string,
   rawOutput: JsonValue,
   txProposal?: AssistantTxProposal | undefined,
+  txProposals?: readonly AssistantTxProposal[] | undefined,
 ): VoiceToolExecutionResult {
   const outputJson = JSON.stringify(rawOutput);
 
@@ -994,6 +1124,12 @@ function serializeSafeResult(
     outputJson,
     structured: rawOutput,
     txProposal,
+    txProposals:
+      txProposals !== undefined && txProposals.length > 0
+        ? txProposals
+        : txProposal !== undefined
+          ? [txProposal]
+          : undefined,
   };
 }
 
@@ -1023,12 +1159,14 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
 
       const executors = readExecutors;
       let capturedProposal: AssistantTxProposal | undefined = undefined;
+      const capturedProposals: AssistantTxProposal[] = [];
 
       const buildTxExecutors = () =>
         createOtakuToolExecutors({
           ...deps,
           onTransactionProposal: (proposal) => {
             capturedProposal = proposal;
+            capturedProposals.push(proposal);
             deps.onTransactionProposal?.(proposal);
           },
         });
@@ -1706,6 +1844,100 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
               toolName,
               normalized.success ? normalized.data : { ok: false },
               capturedProposal,
+              capturedProposals,
+            );
+          }
+
+          case "getSolanaYields": {
+            const parsed = getSolanaYieldsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getSolanaYields arguments.");
+            }
+
+            const result = await executors.getSolanaYields(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "getYieldValidators": {
+            const parsed = getYieldValidatorsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getYieldValidators arguments.");
+            }
+
+            const result = await executors.getYieldValidators(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "getMyYieldPositions": {
+            const parsed = getMyYieldPositionsArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getMyYieldPositions arguments.");
+            }
+
+            const result = await executors.getMyYieldPositions(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareEnterYield": {
+            const parsed = prepareEnterYieldArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareEnterYield arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareEnterYield(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposals[0] ?? capturedProposal,
+              capturedProposals,
+            );
+          }
+
+          case "prepareExitYield": {
+            const parsed = prepareExitYieldArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareExitYield arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareExitYield(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposals[0] ?? capturedProposal,
+              capturedProposals,
+            );
+          }
+
+          case "prepareManageYield": {
+            const parsed = prepareManageYieldArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareManageYield arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareManageYield(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposals[0] ?? capturedProposal,
+              capturedProposals,
             );
           }
 

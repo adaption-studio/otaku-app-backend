@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { createOtakuExtendedToolExecutors } from "@/application/ai/otakuExtendedToolExecutors.ts";
 import { createOtakuTriggerToolExecutors } from "@/application/ai/otakuTriggerToolExecutors.ts";
+import { createOtakuYieldToolExecutors } from "@/application/ai/otakuYieldToolExecutors.ts";
 import {
   buildPerpPositionsCard,
   buildPredictionPositionsCard,
@@ -23,6 +24,7 @@ import type { PredictionMarketApplicationService } from "@/application/predictio
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
+import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type {
   AgentMemoryGraphRepository,
   AiMemoryRepository,
@@ -61,6 +63,7 @@ export interface OtakuAiToolDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly triggerService?: TriggerOrderApplicationService | undefined;
+  readonly yieldService?: YieldApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly chatRepository?: ChatHistoryRepository | undefined;
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
@@ -371,10 +374,20 @@ function finalizeAndEmitProposal(
       | "jupiter_trigger_cancel_price"
       | "jupiter_trigger_create_dca"
       | "jupiter_trigger_cancel_dca"
+      | "yield_xyz_rpc"
       | undefined;
     readonly studioMeta?: { readonly mint: string; readonly content?: string | undefined } | undefined;
     readonly predictionMeta?: { readonly executionContext: JsonObject } | undefined;
     readonly triggerMeta?: { readonly requestId: string; readonly orderId?: string | undefined } | undefined;
+    readonly yieldMeta?:
+      | {
+          readonly transactionId: string;
+          readonly actionId: string;
+          readonly yieldId: string;
+          readonly stepIndex: number;
+          readonly totalSteps: number;
+        }
+      | undefined;
   },
 ): { readonly ok: true; readonly proposal: AssistantTxProposal } | { readonly ok: false; readonly error: string } {
   const cleanTitle = input.advisoryTitle.trim().slice(0, 120);
@@ -388,6 +401,7 @@ function finalizeAndEmitProposal(
     studioMeta: input.studioMeta,
     predictionMeta: input.predictionMeta,
     triggerMeta: input.triggerMeta,
+    yieldMeta: input.yieldMeta,
   });
 
   if (!parsed.success) {
@@ -436,9 +450,19 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
     emitProposal: (proposalInput) => finalizeAndEmitProposal(deps, proposalInput),
   });
 
+  const yieldExecutors = createOtakuYieldToolExecutors({
+    publicKey: deps.publicKey,
+    yieldService: deps.yieldService,
+    onCardLoading: deps.onCardLoading,
+    onPreliminaryCard: deps.onPreliminaryCard,
+    enforcePrepareQuota: () => enforcePrepareQuota(deps),
+    emitProposal: (proposalInput) => finalizeAndEmitProposal(deps, proposalInput),
+  });
+
   return {
     ...extended,
     ...triggerExecutors,
+    ...yieldExecutors,
     agentMemory: async ({
       action,
       key,
@@ -2885,6 +2909,123 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         pairLabel: z.string().max(120).nullable().describe("Optional pair label for approval prompt, or null."),
       }),
       execute: executors.prepareCancelDcaOrder,
+    }),
+
+    getSolanaYields: tool({
+      description:
+        "List top live Solana staking, liquid staking (Marinade mSOL / Native), and DeFi lending/vault yield opportunities (Kamino, Drift) via Yield.xyz, returning an interactive yield_opportunities card.",
+      strict: true,
+      inputSchema: z.object({
+        type: z
+          .enum(["staking", "restaking", "lending", "vault", "liquid-staking"])
+          .nullable()
+          .describe("Optional yield category filter, or null for all Solana yields."),
+        token: z
+          .string()
+          .max(44)
+          .nullable()
+          .describe("Optional token symbol or mint filter (e.g. 'SOL', 'USDC'), or null."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(12)
+          .nullable()
+          .describe("Maximum yields to display (default 8, max 12), or null."),
+      }),
+      execute: executors.getSolanaYields,
+    }),
+
+    getYieldValidators: tool({
+      description:
+        "List top Solana validators (APY, commission, TVL, preferred status) for a native SOL staking yield opportunity that requires validator selection.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z
+          .string()
+          .min(3)
+          .max(96)
+          .describe("Yield.xyz opportunity ID, e.g. 'solana-sol-native-multivalidator-staking'."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(25)
+          .nullable()
+          .describe("Maximum validators to list (default 8), or null."),
+      }),
+      execute: executors.getYieldValidators,
+    }),
+
+    getMyYieldPositions: tool({
+      description:
+        "Fetch the authenticated user's active, entering, exiting, withdrawable, and claimable Solana staking/earn positions across Yield.xyz, returning an interactive yield_positions card.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z
+          .string()
+          .min(3)
+          .max(96)
+          .nullable()
+          .describe("Optional Yield.xyz yieldId filter, or null to scan all Solana positions."),
+      }),
+      execute: executors.getMyYieldPositions,
+    }),
+
+    prepareEnterYield: tool({
+      description:
+        "Build unsigned Solana transaction(s) to stake SOL or deposit into a Yield.xyz Solana yield/vault opportunity for on-device Biometric/PIN signing. Call getSolanaYields first if yieldId is unknown.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z.string().min(3).max(96).describe("Target Yield.xyz Solana opportunity ID."),
+        amount: z
+          .string()
+          .min(1)
+          .max(40)
+          .describe("Human-readable decimal deposit amount (e.g. '1.5' SOL or '100' USDC)."),
+        validatorAddress: z
+          .string()
+          .min(32)
+          .max(44)
+          .nullable()
+          .describe("Optional preferred Solana validator vote address, or null to auto-select top preferred validator."),
+      }),
+      execute: executors.prepareEnterYield,
+    }),
+
+    prepareExitYield: tool({
+      description:
+        "Build unsigned Solana transaction(s) to unstake or withdraw from an active Yield.xyz Solana staking or DeFi position for on-device Biometric/PIN signing.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z.string().min(3).max(96).describe("Yield.xyz opportunity ID to exit."),
+        amount: z
+          .string()
+          .min(1)
+          .max(40)
+          .nullable()
+          .describe("Human-readable decimal amount to withdraw/unstake, or null when full exit applies."),
+        validatorAddress: z
+          .string()
+          .min(32)
+          .max(44)
+          .nullable()
+          .describe("Optional validator address for native stake exits, or null."),
+      }),
+      execute: executors.prepareExitYield,
+    }),
+
+    prepareManageYield: tool({
+      description:
+        "Build unsigned Solana transaction(s) for a pending Yield.xyz lifecycle action (CLAIM_REWARDS, WITHDRAW, CLAIM_UNSTAKED, etc.) from getMyYieldPositions for on-device Biometric/PIN signing.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z.string().min(3).max(96).describe("Yield.xyz opportunity ID."),
+        action: z.string().min(1).max(64).describe("Pending action type returned by getMyYieldPositions."),
+        passthrough: z.string().min(1).max(4096).describe("Pending action passthrough token returned by getMyYieldPositions."),
+        amount: z.string().min(1).max(40).nullable().describe("Optional action amount, or null."),
+      }),
+      execute: executors.prepareManageYield,
     }),
   };
 }

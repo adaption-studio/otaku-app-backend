@@ -15,6 +15,7 @@ import { StudioApplicationService } from "@/application/studio/studioUseCases.ts
 import { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
+import { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
@@ -63,6 +64,7 @@ import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResol
 import { SolanaRpcTokenCleanupGateway } from "@/infrastructure/solana/splBurnCloseBuilder.ts";
 import { SolanaRpcTransferBuilder } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import { CloudflareR2AvatarStorage } from "@/infrastructure/storage/r2AvatarStorage.ts";
+import { HttpYieldXyzGateway } from "@/infrastructure/yield/yieldXyzClient.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
 import { JwtAccessService } from "@/security/jwtService.ts";
 import { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
@@ -299,6 +301,13 @@ function bootApi(): void {
     eventPublisher: realtimeHub,
   });
 
+  const yieldService = new YieldApplicationService({
+    gateway: new HttpYieldXyzGateway(config.yieldXyz, logger),
+    cache,
+    walletEvents: realtimeHub,
+    logger,
+  });
+
   const relateMemoryGraph =
     config.relate.httpUrl.length > 0
       ? new HttpRelateMemoryRepository(config.relate, logger)
@@ -340,6 +349,7 @@ function bootApi(): void {
     predictionService,
     perpsService,
     triggerService,
+    yieldService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
     transactionGateway: heliusClient,
     newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger, {
@@ -391,6 +401,7 @@ function bootApi(): void {
       predictionService,
       perpsService,
       triggerService,
+      yieldService,
       realtimeHub,
       voiceAgentHub,
     },

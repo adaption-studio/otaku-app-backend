@@ -347,6 +347,8 @@ export const cardLoadingSchema = z.object({
     "studio_fees",
     "limit_orders_list",
     "dca_orders_list",
+    "yield_opportunities",
+    "yield_positions",
   ]),
   toolName: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -576,6 +578,65 @@ export const dcaOrdersListCardSchema = z.object({
   orders: z.array(dcaOrdersListItemSchema).max(20).describe("Active Jupiter Trigger V2 DCA orders"),
 });
 
+export const yieldOpportunityCardItemSchema = z.object({
+  id: z.string().describe("Yield.xyz opportunity identifier, e.g. 'solana-sol-native-multivalidator-staking'"),
+  name: z.string().describe("Human-readable yield title"),
+  providerId: z.string().describe("Protocol or provider identifier"),
+  mechanicsType: z
+    .enum(["staking", "restaking", "lending", "vault", "liquid-staking", "other"])
+    .describe("Yield category"),
+  apyPct: z.number().describe("Annualized yield percentage (e.g. 7.2 for 7.2%)"),
+  rateType: z.string().describe("APY or APR label"),
+  tvlUsd: z.number().nullable().describe("Total Value Locked in USD, or null"),
+  tokenSymbol: z.string().describe("Deposit token symbol"),
+  tokenAddress: z.string().describe("Deposit token mint address"),
+  tokenLogoUri: z.string().nullable().describe("Deposit token HTTPS icon URL, or null"),
+  logoUri: z.string().nullable().describe("Protocol HTTPS logo URL, or null"),
+  canEnter: z.boolean().describe("Whether deposits are open"),
+  requiresValidatorSelection: z.boolean().describe("Whether validator selection is required"),
+  cooldownDays: z.number().nullable().describe("Unstaking cooldown days, or null"),
+  defaultValidatorAddress: z.string().nullable().optional().describe("Pre-resolved preferred validator address if known"),
+});
+
+export const yieldOpportunitiesCardSchema = z.object({
+  type: z.literal("yield_opportunities"),
+  title: z.string().describe("Card heading, e.g. 'Solana Yield & Staking'"),
+  subtitle: z.string().nullable().describe("Optional filter context subtitle, or null"),
+  opportunities: z.array(yieldOpportunityCardItemSchema).max(12).describe("Top Solana staking and earn yields"),
+});
+
+export const yieldPositionPendingActionSchema = z.object({
+  intent: z.string().describe("Pending action intent"),
+  type: z.string().describe("Pending action identifier such as WITHDRAW or CLAIM_REWARDS"),
+  passthrough: z.string().describe("Yield.xyz passthrough cursor for POST /v1/actions/manage"),
+  amount: z.string().nullable().describe("Claimable or withdrawable token amount, or null"),
+});
+
+export const yieldPositionCardItemSchema = z.object({
+  yieldId: z.string().describe("Yield.xyz opportunity ID"),
+  yieldName: z.string().describe("Human-readable yield title"),
+  providerId: z.string().describe("Protocol identifier"),
+  balanceType: z.string().describe("Position state: active, entering, exiting, withdrawable, claimable, or locked"),
+  amount: z.string().describe("Human-readable token balance amount"),
+  amountUsd: z.number().nullable().describe("Current USD value, or null"),
+  apyPct: z.number().nullable().describe("Estimated APY/APR percentage, or null"),
+  isEarning: z.boolean().describe("True while actively earning rewards"),
+  availableDate: z.string().nullable().describe("Estimated unlock ISO date when exiting, or null"),
+  tokenSymbol: z.string().describe("Asset ticker symbol"),
+  tokenLogoUri: z.string().nullable().describe("Asset HTTPS icon URL, or null"),
+  validatorAddress: z.string().nullable().describe("Delegated validator address, or null"),
+  validatorName: z.string().nullable().describe("Delegated validator display name, or null"),
+  pendingActions: z.array(yieldPositionPendingActionSchema).max(6).describe("Executable claim/withdraw actions"),
+});
+
+export const yieldPositionsCardSchema = z.object({
+  type: z.literal("yield_positions"),
+  title: z.string().describe("Card heading, e.g. 'Your Solana Yield Positions'"),
+  walletAddress: z.string().describe("Authenticated Solana wallet public key"),
+  totalUsd: z.number().nonnegative().describe("Total USD value across active/exiting yield positions"),
+  positions: z.array(yieldPositionCardItemSchema).max(25).describe("User staking and DeFi yield positions"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -602,6 +663,8 @@ export const otakuCardSchema = z.union([
   studioFeesCardSchema,
   limitOrdersListCardSchema,
   dcaOrdersListCardSchema,
+  yieldOpportunitiesCardSchema,
+  yieldPositionsCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -686,6 +749,16 @@ export type LimitOrdersListCardContract = z.infer<typeof limitOrdersListCardSche
 
 export type DcaOrdersListCardContract = z.infer<typeof dcaOrdersListCardSchema>;
 
+export type YieldOpportunityCardItemContract = z.infer<typeof yieldOpportunityCardItemSchema>;
+
+export type YieldOpportunitiesCardContract = z.infer<typeof yieldOpportunitiesCardSchema>;
+
+export type YieldPositionPendingActionContract = z.infer<typeof yieldPositionPendingActionSchema>;
+
+export type YieldPositionCardItemContract = z.infer<typeof yieldPositionCardItemSchema>;
+
+export type YieldPositionsCardContract = z.infer<typeof yieldPositionsCardSchema>;
+
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("text"),
@@ -716,6 +789,9 @@ export const assistantTxProposalSchema = z.object({
     "limit_order_cancel",
     "dca_order_create",
     "dca_order_cancel",
+    "yield_enter",
+    "yield_exit",
+    "yield_manage",
     "transaction",
   ]),
   transactionBase64: z
@@ -734,6 +810,7 @@ export const assistantTxProposalSchema = z.object({
       "jupiter_trigger_cancel_price",
       "jupiter_trigger_create_dca",
       "jupiter_trigger_cancel_dca",
+      "yield_xyz_rpc",
     ])
     .optional(),
   studioMeta: z
@@ -751,6 +828,15 @@ export const assistantTxProposalSchema = z.object({
     .object({
       requestId: z.string().trim().min(1).max(128),
       orderId: z.string().trim().min(1).max(128).optional(),
+    })
+    .optional(),
+  yieldMeta: z
+    .object({
+      transactionId: z.string().trim().min(1).max(128),
+      actionId: z.string().trim().min(1).max(128),
+      yieldId: z.string().trim().min(1).max(128),
+      stepIndex: z.number().int().min(0),
+      totalSteps: z.number().int().min(1),
     })
     .optional(),
 });

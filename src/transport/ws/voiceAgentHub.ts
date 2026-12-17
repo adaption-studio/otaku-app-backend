@@ -818,8 +818,15 @@ export class VoiceAgentHub {
 
     session.pendingCallIds.delete(callId);
 
-    if (outcome.txProposal !== undefined) {
-      const sanitizedJson: JsonValue = JSON.parse(JSON.stringify(outcome.txProposal));
+    const proposalsToSend =
+      outcome.txProposals !== undefined && outcome.txProposals.length > 0
+        ? outcome.txProposals
+        : outcome.txProposal !== undefined
+          ? [outcome.txProposal]
+          : [];
+
+    for (const proposalItem of proposalsToSend) {
+      const sanitizedJson: JsonValue = JSON.parse(JSON.stringify(proposalItem));
       const parsedProposal = jsonValueSchema.safeParse(sanitizedJson);
 
       if (parsedProposal.success) {

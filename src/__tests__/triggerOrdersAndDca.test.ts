@@ -916,7 +916,7 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
         expect(afterRefresh.ok).toBe(true);
         expect(upstream.getRefreshCount()).toBeGreaterThanOrEqual(1);
 
-        // 9. Chat & Voice 42-tool integration
+        // 9. Chat & Voice 48-tool integration
         const cards: OtakuCardContract[] = [];
         const proposals: AssistantTxProposal[] = [];
         const loadingEvents: CardLoadingContract[] = [];
@@ -980,8 +980,8 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
 
         const authTools = createOtakuToolExecutors(authAiDeps);
 
-        expect(Object.keys(authTools).length).toBe(42);
-        expect(Object.keys(createOtakuAiTools(authAiDeps)).length).toBe(42);
+        expect(Object.keys(authTools).length).toBe(48);
+        expect(Object.keys(createOtakuAiTools(authAiDeps)).length).toBe(48);
 
         const aiCreateLimit = await authTools.prepareCreateLimitOrder({
           orderKind: "single",
@@ -1075,10 +1075,10 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
           ),
         ).toBe(true);
 
-        // Live Voice ToolKit parity (42 tools + captures proposal without leaking raw base64)
+        // Live Voice ToolKit parity (48 tools + captures proposal without leaking raw base64)
         const voiceKit = createOtakuVoiceToolKit(authAiDeps);
 
-        expect(voiceKit.definitions.length).toBe(42);
+        expect(voiceKit.definitions.length).toBe(48);
 
         const vLimit = await voiceKit.execute(
           "prepareCreateLimitOrder",
