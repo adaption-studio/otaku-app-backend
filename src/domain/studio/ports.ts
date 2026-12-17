@@ -60,6 +60,24 @@ export interface StudioPoolAddresses {
   readonly dammV2PoolAddress: string | null;
 }
 
+export interface StudioCreatorFeeBalance {
+  readonly poolAddress: string;
+  readonly unclaimedRaw: string;
+  readonly totalRaw: string;
+}
+
+export interface ClaimStudioCreatorFeeInput {
+  readonly ownerPublicKey: string;
+  readonly poolAddress: string;
+  readonly maxQuoteAmount: number;
+}
+
+export interface PreparedStudioFeeClaim {
+  readonly transactionBase64: string;
+  readonly poolAddress: string;
+  readonly maxQuoteAmount: number;
+}
+
 export interface JupiterStudioGateway {
   prepareTokenLaunch(
     input: CreateStudioTokenInput,
@@ -68,4 +86,8 @@ export interface JupiterStudioGateway {
     input: SubmitStudioTokenInput,
   ): Promise<Result<SubmittedStudioTokenLaunch, AppError>>;
   getPoolAddressesByMint(mint: string): Promise<Result<StudioPoolAddresses, AppError>>;
+  getCreatorFees(poolAddress: string): Promise<Result<StudioCreatorFeeBalance, AppError>>;
+  prepareClaimCreatorFees(
+    input: ClaimStudioCreatorFeeInput,
+  ): Promise<Result<PreparedStudioFeeClaim, AppError>>;
 }

@@ -3,6 +3,14 @@ import { z } from "zod";
 
 import { createOtakuExtendedToolExecutors } from "@/application/ai/otakuExtendedToolExecutors.ts";
 import {
+  buildPerpPositionsCard,
+  buildPredictionPositionsCard,
+  buildStudioFeesCard,
+  extractPerpPositions,
+  formatFixedDecimalWithoutScientific,
+  normalizePerpMarketBaseSymbol,
+} from "@/application/ai/positionCardMappers.ts";
+import {
   containsPotentialSecret,
   recordExplicitGraphMemory,
 } from "@/application/ai/memoryExtractionService.ts";
@@ -36,7 +44,7 @@ import type { Clock, RateLimiter } from "@/domain/shared/ports.ts";
 import { parseDecimalToBaseUnits } from "@/infrastructure/solana/solanaTransferBuilder.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { decodeSolanaPublicKey } from "@/security/base58.ts";
-import { jsonValueSchema, type JsonValue } from "@/shared/json.ts";
+import { jsonValueSchema, type JsonObject, type JsonValue } from "@/shared/json.ts";
 
 export interface OtakuAiToolDependencies {
   readonly walletId: string;
@@ -352,8 +360,9 @@ function finalizeAndEmitProposal(
     readonly kind: AssistantTxProposal["kind"];
     readonly transactionBase64: string;
     readonly advisoryTitle: string;
-    readonly submitMode?: "rpc" | "jupiter_studio" | undefined;
+    readonly submitMode?: "rpc" | "jupiter_studio" | "jupiter_prediction" | undefined;
     readonly studioMeta?: { readonly mint: string; readonly content?: string | undefined } | undefined;
+    readonly predictionMeta?: { readonly executionContext: JsonObject } | undefined;
   },
 ): { readonly ok: true; readonly proposal: AssistantTxProposal } | { readonly ok: false; readonly error: string } {
   const cleanTitle = input.advisoryTitle.trim().slice(0, 120);
@@ -365,6 +374,7 @@ function finalizeAndEmitProposal(
     advisoryTitle: cleanTitle.length > 0 ? cleanTitle : undefined,
     submitMode: input.submitMode,
     studioMeta: input.studioMeta,
+    predictionMeta: input.predictionMeta,
   });
 
   if (!parsed.success) {
@@ -1785,6 +1795,413 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
         card,
       };
     },
+
+    getMyPredictionPositions: async () => {
+      if (deps.predictionService === undefined) {
+        return { ok: false, error: "Prediction markets are currently unavailable." };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "prediction_positions",
+        toolName: "getMyPredictionPositions",
+        label: "Loading your prediction positions…",
+        status: "loading",
+      });
+
+      const result = await deps.predictionService.getPositionsForWallet(deps.publicKey);
+
+      if (!result.ok) {
+        return { ok: false, error: result.error.message };
+      }
+
+      const card = buildPredictionPositionsCard(deps.publicKey, result.value);
+
+      deps.onPreliminaryCard?.(card);
+
+      return {
+        ok: true,
+        openCount: card.openCount,
+        claimableCount: card.claimableCount,
+        totalValueUsd: card.totalValueUsd,
+        totalPnlUsd: card.totalPnlUsd,
+        positions: card.positions,
+        card,
+      };
+    },
+
+    prepareClosePredictionPosition: async ({
+      positionPubkey,
+      marketTitle = null,
+    }: {
+      readonly positionPubkey: string;
+      readonly marketTitle?: string | null | undefined;
+    }) => {
+      if (deps.predictionService === undefined) {
+        return { ok: false, error: "Prediction position closing is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const cleanPos = positionPubkey.trim();
+
+      if (!decodeSolanaPublicKey(cleanPos).ok) {
+        return { ok: false, error: "Invalid Solana prediction positionPubkey address." };
+      }
+
+      const closed = await deps.predictionService.closePosition(deps.publicKey, cleanPos);
+
+      if (!closed.ok) {
+        return { ok: false, error: closed.error.message };
+      }
+
+      const ctx = closed.value.executionContext;
+      const hasContext = ctx !== undefined && Object.keys(ctx).length > 0;
+      const cleanLabel = marketTitle?.trim().slice(0, 64);
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "predict_close",
+        transactionBase64: closed.value.transaction,
+        advisoryTitle:
+          cleanLabel !== undefined && cleanLabel.length > 0
+            ? `Close Prediction: ${cleanLabel}`
+            : `Close Prediction (${cleanPos.slice(0, 6)}…)`,
+        submitMode: hasContext ? "jupiter_prediction" : "rpc",
+        predictionMeta: hasContext && ctx !== undefined ? { executionContext: ctx } : undefined,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        positionPubkey: cleanPos,
+      };
+    },
+
+    prepareClaimPredictionWinnings: async ({
+      positionPubkey,
+      marketTitle = null,
+    }: {
+      readonly positionPubkey: string;
+      readonly marketTitle?: string | null | undefined;
+    }) => {
+      if (deps.predictionService === undefined) {
+        return { ok: false, error: "Prediction winnings claim is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const cleanPos = positionPubkey.trim();
+
+      if (!decodeSolanaPublicKey(cleanPos).ok) {
+        return { ok: false, error: "Invalid Solana prediction positionPubkey address." };
+      }
+
+      const claimed = await deps.predictionService.claimPosition(deps.publicKey, cleanPos);
+
+      if (!claimed.ok) {
+        return { ok: false, error: claimed.error.message };
+      }
+
+      const ctx = claimed.value.executionContext;
+      const hasContext = ctx !== undefined && Object.keys(ctx).length > 0;
+      const cleanLabel = marketTitle?.trim().slice(0, 64);
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "predict_claim",
+        transactionBase64: claimed.value.transaction,
+        advisoryTitle:
+          cleanLabel !== undefined && cleanLabel.length > 0
+            ? `Claim Winnings: ${cleanLabel}`
+            : `Claim Prediction Winnings (${cleanPos.slice(0, 6)}…)`,
+        submitMode: hasContext ? "jupiter_prediction" : "rpc",
+        predictionMeta: hasContext && ctx !== undefined ? { executionContext: ctx } : undefined,
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        positionPubkey: cleanPos,
+      };
+    },
+
+    getMyPerpPositions: async () => {
+      if (deps.perpsService === undefined) {
+        return { ok: false, error: "Perpetual futures positions are currently unavailable." };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "perp_positions",
+        toolName: "getMyPerpPositions",
+        label: "Loading your Phoenix perp positions…",
+        status: "loading",
+      });
+
+      const stateResult = await deps.perpsService.getTraderState(deps.publicKey);
+
+      if (!stateResult.ok) {
+        return { ok: false, error: stateResult.error.message };
+      }
+
+      const card = buildPerpPositionsCard(deps.publicKey, stateResult.value);
+
+      deps.onPreliminaryCard?.(card);
+
+      return {
+        ok: true,
+        openCount: card.openCount,
+        totalNotionalUsd: card.totalNotionalUsd,
+        totalUnrealizedPnlUsd: card.totalUnrealizedPnlUsd,
+        positions: card.positions,
+        card,
+      };
+    },
+
+    prepareClosePerpPosition: async ({
+      symbol,
+      size = null,
+      closePct = null,
+      maxSlippageBps = null,
+    }: {
+      readonly symbol: string;
+      readonly size?: string | null | undefined;
+      readonly closePct?: number | null | undefined;
+      readonly maxSlippageBps?: number | null | undefined;
+    }) => {
+      if (deps.perpsService === undefined) {
+        return { ok: false, error: "Perpetual position closing is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      const normalizedBase = normalizePerpMarketBaseSymbol(symbol);
+
+      if (normalizedBase.length < 2) {
+        return { ok: false, error: "Invalid perp market symbol." };
+      }
+
+      const stateResult = await deps.perpsService.getTraderState(deps.publicKey);
+
+      if (!stateResult.ok) {
+        return { ok: false, error: stateResult.error.message };
+      }
+
+      const openPositions = extractPerpPositions(stateResult.value);
+      const matched = openPositions.find((pos) => pos.symbol === normalizedBase);
+
+      if (matched === undefined) {
+        return {
+          ok: false,
+          error: `No open ${normalizedBase}-PERP position found for your wallet.`,
+        };
+      }
+
+      const pctFactor = closePct !== null ? Math.max(1, Math.min(100, closePct)) / 100 : 1;
+      let closeSizeStr: string;
+
+      if (size !== null && size.trim().length > 0) {
+        const parsedSize = Number(size.trim());
+
+        if (!Number.isFinite(parsedSize) || parsedSize <= 0) {
+          return { ok: false, error: "Close size must be a positive decimal." };
+        }
+
+        const clamped = Math.min(parsedSize, matched.sizeBase);
+        closeSizeStr = formatFixedDecimalWithoutScientific(clamped);
+      } else {
+        closeSizeStr = formatFixedDecimalWithoutScientific(matched.sizeBase * pctFactor);
+      }
+
+      if (Number(closeSizeStr) <= 0) {
+        return { ok: false, error: "Computed close size is zero." };
+      }
+
+      const closingSide: "sell" | "buy" = matched.side === "long" ? "sell" : "buy";
+      const orderSymbol = `${normalizedBase}-PERP`;
+
+      const built = await deps.perpsService.buildIsolatedMarketOrder({
+        authority: deps.publicKey,
+        symbol: orderSymbol,
+        side: closingSide,
+        size: closeSizeStr,
+        reduceOnly: true,
+        maxSlippageBps: maxSlippageBps ?? undefined,
+      });
+
+      if (!built.ok) {
+        return { ok: false, error: built.error.message };
+      }
+
+      const txField = txStringFieldSchema.safeParse(built.value);
+
+      if (!txField.success) {
+        return {
+          ok: false,
+          error: "Phoenix Trade did not return a serialized unsigned close transaction.",
+        };
+      }
+
+      const txBase64 =
+        "transaction" in txField.data
+          ? txField.data.transaction
+          : txField.data.serializedTransaction;
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "perp_close",
+        transactionBase64: txBase64,
+        advisoryTitle: `Close ${closeSizeStr} ${orderSymbol} (${matched.side.toUpperCase()})`,
+        submitMode: "rpc",
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        symbol: orderSymbol,
+        positionSide: matched.side,
+        closingSide,
+        size: closeSizeStr,
+        reduceOnly: true,
+      };
+    },
+
+    getStudioCreatorFees: async ({
+      mint = null,
+      poolAddress = null,
+      quoteSymbol = null,
+    }: {
+      readonly mint?: string | null | undefined;
+      readonly poolAddress?: string | null | undefined;
+      readonly quoteSymbol?: "USDC" | "SOL" | null | undefined;
+    }) => {
+      if (deps.studioService === undefined) {
+        return { ok: false, error: "Jupiter Studio creator fee lookup is currently unavailable." };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "studio_fees",
+        toolName: "getStudioCreatorFees",
+        label: "Checking Jupiter Studio creator fees…",
+        status: "loading",
+      });
+
+      const feeResult = await deps.studioService.getCreatorFees({
+        mint: mint ?? undefined,
+        poolAddress: poolAddress ?? undefined,
+        quoteSymbol: quoteSymbol ?? undefined,
+      });
+
+      if (!feeResult.ok) {
+        return { ok: false, error: feeResult.error.message };
+      }
+
+      const card = buildStudioFeesCard(feeResult.value, "view");
+
+      deps.onPreliminaryCard?.(card);
+
+      return {
+        ok: true,
+        ...feeResult.value,
+        card,
+      };
+    },
+
+    prepareClaimStudioFees: async ({
+      mint = null,
+      poolAddress = null,
+      maxQuoteAmount = null,
+      quoteSymbol = null,
+    }: {
+      readonly mint?: string | null | undefined;
+      readonly poolAddress?: string | null | undefined;
+      readonly maxQuoteAmount?: number | null | undefined;
+      readonly quoteSymbol?: "USDC" | "SOL" | null | undefined;
+    }) => {
+      if (deps.studioService === undefined) {
+        return { ok: false, error: "Jupiter Studio fee claiming is currently unavailable." };
+      }
+
+      const rateError = await enforcePrepareQuota(deps);
+
+      if (rateError !== undefined) {
+        return { ok: false, error: rateError };
+      }
+
+      deps.onCardLoading?.({
+        cardType: "studio_fees",
+        toolName: "prepareClaimStudioFees",
+        label: "Building Jupiter Studio fee claim transaction…",
+        status: "loading",
+      });
+
+      const prepared = await deps.studioService.prepareClaimCreatorFees({
+        ownerPublicKey: deps.publicKey,
+        mint: mint ?? undefined,
+        poolAddress: poolAddress ?? undefined,
+        maxQuoteAmount: maxQuoteAmount ?? undefined,
+        quoteSymbol: quoteSymbol ?? undefined,
+      });
+
+      if (!prepared.ok) {
+        return { ok: false, error: prepared.error.message };
+      }
+
+      const summary = prepared.value.summary;
+      const card = buildStudioFeesCard(summary, "ready");
+
+      deps.onPreliminaryCard?.(card);
+
+      const emitted = finalizeAndEmitProposal(deps, {
+        kind: "studio_claim_fee",
+        transactionBase64: prepared.value.transactionBase64,
+        advisoryTitle: `Claim ${summary.unclaimedUi.toFixed(summary.quoteDecimals === 9 ? 4 : 2)} ${summary.quoteSymbol} Studio Fees`,
+        submitMode: "rpc",
+      });
+
+      if (!emitted.ok) {
+        return { ok: false, error: emitted.error };
+      }
+
+      return {
+        ok: true,
+        proposalId: emitted.proposal.id,
+        kind: emitted.proposal.kind,
+        awaitingOnDeviceApproval: true,
+        poolAddress: summary.poolAddress,
+        mintAddress: summary.mintAddress,
+        maxQuoteAmount: prepared.value.maxQuoteAmount,
+        unclaimedUi: summary.unclaimedUi,
+        quoteSymbol: summary.quoteSymbol,
+        card,
+      };
+    },
   };
 }
 
@@ -2251,6 +2668,112 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .describe("Selected token account (ATA) addresses returned by scanWalletTokenAccounts."),
       }),
       execute: executors.prepareTokenCleanupTransaction,
+    }),
+
+    getMyPredictionPositions: tool({
+      description:
+        "Fetch all open, settled, and claimable Jupiter/Polymarket prediction positions for the authenticated user's wallet, returning an interactive prediction_positions card with positionPubkey values and Close/Claim actions.",
+      strict: true,
+      inputSchema: z.object({}),
+      execute: executors.getMyPredictionPositions,
+    }),
+
+    prepareClosePredictionPosition: tool({
+      description:
+        "Build an unsigned non-custodial transaction to close an active prediction market position before resolution for on-device Biometric/PIN signing. Call getMyPredictionPositions first if you do not have the exact positionPubkey.",
+      strict: true,
+      inputSchema: z.object({
+        positionPubkey: z
+          .string()
+          .min(32)
+          .max(44)
+          .describe("On-chain Jupiter Prediction position PDA address."),
+        marketTitle: z
+          .string()
+          .max(120)
+          .nullable()
+          .describe("Optional short market title label for the approval prompt, or null."),
+      }),
+      execute: executors.prepareClosePredictionPosition,
+    }),
+
+    prepareClaimPredictionWinnings: tool({
+      description:
+        "Build an unsigned non-custodial transaction to claim/cash out winning prediction market payouts for on-device Biometric/PIN signing. Call getMyPredictionPositions first if you do not have the exact positionPubkey.",
+      strict: true,
+      inputSchema: z.object({
+        positionPubkey: z
+          .string()
+          .min(32)
+          .max(44)
+          .describe("Claimable winning Jupiter Prediction position PDA address."),
+        marketTitle: z
+          .string()
+          .max(120)
+          .nullable()
+          .describe("Optional short market title label, or null."),
+      }),
+      execute: executors.prepareClaimPredictionWinnings,
+    }),
+
+    getMyPerpPositions: tool({
+      description:
+        "Fetch all open Phoenix Trade perpetual futures positions, unrealized PnL, entry/mark prices, and leverage for the authenticated user's wallet, returning an interactive perp_positions card.",
+      strict: true,
+      inputSchema: z.object({}),
+      execute: executors.getMyPerpPositions,
+    }),
+
+    prepareClosePerpPosition: tool({
+      description:
+        "Build an unsigned reduce-only Phoenix Trade market close transaction to close all or part of an open perpetual futures position (e.g. 'Close my SOL-PERP long') for on-device Biometric/PIN signing. Automatically resolves the opposite closing side from current trader state.",
+      strict: true,
+      inputSchema: z.object({
+        symbol: z.string().min(2).max(24).describe("Perp market symbol such as 'SOL-PERP', 'SOL', or 'BTC-PERP'."),
+        size: z
+          .string()
+          .max(24)
+          .nullable()
+          .describe("Optional explicit base size to close (e.g. '1.5'), or null to close using closePct / full size."),
+        closePct: z
+          .number()
+          .min(1)
+          .max(100)
+          .nullable()
+          .describe("Optional percentage of open position to close (1-100), or null for 100%."),
+        maxSlippageBps: z.number().int().min(1).max(2_500).nullable().describe("Max slippage in bps, or null."),
+      }),
+      execute: executors.prepareClosePerpPosition,
+    }),
+
+    getStudioCreatorFees: tool({
+      description:
+        "Check unclaimed and total creator trading fees for a token launched on Jupiter Studio Dynamic Bonding Curve (pass token mint address or DBC poolAddress).",
+      strict: true,
+      inputSchema: z.object({
+        mint: z.string().min(32).max(44).nullable().describe("Launched token mint address, or null if poolAddress is provided."),
+        poolAddress: z.string().min(32).max(44).nullable().describe("DBC pool address, or null to auto-resolve from mint."),
+        quoteSymbol: z.enum(["USDC", "SOL"]).nullable().describe("Quote fee unit ('USDC' default or 'SOL'), or null."),
+      }),
+      execute: executors.getStudioCreatorFees,
+    }),
+
+    prepareClaimStudioFees: tool({
+      description:
+        "Build an unsigned non-custodial transaction to claim accrued creator trading fees from a Jupiter Studio Dynamic Bonding Curve pool for on-device Biometric/PIN approval.",
+      strict: true,
+      inputSchema: z.object({
+        mint: z.string().min(32).max(44).nullable().describe("Launched token mint address, or null if poolAddress is provided."),
+        poolAddress: z.string().min(32).max(44).nullable().describe("DBC pool address, or null to auto-resolve from mint."),
+        maxQuoteAmount: z
+          .number()
+          .int()
+          .positive()
+          .nullable()
+          .describe("Optional integer base-unit fee cap, or null to claim full unclaimed balance."),
+        quoteSymbol: z.enum(["USDC", "SOL"]).nullable().describe("Quote fee unit ('USDC' default or 'SOL'), or null."),
+      }),
+      execute: executors.prepareClaimStudioFees,
     }),
   };
 }

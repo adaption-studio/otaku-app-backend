@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { jsonValueSchema } from "@/shared/json.ts";
+import { jsonObjectSchema, jsonValueSchema } from "@/shared/json.ts";
 
 /**
  * Strict AI SDK v7 `Output.object()` schemas compatible with OpenAI / Azure strict JSON Schema:
@@ -342,6 +342,9 @@ export const cardLoadingSchema = z.object({
     "limit_order",
     "dca_schedule",
     "token_cleanup",
+    "prediction_positions",
+    "perp_positions",
+    "studio_fees",
   ]),
   toolName: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -448,6 +451,71 @@ export const tokenCleanupCardSchema = z.object({
   status: z.enum(["select", "ready"]).describe("Interactive selection or prepared unsigned tx status"),
 });
 
+export const predictionPositionItemSchema = z.object({
+  positionPubkey: z.string().describe("On-chain Jupiter Prediction position PDA address"),
+  marketId: z.string().describe("Prediction market identifier"),
+  eventId: z.string().nullable().describe("Parent event identifier, or null"),
+  title: z.string().describe("Market or event title"),
+  imageUrl: z.string().nullable().describe("Event thumbnail HTTPS URL, or null"),
+  side: z.enum(["yes", "no"]).describe("Held outcome side"),
+  shares: z.string().describe("Formatted share count"),
+  valueUsd: z.number().nullable().describe("Current position value in USD, or null"),
+  pnlUsd: z.number().nullable().describe("Unrealized or realized PnL in USD, or null"),
+  phase: z.enum(["primary", "secondary", "resolved", "cancelled"]).describe("Market settlement phase"),
+  claimable: z.boolean().describe("True when winning payout can be claimed on-chain"),
+  claimed: z.boolean().describe("True when payout has already been claimed"),
+  canClose: z.boolean().describe("True when active position can be exited before resolution"),
+});
+
+export const predictionPositionsCardSchema = z.object({
+  type: z.literal("prediction_positions"),
+  title: z.string().describe("Card heading, e.g. 'Prediction Positions'"),
+  walletAddress: z.string().describe("Authenticated Solana wallet public key"),
+  totalValueUsd: z.number().nonnegative().describe("Total USD value across open prediction positions"),
+  totalPnlUsd: z.number().describe("Total PnL USD across prediction positions"),
+  openCount: z.number().int().nonnegative().describe("Number of active/open positions"),
+  claimableCount: z.number().int().nonnegative().describe("Number of claimable winning positions"),
+  positions: z.array(predictionPositionItemSchema).max(20).describe("User prediction positions"),
+});
+
+export const perpPositionItemSchema = z.object({
+  id: z.string().describe("Unique position row key"),
+  symbol: z.string().describe("Perp base market symbol, e.g. 'SOL'"),
+  side: z.enum(["long", "short"]).describe("Position direction"),
+  sizeBase: z.number().positive().describe("Absolute base position size"),
+  notionalUsd: z.number().nonnegative().describe("Position notional value in USD"),
+  entryPrice: z.number().nonnegative().describe("Average entry price in USD"),
+  markPrice: z.number().nonnegative().describe("Current Phoenix mark price in USD"),
+  unrealizedPnlUsd: z.number().describe("Unrealized PnL in USD"),
+  leverage: z.number().nullable().describe("Isolated leverage multiplier, or null"),
+});
+
+export const perpPositionsCardSchema = z.object({
+  type: z.literal("perp_positions"),
+  title: z.string().describe("Card heading, e.g. 'Phoenix Perp Positions'"),
+  walletAddress: z.string().describe("Authenticated Solana wallet public key"),
+  totalNotionalUsd: z.number().nonnegative().describe("Combined notional exposure in USD"),
+  totalUnrealizedPnlUsd: z.number().describe("Combined unrealized PnL in USD"),
+  openCount: z.number().int().nonnegative().describe("Open perp position count"),
+  positions: z.array(perpPositionItemSchema).max(20).describe("Open Phoenix perpetual positions"),
+});
+
+export const studioFeesCardSchema = z.object({
+  type: z.literal("studio_fees"),
+  title: z.string().describe("Card heading, e.g. 'Jupiter Studio Creator Fees'"),
+  mintAddress: z.string().nullable().describe("Launched token mint address, or null"),
+  poolAddress: z.string().describe("Dynamic Bonding Curve pool address"),
+  tokenName: z.string().nullable().describe("Token display name, or null"),
+  tokenSymbol: z.string().nullable().describe("Token ticker symbol, or null"),
+  quoteSymbol: z.string().describe("Fee quote token symbol, e.g. 'USDC' or 'SOL'"),
+  unclaimedRaw: z.string().describe("Unclaimed quote fee amount in raw base units"),
+  totalRaw: z.string().describe("Cumulative creator share quote fee in raw base units"),
+  unclaimedUi: z.number().nonnegative().describe("Unclaimed creator fees in quote token units"),
+  totalUi: z.number().nonnegative().describe("Cumulative creator fees in quote token units"),
+  canClaim: z.boolean().describe("True when unclaimed creator fees exceed zero"),
+  status: z.enum(["view", "ready"]).describe("Fee balance display or unsigned claim tx ready status"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -469,6 +537,9 @@ export const otakuCardSchema = z.union([
   limitOrderCardSchema,
   dcaScheduleCardSchema,
   tokenCleanupCardSchema,
+  predictionPositionsCardSchema,
+  perpPositionsCardSchema,
+  studioFeesCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -539,6 +610,16 @@ export type DcaScheduleCardContract = z.infer<typeof dcaScheduleCardSchema>;
 
 export type TokenCleanupCardContract = z.infer<typeof tokenCleanupCardSchema>;
 
+export type PredictionPositionItemContract = z.infer<typeof predictionPositionItemSchema>;
+
+export type PredictionPositionsCardContract = z.infer<typeof predictionPositionsCardSchema>;
+
+export type PerpPositionItemContract = z.infer<typeof perpPositionItemSchema>;
+
+export type PerpPositionsCardContract = z.infer<typeof perpPositionsCardSchema>;
+
+export type StudioFeesCardContract = z.infer<typeof studioFeesCardSchema>;
+
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("text"),
@@ -558,9 +639,13 @@ export const assistantTxProposalSchema = z.object({
     "swap",
     "transfer",
     "perp_order",
+    "perp_close",
     "predict_order",
+    "predict_close",
+    "predict_claim",
     "token_launch",
     "token_cleanup",
+    "studio_claim_fee",
     "transaction",
   ]),
   transactionBase64: z
@@ -570,11 +655,16 @@ export const assistantTxProposalSchema = z.object({
     .max(16_384)
     .regex(/^[A-Za-z0-9+/]+={0,2}$/u),
   advisoryTitle: z.string().trim().max(120).optional(),
-  submitMode: z.enum(["rpc", "jupiter_studio"]).optional(),
+  submitMode: z.enum(["rpc", "jupiter_studio", "jupiter_prediction"]).optional(),
   studioMeta: z
     .object({
       mint: z.string().trim().min(32).max(44),
       content: z.string().trim().max(500).optional(),
+    })
+    .optional(),
+  predictionMeta: z
+    .object({
+      executionContext: jsonObjectSchema,
     })
     .optional(),
 });

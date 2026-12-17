@@ -247,6 +247,33 @@ const prepareTokenCleanupArgsSchema = z.object({
   tokenAccounts: z.array(z.string().min(32).max(44)).min(1).max(48),
 });
 
+const emptyArgsSchema = z.object({});
+
+const preparePredictionPositionActionArgsSchema = z.object({
+  positionPubkey: z.string().min(32).max(44),
+  marketTitle: z.string().max(120).nullable().default(null),
+});
+
+const prepareClosePerpPositionArgsSchema = z.object({
+  symbol: z.string().min(2).max(24),
+  size: z.string().max(24).nullable().default(null),
+  closePct: z.coerce.number().min(1).max(100).nullable().default(null),
+  maxSlippageBps: z.coerce.number().int().min(1).max(2_500).nullable().default(null),
+});
+
+const getStudioCreatorFeesArgsSchema = z.object({
+  mint: z.string().min(32).max(44).nullable().default(null),
+  poolAddress: z.string().min(32).max(44).nullable().default(null),
+  quoteSymbol: z.enum(["USDC", "SOL"]).nullable().default(null),
+});
+
+const prepareClaimStudioFeesArgsSchema = z.object({
+  mint: z.string().min(32).max(44).nullable().default(null),
+  poolAddress: z.string().min(32).max(44).nullable().default(null),
+  maxQuoteAmount: z.coerce.number().int().positive().nullable().default(null),
+  quoteSymbol: z.enum(["USDC", "SOL"]).nullable().default(null),
+});
+
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
@@ -709,6 +736,99 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         tokenAccounts: { type: "array", items: { type: "string" } },
       },
       required: ["mode", "tokenAccounts"],
+    },
+  },
+  {
+    type: "function",
+    name: "getMyPredictionPositions",
+    description:
+      "Fetch the authenticated user's open, resolved, and claimable Jupiter/Polymarket prediction positions.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "prepareClosePredictionPosition",
+    description:
+      "Build an unsigned transaction to close an active prediction market position before resolution for on-device Biometric/PIN approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        positionPubkey: { type: "string" },
+        marketTitle: { type: ["string", "null"] },
+      },
+      required: ["positionPubkey"],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareClaimPredictionWinnings",
+    description:
+      "Build an unsigned transaction to claim winning prediction market payouts for on-device Biometric/PIN approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        positionPubkey: { type: "string" },
+        marketTitle: { type: ["string", "null"] },
+      },
+      required: ["positionPubkey"],
+    },
+  },
+  {
+    type: "function",
+    name: "getMyPerpPositions",
+    description:
+      "Fetch the authenticated user's open Phoenix Trade perpetual futures positions, unrealized PnL, and leverage.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "prepareClosePerpPosition",
+    description:
+      "Build an unsigned reduce-only Phoenix Trade market close transaction to close an open perpetual position for on-device Biometric/PIN approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        symbol: { type: "string" },
+        size: { type: ["string", "null"] },
+        closePct: { type: ["number", "null"] },
+        maxSlippageBps: { type: ["integer", "null"] },
+      },
+      required: ["symbol"],
+    },
+  },
+  {
+    type: "function",
+    name: "getStudioCreatorFees",
+    description:
+      "Check unclaimed and total creator trading fees for a Jupiter Studio token mint or DBC pool address.",
+    parameters: {
+      type: "object",
+      properties: {
+        mint: { type: ["string", "null"] },
+        poolAddress: { type: ["string", "null"] },
+        quoteSymbol: { type: ["string", "null"], enum: ["USDC", "SOL", null] },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "prepareClaimStudioFees",
+    description:
+      "Build an unsigned transaction to claim accrued Jupiter Studio creator trading fees for on-device Biometric/PIN approval.",
+    parameters: {
+      type: "object",
+      properties: {
+        mint: { type: ["string", "null"] },
+        poolAddress: { type: ["string", "null"] },
+        maxQuoteAmount: { type: ["integer", "null"] },
+        quoteSymbol: { type: ["string", "null"], enum: ["USDC", "SOL", null] },
+      },
     },
   },
 ];
@@ -1227,6 +1347,119 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             }
 
             const result = await buildTxExecutors().prepareTokenCleanupTransaction(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "getMyPredictionPositions": {
+            const parsed = emptyArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getMyPredictionPositions arguments.");
+            }
+
+            const result = await executors.getMyPredictionPositions();
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareClosePredictionPosition": {
+            const parsed = preparePredictionPositionActionArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(
+                toolName,
+                "Invalid prepareClosePredictionPosition arguments.",
+              );
+            }
+
+            const result = await buildTxExecutors().prepareClosePredictionPosition(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "prepareClaimPredictionWinnings": {
+            const parsed = preparePredictionPositionActionArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(
+                toolName,
+                "Invalid prepareClaimPredictionWinnings arguments.",
+              );
+            }
+
+            const result = await buildTxExecutors().prepareClaimPredictionWinnings(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "getMyPerpPositions": {
+            const parsed = emptyArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getMyPerpPositions arguments.");
+            }
+
+            const result = await executors.getMyPerpPositions();
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareClosePerpPosition": {
+            const parsed = prepareClosePerpPositionArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareClosePerpPosition arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareClosePerpPosition(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "getStudioCreatorFees": {
+            const parsed = getStudioCreatorFeesArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getStudioCreatorFees arguments.");
+            }
+
+            const result = await executors.getStudioCreatorFees(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareClaimStudioFees": {
+            const parsed = prepareClaimStudioFeesArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareClaimStudioFees arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareClaimStudioFees(parsed.data);
             const normalized = jsonValueSchema.safeParse(result);
 
             return serializeSafeResult(

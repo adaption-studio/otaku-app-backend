@@ -2,11 +2,14 @@ import { z } from "zod";
 
 import type { JupiterConfig } from "@/config/environment.ts";
 import type {
+  ClaimStudioCreatorFeeInput,
   CreateStudioTokenInput,
   JupiterStudioGateway,
   JupiterStudioImageContentType,
   JupiterStudioPreset,
+  PreparedStudioFeeClaim,
   PreparedStudioTokenLaunch,
+  StudioCreatorFeeBalance,
   StudioPoolAddresses,
   SubmittedStudioTokenLaunch,
   SubmitStudioTokenInput,
@@ -54,6 +57,15 @@ const poolAddressesResponseSchema = z.object({
       dammV2PoolAddress: z.string().nullable().optional(),
     })
     .optional(),
+});
+
+const dbcFeeResponseSchema = z.object({
+  unclaimed: z.string().regex(/^\d+$/u),
+  total: z.string().regex(/^\d+$/u),
+});
+
+const dbcClaimFeeResponseSchema = z.object({
+  transaction: z.string().min(32),
 });
 
 interface ResolvedPresetCurve {
@@ -439,6 +451,122 @@ export class HttpJupiterStudioGateway implements JupiterStudioGateway {
       });
     } catch {
       return err(AppError.upstream("Jupiter Studio pool lookup timed out or failed."));
+    }
+  }
+
+  async getCreatorFees(poolAddress: string): Promise<Result<StudioCreatorFeeBalance, AppError>> {
+    const cleanPool = poolAddress.trim();
+    const url = new URL("/studio/v1/dbc/fee", this.#config.baseUrl);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "POST",
+        headers: this.#buildHeaders(true),
+        body: JSON.stringify({ poolAddress: cleanPool }),
+        signal: AbortSignal.timeout(STUDIO_TIMEOUT_MS),
+      });
+
+      const rawText = await response.text();
+
+      if (response.status === 404) {
+        return err(AppError.notFound("Jupiter Studio DBC pool was not found."));
+      }
+
+      if (!response.ok) {
+        this.#logger.warn({
+          event: "jupiter.studio_creator_fees_failed",
+          statusCode: response.status,
+        });
+
+        return err(
+          response.status >= 500
+            ? AppError.upstream("Jupiter Studio creator fee service is temporarily unavailable.")
+            : AppError.validation("Jupiter Studio rejected the creator fee lookup request."),
+        );
+      }
+
+      const parsed = dbcFeeResponseSchema.safeParse(JSON.parse(rawText));
+
+      if (!parsed.success) {
+        return err(AppError.upstream("Unexpected response from Jupiter Studio creator fee API."));
+      }
+
+      return ok({
+        poolAddress: cleanPool,
+        unclaimedRaw: parsed.data.unclaimed,
+        totalRaw: parsed.data.total,
+      });
+    } catch (error) {
+      this.#logger.warn({
+        event: "jupiter.studio_creator_fees_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("Jupiter Studio creator fee lookup timed out or failed."));
+    }
+  }
+
+  async prepareClaimCreatorFees(
+    input: ClaimStudioCreatorFeeInput,
+  ): Promise<Result<PreparedStudioFeeClaim, AppError>> {
+    const cleanPool = input.poolAddress.trim();
+    const url = new URL("/studio/v1/dbc/fee/create-tx", this.#config.baseUrl);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: "POST",
+        headers: this.#buildHeaders(true),
+        body: JSON.stringify({
+          ownerWallet: input.ownerPublicKey,
+          poolAddress: cleanPool,
+          maxQuoteAmount: input.maxQuoteAmount,
+        }),
+        signal: AbortSignal.timeout(STUDIO_TIMEOUT_MS),
+      });
+
+      const rawText = await response.text();
+
+      if (response.status === 403) {
+        return err(
+          AppError.forbidden("Your wallet is not the creator/owner of this Jupiter Studio pool."),
+        );
+      }
+
+      if (response.status === 404) {
+        return err(AppError.notFound("Creator fee pool or proxy account was not found."));
+      }
+
+      if (!response.ok) {
+        this.#logger.warn({
+          event: "jupiter.studio_claim_fee_failed",
+          statusCode: response.status,
+        });
+
+        return err(
+          response.status >= 500
+            ? AppError.upstream("Jupiter Studio fee claim builder is temporarily unavailable.")
+            : AppError.validation("Jupiter Studio rejected the creator fee claim parameters."),
+        );
+      }
+
+      const parsed = dbcClaimFeeResponseSchema.safeParse(JSON.parse(rawText));
+
+      if (!parsed.success) {
+        return err(AppError.upstream("Unexpected response from Jupiter Studio fee claim API."));
+      }
+
+      return ok({
+        transactionBase64: parsed.data.transaction,
+        poolAddress: cleanPool,
+        maxQuoteAmount: input.maxQuoteAmount,
+      });
+    } catch (error) {
+      this.#logger.warn({
+        event: "jupiter.studio_claim_fee_error",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("Jupiter Studio fee claim request timed out or failed."));
     }
   }
 }

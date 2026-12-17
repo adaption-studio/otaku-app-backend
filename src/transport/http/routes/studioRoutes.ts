@@ -1,7 +1,11 @@
 import { z } from "zod";
 
+import { buildStudioFeesCard } from "@/application/ai/positionCardMappers.ts";
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
-import type { AssistantTxProposal, TokenLaunchCardContract } from "@/domain/ai/schemas.ts";
+import type {
+  AssistantTxProposal,
+  TokenLaunchCardContract,
+} from "@/domain/ai/schemas.ts";
 import type {
   AccessTokenRevocationStore,
   AccessTokenService,
@@ -10,7 +14,10 @@ import type { IdempotencyStore, RateLimiter } from "@/domain/shared/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import type { SecurityHeaderPolicy } from "@/security/securityHeaders.ts";
 import { ok } from "@/shared/result.ts";
-import { createAppErrorResponse } from "@/transport/http/envelope.ts";
+import {
+  createAppErrorResponse,
+  createSecuredJsonResponse,
+} from "@/transport/http/envelope.ts";
 import {
   authenticateBearerRequest,
   enforceRateLimit,
@@ -47,6 +54,27 @@ const submitStudioTokenBodySchema = z.object({
   signedTransaction: z.string().trim().min(32).max(24_000),
   content: z.string().trim().max(500).optional(),
 });
+
+const studioFeesQuerySchema = z
+  .object({
+    mint: z.string().trim().min(32).max(44).optional(),
+    poolAddress: z.string().trim().min(32).max(44).optional(),
+    quoteSymbol: z.enum(["USDC", "SOL"]).optional(),
+  })
+  .refine((val) => val.mint !== undefined || val.poolAddress !== undefined, {
+    message: "Either mint or poolAddress query parameter is required.",
+  });
+
+const claimStudioFeesBodySchema = z
+  .object({
+    mint: z.string().trim().min(32).max(44).optional(),
+    poolAddress: z.string().trim().min(32).max(44).optional(),
+    maxQuoteAmount: z.number().int().positive().max(1_000_000_000_000_000).optional(),
+    quoteSymbol: z.enum(["USDC", "SOL"]).optional(),
+  })
+  .refine((val) => val.mint !== undefined || val.poolAddress !== undefined, {
+    message: "Either mint or poolAddress is required.",
+  });
 
 export interface StudioRoutesDependencies {
   readonly studioService: StudioApplicationService;
@@ -242,6 +270,168 @@ export function buildStudioRoutes(deps: StudioRoutesDependencies) {
                 mint: submitted.value.mint,
                 configKey: submitted.value.configKey,
                 studioUrl: submitted.value.studioUrl,
+                requestId: headerPolicy.requestId,
+              },
+            });
+          },
+        });
+      },
+    },
+
+    "/api/v1/studio/fees": {
+      GET: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `studio:fees:${authResult.value.walletId}`,
+            maxRequests: 30,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const url = new URL(request.url);
+        const rawQuote = url.searchParams.get("quoteSymbol")?.trim().toUpperCase();
+
+        const queryCheck = studioFeesQuerySchema.safeParse({
+          mint: url.searchParams.get("mint")?.trim() || undefined,
+          poolAddress: url.searchParams.get("poolAddress")?.trim() || undefined,
+          quoteSymbol: rawQuote === "SOL" || rawQuote === "USDC" ? rawQuote : undefined,
+        });
+
+        if (!queryCheck.success) {
+          return createSecuredJsonResponse({
+            status: 400,
+            body: {
+              success: false,
+              error: queryCheck.error.issues[0]?.message ?? "Invalid creator fee query parameters.",
+              code: "VALIDATION_ERROR",
+              requestId: headerPolicy.requestId,
+            },
+            headerPolicy,
+          });
+        }
+
+        const feeResult = await deps.studioService.getCreatorFees({
+          mint: queryCheck.data.mint,
+          poolAddress: queryCheck.data.poolAddress,
+          quoteSymbol: queryCheck.data.quoteSymbol,
+        });
+
+        if (!feeResult.ok) {
+          return createAppErrorResponse(feeResult.error, headerPolicy);
+        }
+
+        const card = buildStudioFeesCard(feeResult.value, "view");
+
+        return createSecuredJsonResponse({
+          status: 200,
+          body: {
+            success: true,
+            data: feeResult.value,
+            card,
+            requestId: headerPolicy.requestId,
+          },
+          headerPolicy,
+        });
+      },
+    },
+
+    "/api/v1/studio/fees/claim": {
+      POST: async (request: Request): Promise<Response> => {
+        const headerPolicy = deps.buildHeaderPolicy(request);
+
+        const authResult = await authenticateBearerRequest({
+          request,
+          requestId: headerPolicy.requestId,
+          accessTokenService: deps.accessTokenService,
+          revocationStore: deps.revocationStore,
+          logger: deps.logger,
+        });
+
+        if (!authResult.ok) {
+          return createAppErrorResponse(authResult.error, headerPolicy);
+        }
+
+        const blocked = await enforceRateLimit({
+          rateLimiter: deps.rateLimiter,
+          policy: {
+            scopeKey: `studio:fees:claim:${authResult.value.walletId}`,
+            maxRequests: 10,
+            windowSeconds: 60,
+          },
+          headerPolicy,
+          logger: deps.logger,
+        });
+
+        if (blocked.present) {
+          return blocked.value;
+        }
+
+        const bodyResult = await parseJsonBody(request, claimStudioFeesBodySchema);
+
+        if (!bodyResult.ok) {
+          return createAppErrorResponse(bodyResult.error, headerPolicy);
+        }
+
+        return await runIdempotentMutation({
+          request,
+          scopeKey: `studio:fees:claim:${authResult.value.walletId}`,
+          payloadFingerprint: hashRequestPayload(JSON.stringify(bodyResult.value)),
+          idempotencyStore: deps.idempotencyStore,
+          headerPolicy,
+          execute: async () => {
+            const payload = bodyResult.value;
+
+            const prepared = await deps.studioService.prepareClaimCreatorFees({
+              ownerPublicKey: authResult.value.publicKey,
+              mint: payload.mint,
+              poolAddress: payload.poolAddress,
+              maxQuoteAmount: payload.maxQuoteAmount,
+              quoteSymbol: payload.quoteSymbol,
+            });
+
+            if (!prepared.ok) {
+              return prepared;
+            }
+
+            const summary = prepared.value.summary;
+            const card = buildStudioFeesCard(summary, "ready");
+
+            const proposal: AssistantTxProposal = {
+              id: `prop_${Bun.randomUUIDv7()}`,
+              kind: "studio_claim_fee",
+              transactionBase64: prepared.value.transactionBase64,
+              advisoryTitle: `Claim ${summary.unclaimedUi.toFixed(summary.quoteDecimals === 9 ? 4 : 2)} ${summary.quoteSymbol} Studio Creator Fees`,
+              submitMode: "rpc",
+            };
+
+            return ok({
+              status: 200,
+              body: {
+                success: true,
+                proposal,
+                card,
+                data: summary,
                 requestId: headerPolicy.requestId,
               },
             });
