@@ -379,7 +379,9 @@ describe("Yield.xyz Earn & Solana Staking E2E", () => {
     });
 
     let yieldGetCalls = 0;
+    let lastYieldsQueryUrl = "";
     let lastEnterValidator = "";
+    let lastExitBody = "";
     const publishedPortfolioEvents: string[] = [];
 
     const mockWalletEvents: WalletEventPublisher = {
@@ -494,6 +496,7 @@ describe("Yield.xyz Earn & Solana Staking E2E", () => {
 
       if (url.includes("/v1/yields?")) {
         yieldGetCalls += 1;
+        lastYieldsQueryUrl = url;
 
         return Response.json({
           items: [
@@ -588,6 +591,8 @@ describe("Yield.xyz Earn & Solana Staking E2E", () => {
       }
 
       if (url.includes("/v1/actions/exit")) {
+        lastExitBody = readMockBody(init?.body);
+
         return Response.json(
           {
             id: "act_exit_stake",
@@ -784,19 +789,30 @@ describe("Yield.xyz Earn & Solana Staking E2E", () => {
 
       expect(conflictRes.status).toBe(409);
 
-      // Exit & Manage actions
+      // Exit without amount/validatorAddress auto-resolves active position + forwards useInstantExecution
       const exitRes = await fetch(`${base}/api/v1/yield/actions/exit`, {
         method: "POST",
         headers: { ...authHeaders, "idempotency-key": "yield-exit-key-01" },
         body: JSON.stringify({
           yieldId: "solana-sol-native-multivalidator-staking",
-          amount: "1.0",
+          useInstantExecution: true,
         }),
       });
 
       expect(exitRes.status).toBe(200);
       const exitBody = actionEnvelopeSchema.parse(await exitRes.json());
       expect(exitBody.data.transactions[0]?.unsignedTransactionBase64).toBe(VALID_TX_BASE64_B);
+      expect(lastExitBody).toContain('"amount":"2.5"');
+      expect(lastExitBody).toContain(`"validatorAddress":"${VALIDATOR_VOTE_A}"`);
+      expect(lastExitBody).toContain('"useInstantExecution":true');
+
+      // liquid-staking normalizes to upstream official type=liquid_staking
+      const liqRes = await fetch(`${base}/api/v1/yield/opportunities?type=liquid-staking&limit=5`, {
+        headers: authHeaders,
+      });
+
+      expect(liqRes.status).toBe(200);
+      expect(lastYieldsQueryUrl).toContain("type=liquid_staking");
 
       const manageRes = await fetch(`${base}/api/v1/yield/actions/manage`, {
         method: "POST",

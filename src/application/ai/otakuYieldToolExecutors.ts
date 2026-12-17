@@ -291,10 +291,12 @@ export function createOtakuYieldToolExecutors(deps: YieldToolExecutorDeps) {
       yieldId,
       amount = null,
       validatorAddress = null,
+      useInstantExecution = null,
     }: {
       readonly yieldId: string;
       readonly amount?: string | null | undefined;
       readonly validatorAddress?: string | null | undefined;
+      readonly useInstantExecution?: boolean | null | undefined;
     }) => {
       if (deps.yieldService === undefined) {
         return { ok: false, error: "Yield.xyz staking and earn service is not configured." };
@@ -318,6 +320,7 @@ export function createOtakuYieldToolExecutors(deps: YieldToolExecutorDeps) {
         yieldId,
         amount: amount ?? undefined,
         validatorAddress: validatorAddress ?? undefined,
+        useInstantExecution: useInstantExecution ?? undefined,
       });
 
       if (!preparedRes.ok) {

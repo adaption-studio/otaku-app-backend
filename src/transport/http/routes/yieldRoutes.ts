@@ -32,6 +32,7 @@ const exitYieldBodySchema = z.object({
   yieldId: z.string().trim().min(3).max(96),
   amount: z.string().trim().min(1).max(40).optional(),
   validatorAddress: z.string().trim().min(32).max(44).optional(),
+  useInstantExecution: z.boolean().optional(),
 });
 
 const manageYieldBodySchema = z.object({
@@ -360,6 +361,7 @@ export function buildYieldRoutes(deps: YieldRoutesDependencies) {
               yieldId: payload.yieldId,
               amount: payload.amount,
               validatorAddress: payload.validatorAddress,
+              useInstantExecution: payload.useInstantExecution,
             });
 
             if (!prepared.ok) {

@@ -387,6 +387,12 @@ function buildSanitizedUpstreamError(status: number, bodyText: string): AppError
   return AppError.upstream(`Yield provider returned HTTP ${status}.`);
 }
 
+function normalizeUpstreamFilterType(rawType: string): string {
+  const clean = rawType.trim().toLowerCase();
+
+  return clean === "liquid-staking" ? "liquid_staking" : clean;
+}
+
 export type YieldFetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export class HttpYieldXyzGateway implements YieldXyzGateway {
@@ -413,7 +419,7 @@ export class HttpYieldXyzGateway implements YieldXyzGateway {
     }
 
     if (query.type !== undefined && query.type.trim().length > 0) {
-      search.set("type", query.type.trim());
+      search.set("type", normalizeUpstreamFilterType(query.type));
     }
 
     if (query.token !== undefined && query.token.trim().length > 0) {
@@ -620,14 +626,25 @@ export class HttpYieldXyzGateway implements YieldXyzGateway {
   }
 
   async exitYield(command: ExitYieldCommand): Promise<Result<YieldActionPrepared, AppError>> {
-    const argsBody =
-      command.amount !== undefined && command.validatorAddress !== undefined
-        ? { amount: command.amount, validatorAddress: command.validatorAddress }
-        : command.amount !== undefined
-          ? { amount: command.amount }
-          : command.validatorAddress !== undefined
-            ? { validatorAddress: command.validatorAddress }
-            : {};
+    interface ExitArgsPayload {
+      amount?: string;
+      validatorAddress?: string;
+      useInstantExecution?: boolean;
+    }
+
+    const argsBody: ExitArgsPayload = {};
+
+    if (command.amount !== undefined) {
+      argsBody.amount = command.amount;
+    }
+
+    if (command.validatorAddress !== undefined) {
+      argsBody.validatorAddress = command.validatorAddress;
+    }
+
+    if (command.useInstantExecution === true) {
+      argsBody.useInstantExecution = true;
+    }
 
     const res = await this.#requestJson("/v1/actions/exit", {
       method: "POST",

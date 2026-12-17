@@ -319,6 +319,7 @@ export class YieldApplicationService {
     readonly yieldId: string;
     readonly amount?: string | undefined;
     readonly validatorAddress?: string | undefined;
+    readonly useInstantExecution?: boolean | undefined;
   }): Promise<Result<YieldActionPrepared, AppError>> {
     const cleanPubkey = input.publicKey.trim();
 
@@ -332,24 +333,56 @@ export class YieldApplicationService {
       return err(AppError.validation("Invalid Yield.xyz yieldId format."));
     }
 
-    const cleanAmount = input.amount?.trim();
+    let resolvedAmount = input.amount?.trim();
 
-    if (cleanAmount !== undefined && cleanAmount.length > 0 && !POSITIVE_DECIMAL_PATTERN.test(cleanAmount)) {
+    if (resolvedAmount !== undefined && resolvedAmount.length > 0 && !POSITIVE_DECIMAL_PATTERN.test(resolvedAmount)) {
       return err(AppError.validation("Exit amount must be a positive decimal number."));
     }
 
-    const cleanValidator = input.validatorAddress?.trim();
+    if (resolvedAmount === undefined || resolvedAmount.length === 0) {
+      resolvedAmount = undefined;
+    }
 
-    if (cleanValidator !== undefined && cleanValidator.length > 0 && !decodeSolanaPublicKey(cleanValidator).ok) {
-      return err(AppError.validation("Invalid Solana validator address."));
+    let resolvedValidator = input.validatorAddress?.trim();
+
+    if (resolvedValidator !== undefined && resolvedValidator.length > 0) {
+      if (!decodeSolanaPublicKey(resolvedValidator).ok) {
+        return err(AppError.validation("Invalid Solana validator address."));
+      }
+    } else {
+      resolvedValidator = undefined;
+    }
+
+    if (resolvedAmount === undefined || resolvedValidator === undefined) {
+      const balancesRes = await this.#gateway.getSolanaBalances(cleanPubkey, cleanYieldId);
+
+      if (balancesRes.ok) {
+        const activePos =
+          balancesRes.value.find((pos) => pos.balanceType.toLowerCase() === "active") ??
+          balancesRes.value[0];
+
+        if (activePos !== undefined) {
+          if (resolvedAmount === undefined && POSITIVE_DECIMAL_PATTERN.test(activePos.amount)) {
+            resolvedAmount = activePos.amount;
+          }
+
+          if (resolvedValidator === undefined && activePos.validatorAddress !== null) {
+            resolvedValidator = activePos.validatorAddress;
+          }
+        }
+      }
+    }
+
+    if (resolvedAmount === undefined) {
+      return err(AppError.validation("No active balance or amount found to unstake for this yield."));
     }
 
     return await this.#gateway.exitYield({
       yieldId: cleanYieldId,
       address: cleanPubkey,
-      amount: cleanAmount !== undefined && cleanAmount.length > 0 ? cleanAmount : undefined,
-      validatorAddress:
-        cleanValidator !== undefined && cleanValidator.length > 0 ? cleanValidator : undefined,
+      amount: resolvedAmount,
+      validatorAddress: resolvedValidator,
+      useInstantExecution: input.useInstantExecution,
     });
   }
 

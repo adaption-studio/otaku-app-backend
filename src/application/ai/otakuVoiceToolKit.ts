@@ -340,6 +340,7 @@ const prepareExitYieldArgsSchema = z.object({
   yieldId: z.string().min(3).max(96),
   amount: z.string().min(1).max(40).nullable().default(null),
   validatorAddress: z.string().min(32).max(44).nullable().default(null),
+  useInstantExecution: z.boolean().nullable().default(null),
 });
 
 const prepareManageYieldArgsSchema = z.object({
@@ -1078,6 +1079,7 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         yieldId: { type: "string" },
         amount: { type: ["string", "null"] },
         validatorAddress: { type: ["string", "null"] },
+        useInstantExecution: { type: ["boolean", "null"] },
       },
       required: ["yieldId"],
     },

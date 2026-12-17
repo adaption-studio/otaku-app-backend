@@ -122,6 +122,7 @@ export interface ExitYieldCommand {
   readonly address: string;
   readonly amount?: string | undefined;
   readonly validatorAddress?: string | undefined;
+  readonly useInstantExecution?: boolean | undefined;
 }
 
 export interface ManageYieldCommand {

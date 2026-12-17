@@ -2995,7 +2995,7 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     prepareExitYield: tool({
       description:
-        "Build unsigned Solana transaction(s) to unstake or withdraw from an active Yield.xyz Solana staking or DeFi position for on-device Biometric/PIN signing.",
+        "Build unsigned Solana transaction(s) to unstake or withdraw from an active Yield.xyz Solana staking or DeFi position for on-device Biometric/PIN signing. Automatically resolves active position amount & validatorAddress if omitted.",
       strict: true,
       inputSchema: z.object({
         yieldId: z.string().min(3).max(96).describe("Yield.xyz opportunity ID to exit."),
@@ -3004,13 +3004,17 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .min(1)
           .max(40)
           .nullable()
-          .describe("Human-readable decimal amount to withdraw/unstake, or null when full exit applies."),
+          .describe("Human-readable decimal amount to withdraw/unstake, or null to unstake full active position."),
         validatorAddress: z
           .string()
           .min(32)
           .max(44)
           .nullable()
-          .describe("Optional validator address for native stake exits, or null."),
+          .describe("Optional validator address for native stake exits, or null to auto-resolve from active position."),
+        useInstantExecution: z
+          .boolean()
+          .nullable()
+          .describe("True to request instant SOL redemption for liquid staking (e.g. Marinade mSOL) when supported, or null."),
       }),
       execute: executors.prepareExitYield,
     }),
