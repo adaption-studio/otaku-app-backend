@@ -2,6 +2,7 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import { createOtakuExtendedToolExecutors } from "@/application/ai/otakuExtendedToolExecutors.ts";
+import { createOtakuTriggerToolExecutors } from "@/application/ai/otakuTriggerToolExecutors.ts";
 import {
   buildPerpPositionsCard,
   buildPredictionPositionsCard,
@@ -21,6 +22,7 @@ import type { PortfolioApplicationService } from "@/application/portfolio/portfo
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
+import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import type {
   AgentMemoryGraphRepository,
   AiMemoryRepository,
@@ -58,6 +60,7 @@ export interface OtakuAiToolDependencies {
   readonly cleanupService?: TokenCleanupApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
+  readonly triggerService?: TriggerOrderApplicationService | undefined;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly chatRepository?: ChatHistoryRepository | undefined;
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
@@ -360,9 +363,18 @@ function finalizeAndEmitProposal(
     readonly kind: AssistantTxProposal["kind"];
     readonly transactionBase64: string;
     readonly advisoryTitle: string;
-    readonly submitMode?: "rpc" | "jupiter_studio" | "jupiter_prediction" | undefined;
+    readonly submitMode?:
+      | "rpc"
+      | "jupiter_studio"
+      | "jupiter_prediction"
+      | "jupiter_trigger_create_price"
+      | "jupiter_trigger_cancel_price"
+      | "jupiter_trigger_create_dca"
+      | "jupiter_trigger_cancel_dca"
+      | undefined;
     readonly studioMeta?: { readonly mint: string; readonly content?: string | undefined } | undefined;
     readonly predictionMeta?: { readonly executionContext: JsonObject } | undefined;
+    readonly triggerMeta?: { readonly requestId: string; readonly orderId?: string | undefined } | undefined;
   },
 ): { readonly ok: true; readonly proposal: AssistantTxProposal } | { readonly ok: false; readonly error: string } {
   const cleanTitle = input.advisoryTitle.trim().slice(0, 120);
@@ -375,6 +387,7 @@ function finalizeAndEmitProposal(
     submitMode: input.submitMode,
     studioMeta: input.studioMeta,
     predictionMeta: input.predictionMeta,
+    triggerMeta: input.triggerMeta,
   });
 
   if (!parsed.success) {
@@ -411,8 +424,21 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
     onPreliminaryCard: deps.onPreliminaryCard,
   });
 
+  const triggerExecutors = createOtakuTriggerToolExecutors({
+    walletId: deps.walletId,
+    publicKey: deps.publicKey,
+    triggerService: deps.triggerService,
+    tokenIntelligence: deps.tokenIntelligence,
+    transferBuilder: deps.transferBuilder,
+    onCardLoading: deps.onCardLoading,
+    onPreliminaryCard: deps.onPreliminaryCard,
+    enforcePrepareQuota: () => enforcePrepareQuota(deps),
+    emitProposal: (proposalInput) => finalizeAndEmitProposal(deps, proposalInput),
+  });
+
   return {
     ...extended,
+    ...triggerExecutors,
     agentMemory: async ({
       action,
       key,
@@ -2774,6 +2800,91 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         quoteSymbol: z.enum(["USDC", "SOL"]).nullable().describe("Quote fee unit ('USDC' default or 'SOL'), or null."),
       }),
       execute: executors.prepareClaimStudioFees,
+    }),
+
+    prepareCreateLimitOrder: tool({
+      description:
+        "Create a real non-custodial on-chain Jupiter Trigger V2 limit, take-profit, stop-loss, OCO, or OTOCO order returning an unsigned deposit transaction for on-device Biometric/PIN signing. Never executes directly on-chain.",
+      strict: true,
+      inputSchema: z.object({
+        orderKind: z
+          .enum(["single", "oco", "otoco"])
+          .describe("Order mode: 'single' limit/TP/SL, 'oco' dual TP+SL, or 'otoco' entry + TP/SL."),
+        inputToken: z.string().min(1).max(64).describe("Input token ticker or Solana mint to sell/deposit (e.g. 'USDC', 'SOL')."),
+        outputToken: z.string().min(1).max(64).describe("Output token ticker or Solana mint to receive."),
+        amount: z.string().min(1).max(40).describe("Human-readable decimal amount of inputToken (min ~$10 USD per Jupiter Trigger V2)."),
+        triggerPriceUsd: z.number().positive().nullable().describe("Trigger price in USD for 'single' or 'otoco' entry, or null for 'oco'/trailing."),
+        tpPriceUsd: z.number().positive().nullable().describe("Take-profit USD price for 'oco' or 'otoco', or null."),
+        slPriceUsd: z.number().positive().nullable().describe("Stop-loss USD price for 'oco' or 'otoco', or null."),
+        triggerCondition: z.enum(["above", "below"]).nullable().describe("Trigger direction ('above' or 'below'), or null to infer automatically."),
+        trailingBps: z.number().int().min(10).max(5_000).nullable().describe("Trailing stop/limit offset in bps (10-5000) for single orders, or null."),
+        slippageBps: z.number().int().min(1).max(2_500).nullable().describe("Max execution slippage in bps, or null."),
+        expiresInDays: z.number().int().min(1).max(365).describe("Order expiry in days (default 7)."),
+      }),
+      execute: executors.prepareCreateLimitOrder,
+    }),
+
+    getOpenLimitOrders: tool({
+      description:
+        "List the authenticated user's open or past Jupiter Trigger V2 limit/TP/SL/OCO orders, returning an interactive limit_orders_list card.",
+      strict: true,
+      inputSchema: z.object({
+        state: z.enum(["active", "past"]).nullable().describe("Filter by 'active' (default) or 'past'."),
+        mint: z.string().min(32).max(44).nullable().describe("Optional mint filter, or null."),
+        limit: z.number().int().min(1).max(50).nullable().describe("Max orders to return (default 20), or null."),
+      }),
+      execute: executors.getOpenLimitOrders,
+    }),
+
+    prepareCancelLimitOrder: tool({
+      description:
+        "Build an unsigned non-custodial transaction to cancel an open Jupiter Trigger V2 limit order and withdraw locked funds for on-device Biometric/PIN signing. Call getOpenLimitOrders first if orderId is unknown.",
+      strict: true,
+      inputSchema: z.object({
+        orderId: z.string().min(6).max(96).describe("Jupiter Trigger V2 orderId to cancel."),
+        marketLabel: z.string().max(120).nullable().describe("Optional short pair label for approval prompt, or null."),
+      }),
+      execute: executors.prepareCancelLimitOrder,
+    }),
+
+    prepareCreateDcaOrder: tool({
+      description:
+        "Create a real non-custodial on-chain Jupiter Trigger V2 recurring DCA order (time_based or price_conditional) returning an unsigned vault deposit transaction for on-device Biometric/PIN signing.",
+      strict: true,
+      inputSchema: z.object({
+        inputToken: z.string().min(1).max(64).describe("Token ticker or Solana mint to spend across DCA rounds (e.g. 'USDC')."),
+        outputToken: z.string().min(1).max(64).describe("Token ticker or Solana mint to accumulate (e.g. 'SOL', 'JUP')."),
+        totalAmount: z.string().min(1).max(40).describe("Total human-readable decimal input amount (split across all rounds)."),
+        orderCount: z.number().int().min(2).max(365).describe("Number of recurring buys (>= 2)."),
+        intervalSeconds: z.number().int().min(60).max(31_536_000).describe("Seconds between rounds (3600=hourly, 86400=daily, 604800=weekly)."),
+        dcaMode: z.enum(["time_based", "price_conditional"]).describe("DCA schedule mode ('time_based' default or 'price_conditional')."),
+        minPriceUsd: z.number().positive().nullable().describe("Optional minimum output USD price for 'price_conditional' DCA, or null."),
+        maxPriceUsd: z.number().positive().nullable().describe("Optional maximum output USD price for 'price_conditional' DCA, or null."),
+      }),
+      execute: executors.prepareCreateDcaOrder,
+    }),
+
+    getActiveDcaOrders: tool({
+      description:
+        "List the authenticated user's active or past Jupiter Trigger V2 DCA schedules, progress, and next execution time, returning an interactive dca_orders_list card.",
+      strict: true,
+      inputSchema: z.object({
+        state: z.enum(["active", "past"]).nullable().describe("Filter by 'active' (default) or 'past'."),
+        mint: z.string().min(32).max(44).nullable().describe("Optional mint filter, or null."),
+        limit: z.number().int().min(1).max(50).nullable().describe("Max DCA orders to return (default 20), or null."),
+      }),
+      execute: executors.getActiveDcaOrders,
+    }),
+
+    prepareCancelDcaOrder: tool({
+      description:
+        "Build an unsigned non-custodial transaction to cancel an active Jupiter Trigger V2 DCA schedule and refund remaining tokens for on-device Biometric/PIN signing. Call getActiveDcaOrders first if orderId is unknown.",
+      strict: true,
+      inputSchema: z.object({
+        orderId: z.string().min(6).max(96).describe("Jupiter Trigger V2 DCA orderId to cancel."),
+        pairLabel: z.string().max(120).nullable().describe("Optional pair label for approval prompt, or null."),
+      }),
+      execute: executors.prepareCancelDcaOrder,
     }),
   };
 }

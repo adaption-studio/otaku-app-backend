@@ -14,6 +14,7 @@ import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
@@ -23,6 +24,8 @@ import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAnd
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterStudioGateway } from "@/infrastructure/jupiter/jupiterStudioClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
+import { EncryptedTriggerSessionStore } from "@/infrastructure/jupiter/jupiterTriggerSessionStore.ts";
+import { HttpJupiterTriggerV2Gateway } from "@/infrastructure/jupiter/jupiterTriggerV2Client.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
 import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
@@ -286,6 +289,16 @@ function bootApi(): void {
     eventPublisher: realtimeHub,
   });
 
+  const triggerService = new TriggerOrderApplicationService({
+    gateway: new HttpJupiterTriggerV2Gateway(config.jupiter, logger),
+    sessionStore: new EncryptedTriggerSessionStore(
+      new RedisKeyValueCache(redisQueue),
+      config.jwtAccessSecret,
+    ),
+    clock,
+    eventPublisher: realtimeHub,
+  });
+
   const relateMemoryGraph =
     config.relate.httpUrl.length > 0
       ? new HttpRelateMemoryRepository(config.relate, logger)
@@ -326,6 +339,7 @@ function bootApi(): void {
     cleanupService,
     predictionService,
     perpsService,
+    triggerService,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
     transactionGateway: heliusClient,
     newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger, {
@@ -376,6 +390,7 @@ function bootApi(): void {
       cleanupService,
       predictionService,
       perpsService,
+      triggerService,
       realtimeHub,
       voiceAgentHub,
     },

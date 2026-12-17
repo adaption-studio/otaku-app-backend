@@ -13,6 +13,7 @@ import type { ReferralApplicationService } from "@/application/referral/referral
 import type { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import type { StudioApplicationService } from "@/application/studio/studioUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import type { AppConfig } from "@/config/environment.ts";
 import type {
   AccessTokenRevocationStore,
@@ -42,6 +43,7 @@ import { buildReferralRoutes } from "@/transport/http/routes/referralRoutes.ts";
 import { buildRpcRoutes } from "@/transport/http/routes/rpcRoutes.ts";
 import { buildStudioRoutes } from "@/transport/http/routes/studioRoutes.ts";
 import { buildSwapRoutes } from "@/transport/http/routes/swapRoutes.ts";
+import { buildTriggerRoutes } from "@/transport/http/routes/triggerRoutes.ts";
 import { buildWebhookRoutes } from "@/transport/http/routes/webhookRoutes.ts";
 import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
 import type { VoiceAgentHub, VoiceSocketData } from "@/transport/ws/voiceAgentHub.ts";
@@ -71,6 +73,7 @@ export interface TradingAndWalletHttpServices {
   readonly cleanupService?: TokenCleanupApplicationService | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
+  readonly triggerService?: TriggerOrderApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
   readonly voiceAgentHub?: VoiceAgentHub | undefined;
 }
@@ -273,6 +276,19 @@ export function createApiServer(
         })
       : undefined;
 
+  const triggerRoutes =
+    phase1 !== undefined && trading?.triggerService !== undefined
+      ? buildTriggerRoutes({
+          triggerService: trading.triggerService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          rateLimiter: phase1.rateLimiter,
+          idempotencyStore: phase1.idempotencyStore,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const portfolioRoutes =
     phase1 !== undefined && trading?.portfolioService !== undefined
       ? buildPortfolioAndWalletRoutes({
@@ -353,6 +369,7 @@ export function createApiServer(
     ...cleanupRoutes,
     ...predictionRoutes,
     ...perpsRoutes,
+    ...triggerRoutes,
     ...portfolioRoutes,
     ...marketRoutes,
     ...webhookRoutes,

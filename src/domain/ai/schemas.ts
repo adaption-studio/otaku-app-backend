@@ -345,6 +345,8 @@ export const cardLoadingSchema = z.object({
     "prediction_positions",
     "perp_positions",
     "studio_fees",
+    "limit_orders_list",
+    "dca_orders_list",
   ]),
   toolName: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -391,6 +393,7 @@ export const limitOrderCardSchema = z.object({
   type: z.literal("limit_order"),
   orderType: z.string().describe("Human label such as 'Limit Buy', 'Limit Sell', 'Stop-Loss', or 'OCO'"),
   orderKind: z.enum(["single", "oco", "otoco"]).describe("Order structure"),
+  orderId: z.string().nullable().describe("Created Jupiter Trigger order ID once confirmed, or null"),
   inputSymbol: z.string().describe("Token sold ticker"),
   inputMint: z.string().describe("Token sold mint address"),
   outputSymbol: z.string().describe("Token bought ticker"),
@@ -398,25 +401,32 @@ export const limitOrderCardSchema = z.object({
   amount: z.string().describe("Human-readable sell amount"),
   totalValueUsd: z.number().nullable().describe("Approximate order value in USD, or null"),
   currentPriceUsd: z.number().nullable().describe("Current market USD price, or null"),
+  triggerPriceUsd: z.number().nullable().describe("Numeric trigger USD price when applicable, or null"),
+  tpPriceUsd: z.number().nullable().describe("Numeric take-profit USD price when applicable, or null"),
+  slPriceUsd: z.number().nullable().describe("Numeric stop-loss USD price when applicable, or null"),
   targetPriceLabel: z.string().describe("Target trigger summary, e.g. '$150.00'"),
   expiresInDays: z.number().describe("Expiry window in days"),
-  status: z.enum(["preview", "open"]).describe("Non-custodial preview status"),
+  requiresTriggerAuth: z.boolean().describe("True when one-time Jupiter Trigger authorization is required"),
+  status: z.enum(["preview", "ready", "open"]).describe("Preview, unsigned tx ready, or open order status"),
 });
 
 export const dcaScheduleCardSchema = z.object({
   type: z.literal("dca_schedule"),
+  orderId: z.string().nullable().describe("Created Jupiter DCA order ID once confirmed, or null"),
   inputSymbol: z.string().describe("Token spent per round"),
   inputMint: z.string().describe("Input mint address"),
   outputSymbol: z.string().describe("Token accumulated per round"),
   outputMint: z.string().describe("Output mint address"),
   totalAmount: z.string().describe("Total deposit amount"),
   orderAmount: z.string().describe("Amount executed per round"),
+  intervalSeconds: z.number().int().positive().describe("Seconds between DCA rounds"),
   frequency: z.string().describe("Interval description, e.g. 'Every 1 day'"),
   totalOrders: z.number().describe("Planned number of rounds"),
   completedOrders: z.number().describe("Completed rounds count"),
   avgEntryPrice: z.string().describe("Average entry price label or 'Pending'"),
   nextExecution: z.string().describe("Next scheduled execution label"),
-  status: z.enum(["preview", "active"]).describe("Non-custodial preview status"),
+  requiresTriggerAuth: z.boolean().describe("True when one-time Jupiter Trigger authorization is required"),
+  status: z.enum(["preview", "ready", "active"]).describe("Preview, unsigned tx ready, or active DCA status"),
 });
 
 export const tokenCleanupAccountSchema = z.object({
@@ -516,6 +526,56 @@ export const studioFeesCardSchema = z.object({
   status: z.enum(["view", "ready"]).describe("Fee balance display or unsigned claim tx ready status"),
 });
 
+export const limitOrdersListItemSchema = z.object({
+  orderId: z.string().describe("Jupiter Trigger V2 order UUID"),
+  orderType: z.enum(["single", "oco", "otoco"]).describe("Price order variant"),
+  orderState: z.string().describe("Trigger order state (open, pending_withdraw, etc.)"),
+  inputSymbol: z.string().describe("Sold token ticker"),
+  inputMint: z.string().describe("Sold token mint"),
+  outputSymbol: z.string().describe("Bought token ticker"),
+  outputMint: z.string().describe("Bought token mint"),
+  remainingInputRaw: z.string().describe("Remaining base-unit input amount"),
+  triggerCondition: z.enum(["above", "below"]).nullable().describe("Trigger condition, or null"),
+  triggerPriceUsd: z.number().nullable().describe("Target trigger USD price, or null"),
+  expiresAtMs: z.number().nullable().describe("Expiry epoch ms, or null"),
+  fillPercent: z.number().nullable().describe("Fill progress ratio 0-1, or null"),
+});
+
+export const limitOrdersListCardSchema = z.object({
+  type: z.literal("limit_orders_list"),
+  title: z.string().describe("Card heading, e.g. 'Open Limit Orders'"),
+  walletAddress: z.string().describe("Authenticated wallet public key"),
+  openCount: z.number().int().nonnegative().describe("Number of active orders"),
+  requiresTriggerAuth: z.boolean().describe("True when user needs one-time Jupiter Trigger sign-in"),
+  orders: z.array(limitOrdersListItemSchema).max(20).describe("Active Jupiter Trigger V2 price orders"),
+});
+
+export const dcaOrdersListItemSchema = z.object({
+  orderId: z.string().describe("Jupiter Trigger V2 DCA UUID"),
+  dcaMode: z.enum(["time_based", "price_conditional"]).describe("DCA schedule mode"),
+  inputSymbol: z.string().describe("Sold token ticker"),
+  inputMint: z.string().describe("Sold token mint"),
+  outputSymbol: z.string().describe("Bought token ticker"),
+  outputMint: z.string().describe("Bought token mint"),
+  inputAmountInitialRaw: z.string().describe("Initial deposit in smallest units"),
+  amountPerRoundRaw: z.string().describe("Input spent per round in smallest units"),
+  frequencyLabel: z.string().describe("Formatted interval label"),
+  roundsFilled: z.number().int().nonnegative().describe("Completed rounds"),
+  totalRounds: z.number().int().positive().describe("Total planned rounds"),
+  fillPercent: z.number().min(0).max(1).describe("Completion ratio 0-1"),
+  nextFillAt: z.string().nullable().describe("ISO timestamp for next round, or null"),
+  displayState: z.string().describe("DCA state label"),
+});
+
+export const dcaOrdersListCardSchema = z.object({
+  type: z.literal("dca_orders_list"),
+  title: z.string().describe("Card heading, e.g. 'Active DCA Schedules'"),
+  walletAddress: z.string().describe("Authenticated wallet public key"),
+  activeCount: z.number().int().nonnegative().describe("Number of active DCA schedules"),
+  requiresTriggerAuth: z.boolean().describe("True when user needs one-time Jupiter Trigger sign-in"),
+  orders: z.array(dcaOrdersListItemSchema).max(20).describe("Active Jupiter Trigger V2 DCA orders"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -540,6 +600,8 @@ export const otakuCardSchema = z.union([
   predictionPositionsCardSchema,
   perpPositionsCardSchema,
   studioFeesCardSchema,
+  limitOrdersListCardSchema,
+  dcaOrdersListCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -620,6 +682,10 @@ export type PerpPositionsCardContract = z.infer<typeof perpPositionsCardSchema>;
 
 export type StudioFeesCardContract = z.infer<typeof studioFeesCardSchema>;
 
+export type LimitOrdersListCardContract = z.infer<typeof limitOrdersListCardSchema>;
+
+export type DcaOrdersListCardContract = z.infer<typeof dcaOrdersListCardSchema>;
+
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("text"),
@@ -646,6 +712,10 @@ export const assistantTxProposalSchema = z.object({
     "token_launch",
     "token_cleanup",
     "studio_claim_fee",
+    "limit_order_create",
+    "limit_order_cancel",
+    "dca_order_create",
+    "dca_order_cancel",
     "transaction",
   ]),
   transactionBase64: z
@@ -655,7 +725,17 @@ export const assistantTxProposalSchema = z.object({
     .max(16_384)
     .regex(/^[A-Za-z0-9+/]+={0,2}$/u),
   advisoryTitle: z.string().trim().max(120).optional(),
-  submitMode: z.enum(["rpc", "jupiter_studio", "jupiter_prediction"]).optional(),
+  submitMode: z
+    .enum([
+      "rpc",
+      "jupiter_studio",
+      "jupiter_prediction",
+      "jupiter_trigger_create_price",
+      "jupiter_trigger_cancel_price",
+      "jupiter_trigger_create_dca",
+      "jupiter_trigger_cancel_dca",
+    ])
+    .optional(),
   studioMeta: z
     .object({
       mint: z.string().trim().min(32).max(44),
@@ -665,6 +745,12 @@ export const assistantTxProposalSchema = z.object({
   predictionMeta: z
     .object({
       executionContext: jsonObjectSchema,
+    })
+    .optional(),
+  triggerMeta: z
+    .object({
+      requestId: z.string().trim().min(1).max(128),
+      orderId: z.string().trim().min(1).max(128).optional(),
     })
     .optional(),
 });

@@ -274,6 +274,43 @@ const prepareClaimStudioFeesArgsSchema = z.object({
   quoteSymbol: z.enum(["USDC", "SOL"]).nullable().default(null),
 });
 
+const prepareCreateLimitOrderArgsSchema = z.object({
+  orderKind: z.enum(["single", "oco", "otoco"]).default("single"),
+  inputToken: z.string().min(1).max(64),
+  outputToken: z.string().min(1).max(64),
+  amount: z.string().min(1).max(40),
+  triggerPriceUsd: z.coerce.number().positive().nullable().default(null),
+  tpPriceUsd: z.coerce.number().positive().nullable().default(null),
+  slPriceUsd: z.coerce.number().positive().nullable().default(null),
+  triggerCondition: z.enum(["above", "below"]).nullable().default(null),
+  trailingBps: z.coerce.number().int().min(10).max(5_000).nullable().default(null),
+  slippageBps: z.coerce.number().int().min(1).max(2_500).nullable().default(null),
+  expiresInDays: z.coerce.number().int().min(1).max(365).default(7),
+});
+
+const triggerListOrdersArgsSchema = z.object({
+  state: z.enum(["active", "past"]).nullable().default("active"),
+  mint: z.string().min(32).max(44).nullable().default(null),
+  limit: z.coerce.number().int().min(1).max(50).nullable().default(20),
+});
+
+const prepareCancelTriggerOrderArgsSchema = z.object({
+  orderId: z.string().min(6).max(96),
+  marketLabel: z.string().max(120).nullable().default(null),
+  pairLabel: z.string().max(120).nullable().default(null),
+});
+
+const prepareCreateDcaOrderArgsSchema = z.object({
+  inputToken: z.string().min(1).max(64),
+  outputToken: z.string().min(1).max(64),
+  totalAmount: z.string().min(1).max(40),
+  orderCount: z.coerce.number().int().min(2).max(365),
+  intervalSeconds: z.coerce.number().int().min(60).max(31_536_000),
+  dcaMode: z.enum(["time_based", "price_conditional"]).default("time_based"),
+  minPriceUsd: z.coerce.number().positive().nullable().default(null),
+  maxPriceUsd: z.coerce.number().positive().nullable().default(null),
+});
+
 const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
@@ -829,6 +866,107 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
         maxQuoteAmount: { type: ["integer", "null"] },
         quoteSymbol: { type: ["string", "null"], enum: ["USDC", "SOL", null] },
       },
+    },
+  },
+  {
+    type: "function",
+    name: "prepareCreateLimitOrder",
+    description:
+      "Prepare an unsigned on-chain Jupiter Trigger V2 limit, TP/SL, OCO, or OTOCO order transaction for on-device Biometric review & signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        orderKind: { type: "string", enum: ["single", "oco", "otoco"] },
+        inputToken: { type: "string" },
+        outputToken: { type: "string" },
+        amount: { type: "string" },
+        triggerPriceUsd: { type: ["number", "null"] },
+        tpPriceUsd: { type: ["number", "null"] },
+        slPriceUsd: { type: ["number", "null"] },
+        triggerCondition: { type: ["string", "null"], enum: ["above", "below", null] },
+        trailingBps: { type: ["integer", "null"] },
+        slippageBps: { type: ["integer", "null"] },
+        expiresInDays: { type: "integer", minimum: 1, maximum: 365 },
+      },
+      required: ["inputToken", "outputToken", "amount"],
+    },
+  },
+  {
+    type: "function",
+    name: "getOpenLimitOrders",
+    description:
+      "List the user's open or past Jupiter Trigger V2 limit and TP/SL orders.",
+    parameters: {
+      type: "object",
+      properties: {
+        state: { type: ["string", "null"], enum: ["active", "past", null] },
+        mint: { type: ["string", "null"] },
+        limit: { type: ["integer", "null"] },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareCancelLimitOrder",
+    description:
+      "Build an unsigned transaction to cancel an open Jupiter Trigger V2 limit order for on-device Biometric signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        orderId: { type: "string" },
+        marketLabel: { type: ["string", "null"] },
+      },
+      required: ["orderId"],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareCreateDcaOrder",
+    description:
+      "Prepare an unsigned on-chain Jupiter Trigger V2 recurring DCA order transaction for on-device Biometric review & signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        inputToken: { type: "string" },
+        outputToken: { type: "string" },
+        totalAmount: { type: "string" },
+        orderCount: { type: "integer", minimum: 2, maximum: 365 },
+        intervalSeconds: { type: "integer", minimum: 60, maximum: 31536000 },
+        dcaMode: { type: "string", enum: ["time_based", "price_conditional"] },
+        minPriceUsd: { type: ["number", "null"] },
+        maxPriceUsd: { type: ["number", "null"] },
+      },
+      required: ["inputToken", "outputToken", "totalAmount", "orderCount", "intervalSeconds"],
+    },
+  },
+  {
+    type: "function",
+    name: "getActiveDcaOrders",
+    description:
+      "List the user's active or past Jupiter Trigger V2 recurring DCA schedules.",
+    parameters: {
+      type: "object",
+      properties: {
+        state: { type: ["string", "null"], enum: ["active", "past", null] },
+        mint: { type: ["string", "null"] },
+        limit: { type: ["integer", "null"] },
+      },
+      required: [],
+    },
+  },
+  {
+    type: "function",
+    name: "prepareCancelDcaOrder",
+    description:
+      "Build an unsigned transaction to cancel an active Jupiter Trigger V2 DCA schedule for on-device Biometric signing.",
+    parameters: {
+      type: "object",
+      properties: {
+        orderId: { type: "string" },
+        pairLabel: { type: ["string", "null"] },
+      },
+      required: ["orderId"],
     },
   },
 ];
@@ -1460,6 +1598,108 @@ export function createOtakuVoiceToolKit(deps: OtakuAiToolDependencies): OtakuVoi
             }
 
             const result = await buildTxExecutors().prepareClaimStudioFees(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "prepareCreateLimitOrder": {
+            const parsed = prepareCreateLimitOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareCreateLimitOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareCreateLimitOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "getOpenLimitOrders": {
+            const parsed = triggerListOrdersArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getOpenLimitOrders arguments.");
+            }
+
+            const result = await executors.getOpenLimitOrders(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareCancelLimitOrder": {
+            const parsed = prepareCancelTriggerOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareCancelLimitOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareCancelLimitOrder({
+              orderId: parsed.data.orderId,
+              marketLabel: parsed.data.marketLabel,
+            });
+
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "prepareCreateDcaOrder": {
+            const parsed = prepareCreateDcaOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareCreateDcaOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareCreateDcaOrder(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(
+              toolName,
+              normalized.success ? normalized.data : { ok: false },
+              capturedProposal,
+            );
+          }
+
+          case "getActiveDcaOrders": {
+            const parsed = triggerListOrdersArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid getActiveDcaOrders arguments.");
+            }
+
+            const result = await executors.getActiveDcaOrders(parsed.data);
+            const normalized = jsonValueSchema.safeParse(result);
+
+            return serializeSafeResult(toolName, normalized.success ? normalized.data : { ok: false });
+          }
+
+          case "prepareCancelDcaOrder": {
+            const parsed = prepareCancelTriggerOrderArgsSchema.safeParse(rawArgs);
+
+            if (!parsed.success) {
+              return buildToolErrorResult(toolName, "Invalid prepareCancelDcaOrder arguments.");
+            }
+
+            const result = await buildTxExecutors().prepareCancelDcaOrder({
+              orderId: parsed.data.orderId,
+              pairLabel: parsed.data.pairLabel ?? parsed.data.marketLabel,
+            });
+
             const normalized = jsonValueSchema.safeParse(result);
 
             return serializeSafeResult(

@@ -79,7 +79,7 @@ function resolveCanonicalMintAlias(ref: string): string {
   return ref.trim();
 }
 
-async function resolveMintAndMeta(
+export async function resolveMintAndMeta(
   tokenIntelligence: TokenIntelligenceGateway,
   rawRef: string,
 ): Promise<
@@ -133,7 +133,7 @@ async function resolveMintAndMeta(
   };
 }
 
-function formatIntervalLabel(seconds: number): string {
+export function formatIntervalLabel(seconds: number): string {
   if (seconds >= 86_400) {
     const days = seconds / 86_400;
 
@@ -889,6 +889,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
 
       const card: LimitOrderCardContract = {
         type: "limit_order",
+        orderId: null,
         orderType: label,
         orderKind: orderType,
         inputSymbol: inResolved.symbol,
@@ -899,7 +900,11 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         totalValueUsd,
         currentPriceUsd,
         targetPriceLabel,
+        triggerPriceUsd,
+        tpPriceUsd,
+        slPriceUsd,
         expiresInDays: Math.max(1, Math.min(30, Math.trunc(expiresInDays))),
+        requiresTriggerAuth: false,
         status: "preview",
       };
 
@@ -960,6 +965,7 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
 
       const card: DcaScheduleCardContract = {
         type: "dca_schedule",
+        orderId: null,
         inputSymbol: inResolved.symbol,
         inputMint: inResolved.mint,
         outputSymbol: outResolved.symbol,
@@ -967,10 +973,12 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
         totalAmount: cleanTotal,
         orderAmount: perOrderFormatted,
         frequency,
+        intervalSeconds: boundedInterval,
         totalOrders: boundedOrders,
         completedOrders: 0,
         avgEntryPrice: "Pending",
         nextExecution: "On approval",
+        requiresTriggerAuth: false,
         status: "preview",
       };
 
