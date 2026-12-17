@@ -158,6 +158,7 @@ function createMockTriggerUpstream() {
   let currentRefreshToken = "trig_jwt_refresh_v1_000000001";
   let craftCalls = 0;
   let lastCraftBody = "";
+  let lastCreatePriceBody = "";
   let refreshCount = 0;
   let vaultRegistered = false;
 
@@ -241,6 +242,8 @@ function createMockTriggerUpstream() {
       }
 
       if (req.method === "POST" && path === "/trigger/v2/orders/price") {
+        lastCreatePriceBody = await req.text();
+
         return Response.json({
           id: "order_price_001",
           txSignature: VALID_SIG_BASE58,
@@ -343,6 +346,7 @@ function createMockTriggerUpstream() {
     baseUrl: `http://127.0.0.1:${server.port}`,
     getCraftCalls: () => craftCalls,
     getLastCraftBody: () => lastCraftBody,
+    getLastCreatePriceBody: () => lastCreatePriceBody,
     getRefreshCount: () => refreshCount,
     stop: () => server.stop(true),
   };
@@ -713,6 +717,45 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
         const confPrice = triggerConfirmEnvelopeSchema.parse(await confPriceRes.json());
 
         expect(confPrice.data.id).toBe("order_price_001");
+        expect(upstream.getLastCreatePriceBody()).toContain("\"triggerCondition\":\"below\"");
+        expect(upstream.getLastCreatePriceBody()).not.toContain("tpSlippageBps");
+        expect(upstream.getLastCreatePriceBody()).not.toContain("slSlippageBps");
+
+        // Verify OCO order shape omits triggerCondition and sends tpSlippageBps/slSlippageBps
+        const prepOcoRes = await fetch(`${base}/api/v1/trigger/orders/price/prepare`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            orderKind: "oco",
+            inputMint: SOL_MINT,
+            outputMint: USDC_MINT,
+            inputAmountBaseUnits: "1000000000",
+            triggerMint: SOL_MINT,
+            tpPriceUsd: 240,
+            slPriceUsd: 110,
+          }),
+        });
+
+        expect(prepOcoRes.status).toBe(200);
+        const prepOco = triggerPrepareEnvelopeSchema.parse(await prepOcoRes.json());
+
+        expect(upstream.getLastCraftBody()).toContain("\"orderSubType\":\"oco\"");
+
+        const confOcoRes = await fetch(`${base}/api/v1/trigger/orders/price/confirm`, {
+          method: "POST",
+          headers: { ...authHeaders, "Idempotency-Key": "idem-oco-1" },
+          body: JSON.stringify({
+            depositRequestId: prepOco.data.depositRequestId,
+            depositSignedTx: VALID_TX_BASE64,
+          }),
+        });
+
+        expect(confOcoRes.status).toBe(200);
+        expect(upstream.getLastCreatePriceBody()).not.toContain("triggerCondition");
+        expect(upstream.getLastCreatePriceBody()).toContain("\"tpPriceUsd\":240");
+        expect(upstream.getLastCreatePriceBody()).toContain("\"slPriceUsd\":110");
+        expect(upstream.getLastCreatePriceBody()).toContain("\"tpSlippageBps\":100");
+        expect(upstream.getLastCreatePriceBody()).toContain("\"slSlippageBps\":100");
 
         // Mismatched Idempotency-Key replay returns 409 CONFLICT
         const conflictRes = await fetch(`${base}/api/v1/trigger/orders/price/confirm`, {
@@ -758,6 +801,20 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
         );
 
         expect(cancelPriceConf.data.txSignature).toBe(VALID_SIG_BASE58);
+
+        const cancelPriceConflict = await fetch(
+          `${base}/api/v1/trigger/orders/price/order_price_001/confirm-cancel`,
+          {
+            method: "POST",
+            headers: { ...authHeaders, "Idempotency-Key": "idem-cancel-price-1" },
+            body: JSON.stringify({
+              cancelRequestId: "different_cancel_req",
+              signedTransaction: VALID_TX_BASE64,
+            }),
+          },
+        );
+
+        expect(cancelPriceConflict.status).toBe(409);
 
         // 7. Prepare + Confirm DCA Order (verify orderSubType OMITTED on /deposit/craft)
         const prepDcaRes = await fetch(`${base}/api/v1/trigger/orders/dca/prepare`, {
@@ -827,6 +884,20 @@ describe("Jupiter Trigger V2 Limit Orders & DCA", () => {
         );
 
         expect(cancelDcaConf.data.txSignature).toBe(VALID_SIG_BASE58);
+
+        const cancelDcaConflict = await fetch(
+          `${base}/api/v1/trigger/orders/dca/order_dca_001/confirm-cancel`,
+          {
+            method: "POST",
+            headers: { ...authHeaders, "Idempotency-Key": "idem-cancel-dca-1" },
+            body: JSON.stringify({
+              cancelRequestId: "different_dca_cancel_req",
+              signedTransaction: VALID_TX_BASE64,
+            }),
+          },
+        );
+
+        expect(cancelDcaConflict.status).toBe(409);
 
         // 8. Verify token auto-refresh when accessToken is near expiry
         await sessionStore.writeSession("w_refresh_test", {

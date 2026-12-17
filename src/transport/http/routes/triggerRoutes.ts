@@ -633,26 +633,39 @@ export function buildTriggerRoutes(deps: TriggerRoutesDependencies) {
           return createAppErrorResponse(bodyResult.error, headerPolicy);
         }
 
-        const confirmed = await deps.triggerService.confirmCancelLimitOrder({
-          walletId: authResult.value.walletId,
-          publicKey: authResult.value.publicKey,
-          orderId: request.params.orderId,
-          cancelRequestId: bodyResult.value.cancelRequestId,
-          signedTransaction: bodyResult.value.signedTransaction,
-        });
-
-        if (!confirmed.ok) {
-          return createAppErrorResponse(confirmed.error, headerPolicy);
-        }
-
-        return createSecuredJsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: confirmed.value,
-            requestId: headerPolicy.requestId,
-          },
+        return await runIdempotentMutation({
+          request,
+          scopeKey: `trigger:price:confirm_cancel:${authResult.value.walletId}`,
+          payloadFingerprint: hashRequestPayload(
+            JSON.stringify({
+              orderId: request.params.orderId,
+              ...bodyResult.value,
+            }),
+          ),
+          idempotencyStore: deps.idempotencyStore,
           headerPolicy,
+          execute: async () => {
+            const confirmed = await deps.triggerService.confirmCancelLimitOrder({
+              walletId: authResult.value.walletId,
+              publicKey: authResult.value.publicKey,
+              orderId: request.params.orderId,
+              cancelRequestId: bodyResult.value.cancelRequestId,
+              signedTransaction: bodyResult.value.signedTransaction,
+            });
+
+            if (!confirmed.ok) {
+              return confirmed;
+            }
+
+            return ok({
+              status: 200,
+              body: {
+                success: true,
+                data: confirmed.value,
+                requestId: headerPolicy.requestId,
+              },
+            });
+          },
         });
       },
     },
@@ -1036,26 +1049,39 @@ export function buildTriggerRoutes(deps: TriggerRoutesDependencies) {
           return createAppErrorResponse(bodyResult.error, headerPolicy);
         }
 
-        const confirmed = await deps.triggerService.confirmCancelDcaOrder({
-          walletId: authResult.value.walletId,
-          publicKey: authResult.value.publicKey,
-          orderId: request.params.orderId,
-          cancelRequestId: bodyResult.value.cancelRequestId,
-          signedTransaction: bodyResult.value.signedTransaction,
-        });
-
-        if (!confirmed.ok) {
-          return createAppErrorResponse(confirmed.error, headerPolicy);
-        }
-
-        return createSecuredJsonResponse({
-          status: 200,
-          body: {
-            success: true,
-            data: confirmed.value,
-            requestId: headerPolicy.requestId,
-          },
+        return await runIdempotentMutation({
+          request,
+          scopeKey: `trigger:dca:confirm_cancel:${authResult.value.walletId}`,
+          payloadFingerprint: hashRequestPayload(
+            JSON.stringify({
+              orderId: request.params.orderId,
+              ...bodyResult.value,
+            }),
+          ),
+          idempotencyStore: deps.idempotencyStore,
           headerPolicy,
+          execute: async () => {
+            const confirmed = await deps.triggerService.confirmCancelDcaOrder({
+              walletId: authResult.value.walletId,
+              publicKey: authResult.value.publicKey,
+              orderId: request.params.orderId,
+              cancelRequestId: bodyResult.value.cancelRequestId,
+              signedTransaction: bodyResult.value.signedTransaction,
+            });
+
+            if (!confirmed.ok) {
+              return confirmed;
+            }
+
+            return ok({
+              status: 200,
+              body: {
+                success: true,
+                data: confirmed.value,
+                requestId: headerPolicy.requestId,
+              },
+            });
+          },
         });
       },
     },

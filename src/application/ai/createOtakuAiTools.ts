@@ -2817,7 +2817,7 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         tpPriceUsd: z.number().positive().nullable().describe("Take-profit USD price for 'oco' or 'otoco', or null."),
         slPriceUsd: z.number().positive().nullable().describe("Stop-loss USD price for 'oco' or 'otoco', or null."),
         triggerCondition: z.enum(["above", "below"]).nullable().describe("Trigger direction ('above' or 'below'), or null to infer automatically."),
-        trailingBps: z.number().int().min(10).max(5_000).nullable().describe("Trailing stop/limit offset in bps (10-5000) for single orders, or null."),
+        trailingBps: z.number().int().min(50).max(9_000).nullable().describe("Trailing stop/limit offset in bps (50-9000) for single orders, or null."),
         slippageBps: z.number().int().min(1).max(2_500).nullable().describe("Max execution slippage in bps, or null."),
         expiresInDays: z.number().int().min(1).max(365).describe("Order expiry in days (default 7)."),
       }),

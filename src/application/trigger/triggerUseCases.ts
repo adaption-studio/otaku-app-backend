@@ -280,6 +280,9 @@ export class TriggerOrderApplicationService {
 
     const crafted = craftedRes.value;
 
+    const isTrailingSingle =
+      input.orderKind === "single" && input.trailingBps !== undefined;
+
     const draftJson = JSON.stringify({
       family: "price",
       orderType: input.orderKind,
@@ -288,14 +291,31 @@ export class TriggerOrderApplicationService {
       inputAmount: input.inputAmountBaseUnits.trim(),
       outputMint: cleanOutputMint,
       triggerMint: cleanTriggerMint,
-      triggerCondition: input.triggerCondition ?? "below",
-      triggerPriceUsd: input.triggerPriceUsd,
-      trailingBps: input.trailingBps,
-      slippageBps: input.slippageBps ?? 100,
-      tpPriceUsd: input.tpPriceUsd,
-      slPriceUsd: input.slPriceUsd,
-      tpSlippageBps: input.slippageBps ?? 100,
-      slSlippageBps: input.slippageBps ?? 100,
+      triggerCondition:
+        input.orderKind === "single" || input.orderKind === "otoco"
+          ? (input.triggerCondition ?? "below")
+          : undefined,
+      triggerPriceUsd:
+        (input.orderKind === "single" && !isTrailingSingle) || input.orderKind === "otoco"
+          ? input.triggerPriceUsd
+          : undefined,
+      trailingBps: isTrailingSingle ? input.trailingBps : undefined,
+      slippageBps:
+        input.orderKind === "single" || input.orderKind === "otoco"
+          ? (input.slippageBps ?? 100)
+          : undefined,
+      tpPriceUsd:
+        input.orderKind === "oco" || input.orderKind === "otoco" ? input.tpPriceUsd : undefined,
+      slPriceUsd:
+        input.orderKind === "oco" || input.orderKind === "otoco" ? input.slPriceUsd : undefined,
+      tpSlippageBps:
+        input.orderKind === "oco" || input.orderKind === "otoco"
+          ? (input.slippageBps ?? 100)
+          : undefined,
+      slSlippageBps:
+        input.orderKind === "oco" || input.orderKind === "otoco"
+          ? (input.slippageBps ?? 100)
+          : undefined,
       expiresAt: expiresAtMs,
     });
 
@@ -378,6 +398,15 @@ export class TriggerOrderApplicationService {
     );
 
     if (!created.ok) {
+      if (created.error.httpStatus >= 500 || created.error.httpStatus === 429) {
+        await this.#sessionStore.savePendingOrderDraft({
+          walletId: input.walletId,
+          requestId: cleanRequestId,
+          draftJson: draftOpt.value,
+          ttlSeconds: 300,
+        });
+      }
+
       return created;
     }
 
@@ -643,6 +672,15 @@ export class TriggerOrderApplicationService {
     );
 
     if (!created.ok) {
+      if (created.error.httpStatus >= 500 || created.error.httpStatus === 429) {
+        await this.#sessionStore.savePendingOrderDraft({
+          walletId: input.walletId,
+          requestId: cleanRequestId,
+          draftJson: draftOpt.value,
+          ttlSeconds: 300,
+        });
+      }
+
       return created;
     }
 

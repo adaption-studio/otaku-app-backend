@@ -208,7 +208,31 @@ export function createOtakuTriggerToolExecutors(deps: TriggerToolExecutorDeps) {
         return { ok: false, error: baseUnitsRes.error };
       }
 
-      const triggerMint = isStablecoinMint(inResolved.mint) ? outResolved.mint : inResolved.mint;
+      const defaultTriggerMint = isStablecoinMint(inResolved.mint)
+        ? outResolved.mint
+        : inResolved.mint;
+
+      const resolvedCondition: "above" | "below" =
+        triggerCondition ??
+        (triggerPriceUsd !== null &&
+        (defaultTriggerMint === outResolved.mint ? outResolved.priceUsd : inResolved.priceUsd) !==
+          null
+          ? triggerPriceUsd >=
+            (defaultTriggerMint === outResolved.mint
+              ? (outResolved.priceUsd ?? 0)
+              : (inResolved.priceUsd ?? 0))
+            ? "above"
+            : "below"
+          : isStablecoinMint(inResolved.mint)
+            ? "below"
+            : "above");
+
+      const triggerMint =
+        orderKind === "single" && trailingBps !== null
+          ? resolvedCondition === "below"
+            ? inResolved.mint
+            : outResolved.mint
+          : defaultTriggerMint;
 
       const currentPriceUsd =
         triggerMint === outResolved.mint ? outResolved.priceUsd : inResolved.priceUsd;
@@ -217,16 +241,6 @@ export function createOtakuTriggerToolExecutors(deps: TriggerToolExecutorDeps) {
         inResolved.priceUsd !== null && inResolved.priceUsd > 0
           ? Number((Number(cleanAmount) * inResolved.priceUsd).toFixed(2))
           : null;
-
-      const resolvedCondition: "above" | "below" =
-        triggerCondition ??
-        (triggerPriceUsd !== null && currentPriceUsd !== null
-          ? triggerPriceUsd >= currentPriceUsd
-            ? "above"
-            : "below"
-          : isStablecoinMint(inResolved.mint)
-            ? "below"
-            : "above");
 
       const label =
         orderKind === "oco"
@@ -246,6 +260,11 @@ export function createOtakuTriggerToolExecutors(deps: TriggerToolExecutorDeps) {
               ? `Trailing ${(trailingBps / 100).toFixed(1)}%`
               : `$${triggerPriceUsd}`;
 
+      const effectiveTriggerPrice =
+        orderKind === "oco" || (orderKind === "single" && trailingBps !== null)
+          ? undefined
+          : triggerPriceUsd ?? undefined;
+
       const prepared = await deps.triggerService.prepareCreateLimitOrder({
         walletId: deps.walletId,
         publicKey: deps.publicKey,
@@ -254,9 +273,9 @@ export function createOtakuTriggerToolExecutors(deps: TriggerToolExecutorDeps) {
         outputMint: outResolved.mint,
         inputAmountBaseUnits: baseUnitsRes.baseUnits,
         triggerMint,
-        triggerCondition: resolvedCondition,
-        triggerPriceUsd: triggerPriceUsd ?? undefined,
-        trailingBps: trailingBps ?? undefined,
+        triggerCondition: orderKind === "oco" ? undefined : resolvedCondition,
+        triggerPriceUsd: effectiveTriggerPrice,
+        trailingBps: orderKind === "single" ? (trailingBps ?? undefined) : undefined,
         tpPriceUsd: tpPriceUsd ?? undefined,
         slPriceUsd: slPriceUsd ?? undefined,
         slippageBps: slippageBps ?? undefined,

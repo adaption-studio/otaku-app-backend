@@ -283,7 +283,7 @@ const prepareCreateLimitOrderArgsSchema = z.object({
   tpPriceUsd: z.coerce.number().positive().nullable().default(null),
   slPriceUsd: z.coerce.number().positive().nullable().default(null),
   triggerCondition: z.enum(["above", "below"]).nullable().default(null),
-  trailingBps: z.coerce.number().int().min(10).max(5_000).nullable().default(null),
+  trailingBps: z.coerce.number().int().min(50).max(9_000).nullable().default(null),
   slippageBps: z.coerce.number().int().min(1).max(2_500).nullable().default(null),
   expiresInDays: z.coerce.number().int().min(1).max(365).default(7),
 });
