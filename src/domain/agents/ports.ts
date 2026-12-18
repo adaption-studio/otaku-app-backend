@@ -22,11 +22,64 @@ export type AgentSignalType =
   | "WALLET_ACTIVITY"
   | "TWITTER_POST"
   | "STRATEGY_HEARTBEAT"
+  | "PRICE_TRIGGER"
+  | "TRADE_POSTMORTEM"
   | "USER_MESSAGE"
   | "MANUAL_PROMPT"
   | "CORRECTION"
   | "STOP"
   | "RESUME";
+
+export type AgentPriceAlertDirection = "above" | "below";
+
+export type AgentPriceAlertStatus = "active" | "triggered" | "cancelled";
+
+export interface AgentPriceAlertRecord {
+  readonly id: string;
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly mintAddress: string;
+  readonly symbol: string;
+  readonly direction: AgentPriceAlertDirection;
+  readonly targetPriceUsd: number;
+  readonly note: string;
+  readonly status: AgentPriceAlertStatus;
+  readonly triggeredPriceUsd: number | undefined;
+  readonly createdAt: string;
+  readonly triggeredAt: string | undefined;
+}
+
+export interface CreateAgentPriceAlertInput {
+  readonly id: string;
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly mintAddress: string;
+  readonly symbol: string;
+  readonly direction: AgentPriceAlertDirection;
+  readonly targetPriceUsd: number;
+  readonly note: string;
+}
+
+export interface AgentPositionRecord {
+  readonly agentId: string;
+  readonly mintAddress: string;
+  readonly symbol: string;
+  readonly quantityUi: number;
+  readonly avgEntryPriceUsd: number;
+  readonly totalCostUsd: number;
+  readonly realizedPnlUsd: number;
+  readonly updatedAt: string;
+}
+
+export interface UpsertAgentPositionInput {
+  readonly agentId: string;
+  readonly mintAddress: string;
+  readonly symbol: string;
+  readonly quantityUi: number;
+  readonly avgEntryPriceUsd: number;
+  readonly totalCostUsd: number;
+  readonly realizedPnlUsd: number;
+}
 
 export interface AutonomousAgent {
   readonly id: string;
@@ -124,6 +177,17 @@ export interface AgentRepository {
   listActiveAgents(): Promise<readonly AutonomousAgent[]>;
   listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]>;
   updateStatus(input: UpdateAgentStatusInput): Promise<Option<AutonomousAgent>>;
+  updateWatchlists(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly watchWallets: readonly string[];
+    readonly watchTwitter: readonly string[];
+  }): Promise<Option<AutonomousAgent>>;
+  updateTaskConfig(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly taskConfig: JsonObject;
+  }): Promise<Option<AutonomousAgent>>;
   touchLastActive(agentId: string, timestampIso: string): Promise<void>;
   recordAction(input: RecordAgentActionInput): Promise<AgentActionRecord>;
   listActionsForOwner(
@@ -132,6 +196,20 @@ export interface AgentRepository {
     limit: number,
   ): Promise<readonly AgentActionRecord[]>;
   deleteWithAudit(agentId: string, ownerWalletId: string, reason: string): Promise<boolean>;
+  createPriceAlert(input: CreateAgentPriceAlertInput): Promise<AgentPriceAlertRecord>;
+  listPriceAlertsForAgent(
+    agentId: string,
+    status?: AgentPriceAlertStatus,
+  ): Promise<readonly AgentPriceAlertRecord[]>;
+  listAllActivePriceAlerts(): Promise<readonly AgentPriceAlertRecord[]>;
+  markPriceAlertTriggered(input: {
+    readonly alertId: string;
+    readonly triggeredPriceUsd: number;
+    readonly triggeredAtIso: string;
+  }): Promise<boolean>;
+  cancelPriceAlert(alertId: string, agentId: string): Promise<boolean>;
+  getPosition(agentId: string, mintAddress: string): Promise<Option<AgentPositionRecord>>;
+  upsertPosition(input: UpsertAgentPositionInput): Promise<AgentPositionRecord>;
 }
 
 export interface AgentWalletGateway {
@@ -143,6 +221,11 @@ export interface AgentWalletGateway {
   signTransaction(input: {
     readonly address: string;
     readonly unsignedTransactionBase64: string;
+    readonly idempotencyKey: string;
+  }): Promise<Result<string, AppError>>;
+  signMessage(input: {
+    readonly address: string;
+    readonly message: string;
     readonly idempotencyKey: string;
   }): Promise<Result<string, AppError>>;
 }

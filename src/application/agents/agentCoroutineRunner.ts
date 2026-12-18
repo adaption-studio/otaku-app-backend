@@ -5,6 +5,7 @@ import type {
   AgentSignalProcessor,
   SignalProcessingResult,
 } from "@/application/agents/agentSignalDispatcher.ts";
+import { checkDailyLossCircuitBreaker } from "@/application/agents/agentRiskGuard.ts";
 import { createAutonomousAgentTools } from "@/application/agents/createAutonomousAgentTools.ts";
 import { containsPotentialSecret } from "@/application/ai/memoryExtractionService.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -12,6 +13,7 @@ import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type {
   AgentRepository,
@@ -35,14 +37,17 @@ import {
   type OtakuAgentResponseContract,
   type OtakuCardContract,
 } from "@/domain/ai/schemas.ts";
-import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
+import type {
+  TokenPriceGateway,
+  TransactionHistoryGateway,
+} from "@/domain/portfolio/ports.ts";
 import type { PushNotificationQueue } from "@/domain/push/ports.ts";
 import type { Clock, KeyValueCache } from "@/domain/shared/ports.ts";
 import type { SignedTransactionBroadcaster } from "@/domain/swap/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { jsonValueSchema, type JsonValue } from "@/shared/json.ts";
 
-const MAX_TOOL_STEPS = 5;
+const MAX_TOOL_STEPS = 8;
 
 const TWITTER_LAST_ID_TTL_SECONDS = 86_400 * 7;
 
@@ -66,13 +71,22 @@ export interface AgentCoroutineRunnerDependencies {
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
+  readonly triggerService?: TriggerOrderApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
+  readonly pricePool?: TokenPriceGateway | undefined;
   readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
   readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
   readonly memoryExtractionQueue?: MemoryExtractionQueue | undefined;
+  readonly onAddressesChanged?: (() => void) | undefined;
   readonly cache: KeyValueCache;
   readonly clock: Clock;
   readonly logger: Logger;
+}
+
+export interface PriceAlertSweepSummary {
+  readonly activeAlerts: number;
+  readonly triggeredAlerts: number;
+  readonly enqueuedSignals: number;
 }
 
 export interface TwitterPollSummary {
@@ -136,14 +150,15 @@ function buildAgentSystemPrompt(
     formatRecalledFactsBlock(recalledFacts),
     "",
     "TOOL & STRUCTURED OUTPUT CONTRACT:",
-    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) alongside your CDP & memory tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, agentLongTermMemory, executeAgentSwap, executeAgentTransfer, notifyOwner).",
+    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getWalletTransactionHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) alongside your CDP & autonomy tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, agentLongTermMemory, executeAgentSwap, executeAgentTransfer, createAgentLimitOrder, listAgentLimitOrders, cancelAgentLimitOrder, createAgentDcaOrder, setPriceAlert, listPriceAlerts, cancelPriceAlert, manageAgentWatchlist, updateAgentHeartbeat, notifyOwner).",
     "2. Never fabricate prices, holdings, or transaction signatures — rely strictly on verified tool results.",
-    "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps.",
-    "4. Use agentLongTermMemory to save durable trading lessons (whale behavior, entry outcomes, tokens to avoid). Never store keys or secrets.",
-    "5. Call notifyOwner after executing trades or detecting critical wallet/KOL signals.",
-    "6. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
-    "   - Use `tx_executed` card when you executed an on-chain swap or transfer.",
-    "   - Use `agent_research` card when summarizing token/market/KOL research or multi-signal analysis.",
+    "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps. Deterministic pre-trade risk limits enforce maxTradeSol, maxTradePctOfPortfolio, minLiquidityUsd, blockUnsafeTokens, and token cooldowns.",
+    "4. After entering or sizing a position, protect downside or automate exits with on-chain Jupiter Trigger V2 limit/stop orders (createAgentLimitOrder), recurring buys (createAgentDcaOrder), or lightweight price alerts (setPriceAlert). Tune pacing via updateAgentHeartbeat and curate watchlists via manageAgentWatchlist.",
+    "5. Use agentLongTermMemory to save durable trading lessons (whale behavior, entry outcomes, dev wallet findings, news catalysts, tokens to avoid). Never store keys or secrets.",
+    "6. Call notifyOwner after executing trades, detecting critical wallet/KOL signals, or completing a profitable trade post-mortem.",
+    "7. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
+    "   - Use `tx_executed` card when you executed an on-chain swap, transfer, or Trigger V2 order.",
+    "   - Use `agent_research` card when summarizing token/market/KOL research, profitable trade post-mortems, or multi-signal analysis.",
     "   - Use `agent_wallet_info` card when reporting wallet holdings/status.",
     "   - Use `agent_alert` card for actionable owner alerts.",
     "   - Use `conversation` only when no structured card applies.",
@@ -151,6 +166,28 @@ function buildAgentSystemPrompt(
 }
 
 function buildSignalPrompt(job: AgentSignalJob): string {
+  const signalGuidance =
+    job.type === "TRADE_POSTMORTEM"
+      ? [
+          "",
+          "PROFITABLE TRADE POST-MORTEM PROTOCOL:",
+          "- Investigate WHY this closed/reduced position was profitable by checking:",
+          "  1) Relevant crypto news & catalysts (`getLatestCryptoNews`),",
+          "  2) Solana KOL / X chatter (`getSolanaKolPosts` / `searchTwitter`),",
+          "  3) Token & creator/dev safety + top holder data (`getTokenDetails`, `checkTokenSafety`),",
+          "  4) Recent on-chain transaction flow (`getWalletTransactionHistory` / `getWatchedWalletActivity`).",
+          "- Save the verified winning pattern (narrative, dev behavior, liquidity/holder signal, or trader wallet) in Relate via `agentLongTermMemory` (`action: 'remember'`).",
+          "- Return an `agent_research` card summarizing the profitable exit and key causal drivers.",
+        ]
+      : job.type === "PRICE_TRIGGER"
+        ? [
+            "",
+            "PRICE ALERT TRIGGER PROTOCOL:",
+            "- Verify current price, safety, and wallet holdings before acting on the crossed price threshold.",
+            "- Execute a trade, place/adjust a Trigger V2 order, or notify the owner based on your strategy.",
+          ]
+        : [];
+
   return [
     `Signal Type: ${job.type}`,
     `Signal ID: ${job.signalId}`,
@@ -158,6 +195,7 @@ function buildSignalPrompt(job: AgentSignalJob): string {
     `Timestamp (ms): ${String(job.createdAtMs)}`,
     `Summary: ${job.summary}`,
     `Payload JSON: ${JSON.stringify(job.payload)}`,
+    ...signalGuidance,
     "",
     "Inspect relevant state via tools, act only if warranted by the owner's strategy, and respond with { content, card }.",
   ].join("\n");
@@ -195,6 +233,26 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       };
     }
 
+    const circuitBreaker = await checkDailyLossCircuitBreaker({
+      agent,
+      agentRepository: this.#deps.agentRepository,
+      portfolioService: this.#deps.portfolioService,
+      pushQueue: this.#deps.pushQueue,
+      cache: this.#deps.cache,
+      clock: this.#deps.clock,
+      logger: this.#deps.logger,
+    });
+
+    if (circuitBreaker.tripped) {
+      return {
+        processed: false,
+        retryable: false,
+        reason: "circuit_breaker_tripped",
+        cardType: "none",
+        stepsUsed: 0,
+      };
+    }
+
     const modelResult = await this.#deps.modelProvider.resolveModel();
 
     if (!modelResult.ok) {
@@ -224,6 +282,7 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       signal: job,
       agentRepository: this.#deps.agentRepository,
       walletGateway: this.#deps.walletGateway,
+      signalQueue: this.#deps.signalQueue,
       portfolioService: this.#deps.portfolioService,
       marketService: this.#deps.marketService,
       tokenIntelligence: this.#deps.tokenIntelligence,
@@ -235,9 +294,13 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       newsSocialGateway: this.#deps.newsSocialGateway,
       predictionService: this.#deps.predictionService,
       perpsService: this.#deps.perpsService,
+      triggerService: this.#deps.triggerService,
       yieldService: this.#deps.yieldService,
+      pricePool: this.#deps.pricePool,
       memoryGraph: this.#deps.memoryGraph,
       embeddingGenerator: this.#deps.embeddingGenerator,
+      cache: this.#deps.cache,
+      onAddressesChanged: this.#deps.onAddressesChanged,
       onToolCardProduced: (card) => {
         latestToolCard = card;
       },
@@ -449,6 +512,96 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
 
     return {
       activeAgents: activeAgents.length,
+      enqueuedSignals,
+    };
+  }
+
+  async evaluatePriceAlerts(): Promise<PriceAlertSweepSummary> {
+    if (this.#deps.pricePool === undefined) {
+      return { activeAlerts: 0, triggeredAlerts: 0, enqueuedSignals: 0 };
+    }
+
+    const alerts = await this.#deps.agentRepository.listAllActivePriceAlerts();
+
+    if (alerts.length === 0) {
+      return { activeAlerts: 0, triggeredAlerts: 0, enqueuedSignals: 0 };
+    }
+
+    const mintSet = new Set<string>();
+
+    for (const alert of alerts) {
+      mintSet.add(alert.mintAddress);
+    }
+
+    const pricesResult = await this.#deps.pricePool.fetchTokenPrices(Array.from(mintSet));
+
+    if (!pricesResult.ok) {
+      this.#deps.logger.warn({
+        event: "agent.price_alert_sweep_fetch_failed",
+        detail: pricesResult.error.message,
+      });
+
+      return { activeAlerts: alerts.length, triggeredAlerts: 0, enqueuedSignals: 0 };
+    }
+
+    let triggeredAlerts = 0;
+    let enqueuedSignals = 0;
+    const nowMs = this.#deps.clock.nowMs();
+    const nowIso = this.#deps.clock.nowDate().toISOString();
+
+    for (const alert of alerts) {
+      const quote = pricesResult.value.get(alert.mintAddress);
+
+      if (quote === undefined || !Number.isFinite(quote.priceUsd) || quote.priceUsd <= 0) {
+        continue;
+      }
+
+      const crossed =
+        alert.direction === "above"
+          ? quote.priceUsd >= alert.targetPriceUsd
+          : quote.priceUsd <= alert.targetPriceUsd;
+
+      if (!crossed) {
+        continue;
+      }
+
+      const marked = await this.#deps.agentRepository.markPriceAlertTriggered({
+        alertId: alert.id,
+        triggeredPriceUsd: quote.priceUsd,
+        triggeredAtIso: nowIso,
+      });
+
+      if (!marked) {
+        continue;
+      }
+
+      triggeredAlerts += 1;
+
+      await this.#deps.signalQueue.enqueue({
+        signalId: Bun.randomUUIDv7(),
+        agentId: alert.agentId,
+        ownerWalletId: alert.ownerWalletId,
+        type: "PRICE_TRIGGER",
+        summary: `Price alert triggered for ${alert.symbol} (${alert.mintAddress}): live price $${quote.priceUsd.toFixed(6)} crossed ${alert.direction} target $${alert.targetPriceUsd.toFixed(6)}. Note: ${alert.note || "none"}`,
+        payload: {
+          alertId: alert.id,
+          mintAddress: alert.mintAddress,
+          symbol: alert.symbol,
+          direction: alert.direction,
+          targetPriceUsd: alert.targetPriceUsd,
+          triggeredPriceUsd: quote.priceUsd,
+          priceChange24hPct: quote.priceChange24hPct,
+          note: alert.note,
+        },
+        createdAtMs: nowMs,
+      });
+
+      enqueuedSignals += 1;
+    }
+
+    return {
+      activeAlerts: alerts.length,
+      triggeredAlerts,
       enqueuedSignals,
     };
   }

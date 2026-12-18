@@ -16,6 +16,10 @@ const signedTxResultSchema = z.object({
   signedTransaction: z.string().trim().min(32).max(32_768),
 });
 
+const signedMessageResultSchema = z.object({
+  signature: z.string().trim().min(32).max(128),
+});
+
 export class CdpAgentWalletGateway implements AgentWalletGateway {
   readonly #config: CdpConfig;
   readonly #logger: Logger;
@@ -125,6 +129,41 @@ export class CdpAgentWalletGateway implements AgentWalletGateway {
       });
 
       return err(AppError.upstream("Coinbase CDP failed to sign the autonomous agent transaction."));
+    }
+  }
+
+  async signMessage(input: {
+    readonly address: string;
+    readonly message: string;
+    readonly idempotencyKey: string;
+  }): Promise<Result<string, AppError>> {
+    const clientResult = this.#getClient();
+
+    if (!clientResult.ok) {
+      return clientResult;
+    }
+
+    try {
+      const signed = await clientResult.value.solana.signMessage({
+        address: input.address,
+        message: input.message,
+        idempotencyKey: input.idempotencyKey,
+      });
+
+      const parsed = signedMessageResultSchema.safeParse(signed);
+
+      if (!parsed.success) {
+        return err(AppError.upstream("Coinbase CDP returned an invalid message signature."));
+      }
+
+      return ok(parsed.data.signature);
+    } catch (error) {
+      this.#logger.error({
+        event: "agents.cdp_sign_message_failed",
+        detail: `address=${input.address.slice(0, 6)} ${error instanceof Error ? error.message : String(error)}`,
+      });
+
+      return err(AppError.upstream("Coinbase CDP failed to sign the agent challenge message."));
     }
   }
 }

@@ -33,6 +33,7 @@ import { EncryptedTriggerSessionStore } from "@/infrastructure/jupiter/jupiterTr
 import { HttpJupiterTriggerV2Gateway } from "@/infrastructure/jupiter/jupiterTriggerV2Client.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import { SharedSolanaPricePool } from "@/infrastructure/market/sharedSolanaPricePool.ts";
 import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
 import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { PhoenixWebSocketRelay } from "@/infrastructure/phoenix/phoenixWsRelay.ts";
@@ -223,11 +224,18 @@ function bootApi(): void {
     logger,
   );
 
+  const pricePool = new SharedSolanaPricePool({
+    upstream: coingeckoMarketClient,
+    cache,
+    clock,
+    logger,
+  });
+
   const pushQueue = new RedisStreamPushNotificationQueue(redisQueue, logger);
 
   const portfolioService = new PortfolioApplicationService({
     holdingsGateway: heliusClient,
-    priceGateway: coingeckoMarketClient,
+    priceGateway: pricePool,
     nftCollectionGateway: coingeckoMarketClient,
     historyGateway: heliusClient,
     domainResolver: new OnChainSnsDomainResolver(solanaRpcUpstream, logger),

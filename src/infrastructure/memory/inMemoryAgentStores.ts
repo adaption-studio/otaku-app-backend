@@ -1,23 +1,31 @@
 import type {
   AgentActionRecord,
+  AgentPositionRecord,
+  AgentPriceAlertRecord,
+  AgentPriceAlertStatus,
   AgentRepository,
   AgentSignalJob,
   AgentSignalQueue,
   AgentWalletGateway,
   AutonomousAgent,
+  CreateAgentPriceAlertInput,
   CreateAgentRecordInput,
   ProvisionedAgentWallet,
   RecordAgentActionInput,
   StreamAgentSignalEnvelope,
   UpdateAgentStatusInput,
+  UpsertAgentPositionInput,
 } from "@/domain/agents/ports.ts";
 import { encodeBase58 } from "@/security/base58.ts";
 import type { AppError } from "@/shared/errors.ts";
+import type { JsonObject } from "@/shared/json.ts";
 import { none, ok, some, type Option, type Result } from "@/shared/result.ts";
 
 export class InMemoryAgentRepository implements AgentRepository {
   readonly #agents = new Map<string, AutonomousAgent>();
   readonly #actions = new Map<string, AgentActionRecord[]>();
+  readonly #priceAlerts = new Map<string, AgentPriceAlertRecord>();
+  readonly #positions = new Map<string, AgentPositionRecord>();
   readonly deletedAuditLog: Array<{
     readonly agentId: string;
     readonly ownerWalletId: string;
@@ -239,11 +247,175 @@ export class InMemoryAgentRepository implements AgentRepository {
 
     return true;
   }
+
+  async updateWatchlists(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly watchWallets: readonly string[];
+    readonly watchTwitter: readonly string[];
+  }): Promise<Option<AutonomousAgent>> {
+    const found = this.#agents.get(input.agentId);
+
+    if (found === undefined || found.ownerWalletId !== input.ownerWalletId) {
+      return none();
+    }
+
+    const updated: AutonomousAgent = {
+      ...found,
+      watchWallets: [...input.watchWallets],
+      watchTwitter: [...input.watchTwitter],
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.#agents.set(updated.id, updated);
+
+    return some(updated);
+  }
+
+  async updateTaskConfig(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly taskConfig: JsonObject;
+  }): Promise<Option<AutonomousAgent>> {
+    const found = this.#agents.get(input.agentId);
+
+    if (found === undefined || found.ownerWalletId !== input.ownerWalletId) {
+      return none();
+    }
+
+    const updated: AutonomousAgent = {
+      ...found,
+      taskConfig: input.taskConfig,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.#agents.set(updated.id, updated);
+
+    return some(updated);
+  }
+
+  async createPriceAlert(input: CreateAgentPriceAlertInput): Promise<AgentPriceAlertRecord> {
+    const record: AgentPriceAlertRecord = {
+      id: input.id,
+      agentId: input.agentId,
+      ownerWalletId: input.ownerWalletId,
+      mintAddress: input.mintAddress,
+      symbol: input.symbol,
+      direction: input.direction,
+      targetPriceUsd: input.targetPriceUsd,
+      note: input.note,
+      status: "active",
+      triggeredPriceUsd: undefined,
+      createdAt: new Date().toISOString(),
+      triggeredAt: undefined,
+    };
+
+    this.#priceAlerts.set(record.id, record);
+
+    return record;
+  }
+
+  async listPriceAlertsForAgent(
+    agentId: string,
+    status?: AgentPriceAlertStatus,
+  ): Promise<readonly AgentPriceAlertRecord[]> {
+    const matching: AgentPriceAlertRecord[] = [];
+
+    for (const alert of this.#priceAlerts.values()) {
+      if (alert.agentId !== agentId) {
+        continue;
+      }
+
+      if (status !== undefined && alert.status !== status) {
+        continue;
+      }
+
+      matching.push(alert);
+    }
+
+    return matching;
+  }
+
+  async listAllActivePriceAlerts(): Promise<readonly AgentPriceAlertRecord[]> {
+    const active: AgentPriceAlertRecord[] = [];
+
+    for (const alert of this.#priceAlerts.values()) {
+      if (alert.status !== "active") {
+        continue;
+      }
+
+      const ownerAgent = this.#agents.get(alert.agentId);
+
+      if (ownerAgent !== undefined && ownerAgent.status === "active") {
+        active.push(alert);
+      }
+    }
+
+    return active;
+  }
+
+  async markPriceAlertTriggered(input: {
+    readonly alertId: string;
+    readonly triggeredPriceUsd: number;
+    readonly triggeredAtIso: string;
+  }): Promise<boolean> {
+    const existing = this.#priceAlerts.get(input.alertId);
+
+    if (existing === undefined || existing.status !== "active") {
+      return false;
+    }
+
+    this.#priceAlerts.set(existing.id, {
+      ...existing,
+      status: "triggered",
+      triggeredPriceUsd: input.triggeredPriceUsd,
+      triggeredAt: input.triggeredAtIso,
+    });
+
+    return true;
+  }
+
+  async cancelPriceAlert(alertId: string, agentId: string): Promise<boolean> {
+    const existing = this.#priceAlerts.get(alertId);
+
+    if (existing === undefined || existing.agentId !== agentId || existing.status !== "active") {
+      return false;
+    }
+
+    this.#priceAlerts.set(existing.id, {
+      ...existing,
+      status: "cancelled",
+    });
+
+    return true;
+  }
+
+  async getPosition(agentId: string, mintAddress: string): Promise<Option<AgentPositionRecord>> {
+    const found = this.#positions.get(`${agentId}:${mintAddress}`);
+
+    return found !== undefined ? some(found) : none();
+  }
+
+  async upsertPosition(input: UpsertAgentPositionInput): Promise<AgentPositionRecord> {
+    const record: AgentPositionRecord = {
+      ...input,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.#positions.set(`${input.agentId}:${input.mintAddress}`, record);
+
+    return record;
+  }
 }
 
 export class FakeAgentWalletGateway implements AgentWalletGateway {
   readonly provisioned: ProvisionedAgentWallet[] = [];
   readonly signedRequests: Array<{ readonly address: string; readonly idempotencyKey: string }> = [];
+  readonly signedMessages: Array<{
+    readonly address: string;
+    readonly message: string;
+    readonly idempotencyKey: string;
+  }> = [];
   #counter = 1;
 
   async provisionWallet(input: {
@@ -280,6 +452,22 @@ export class FakeAgentWalletGateway implements AgentWalletGateway {
     });
 
     return ok(input.unsignedTransactionBase64);
+  }
+
+  async signMessage(input: {
+    readonly address: string;
+    readonly message: string;
+    readonly idempotencyKey: string;
+  }): Promise<Result<string, AppError>> {
+    this.signedMessages.push({
+      address: input.address,
+      message: input.message,
+      idempotencyKey: input.idempotencyKey,
+    });
+
+    const sigBytes = new Uint8Array(64).fill(17);
+
+    return ok(encodeBase58(sigBytes));
   }
 }
 

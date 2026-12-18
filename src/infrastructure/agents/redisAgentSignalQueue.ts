@@ -28,6 +28,8 @@ const agentSignalJobSchema = z.object({
     "WALLET_ACTIVITY",
     "TWITTER_POST",
     "STRATEGY_HEARTBEAT",
+    "PRICE_TRIGGER",
+    "TRADE_POSTMORTEM",
     "USER_MESSAGE",
     "MANUAL_PROMPT",
     "CORRECTION",

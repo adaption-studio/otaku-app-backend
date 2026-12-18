@@ -20,14 +20,19 @@ import { PortfolioApplicationService } from "@/application/portfolio/portfolioUs
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
+import type { AgentSignalJob } from "@/domain/agents/ports.ts";
 import type { MemoryExtractionJob, MemoryExtractionQueue } from "@/domain/ai/ports.ts";
 import { parseEnvironment } from "@/config/environment.ts";
 import { otakuCardSchema } from "@/domain/ai/schemas.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
+import { EncryptedTriggerSessionStore } from "@/infrastructure/jupiter/jupiterTriggerSessionStore.ts";
+import { HttpJupiterTriggerV2Gateway } from "@/infrastructure/jupiter/jupiterTriggerV2Client.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import { SharedSolanaPricePool } from "@/infrastructure/market/sharedSolanaPricePool.ts";
 import {
   FakeAgentWalletGateway,
   InMemoryAgentRepository,
@@ -64,7 +69,13 @@ import { createApiServer } from "@/transport/http/createApiServer.ts";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
 
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
 const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+
+const UNSAFE_MINT = encodeBase58(new Uint8Array(32).fill(81));
+
+const LOW_LIQ_MINT = encodeBase58(new Uint8Array(32).fill(82));
 
 const SAMPLE_UNSIGNED_TX_BASE64 = Buffer.concat([
   Buffer.from([1]),
@@ -144,6 +155,24 @@ function createAgentTestHarness() {
   let latestTweetId = "tweet_initial_100";
   let broadcastCounter = 1;
   let addressChangedNotifications = 0;
+  let simplePriceFetchCount = 0;
+  let triggerCraftCalls = 0;
+  let triggerVaultRegistered = false;
+  let agentSolLamports = 2_000_000_000;
+  const triggerAccessToken = "agent_trig_access_token_v1";
+  const triggerRefreshToken = "agent_trig_refresh_token_v1";
+  const triggerVaultPubkey = encodeBase58(new Uint8Array(32).fill(77));
+
+  const tokenPrices = new Map<string, number>([
+    [SOL_MINT, 200],
+    [USDC_MINT, 1],
+    [BONK_MINT, 0.00002],
+    [UNSAFE_MINT, 0.01],
+    [LOW_LIQ_MINT, 0.05],
+  ]);
+
+  const unsafeMints = new Set<string>([UNSAFE_MINT]);
+  const lowLiquidityMints = new Set<string>([LOW_LIQ_MINT]);
 
   const mockBlockhash = encodeBase58(new Uint8Array(32).fill(9));
 
@@ -152,6 +181,203 @@ function createAgentTestHarness() {
     hostname: "127.0.0.1",
     async fetch(request) {
       const url = new URL(request.url);
+
+      if (url.pathname === "/api/v3/simple/token_price/solana") {
+        simplePriceFetchCount += 1;
+
+        const requested = (url.searchParams.get("contract_addresses") ?? "")
+          .split(",")
+          .filter((entry) => entry.length > 0);
+
+        const body: Record<string, { usd: number; usd_24h_change: number; usd_market_cap: number }> =
+          {};
+
+        for (const mint of requested) {
+          const usd = tokenPrices.get(mint);
+
+          if (usd !== undefined) {
+            body[mint] = { usd, usd_24h_change: 4.5, usd_market_cap: 12_000_000 };
+          }
+        }
+
+        return Response.json(body);
+      }
+
+      if (url.pathname === "/tokens/v2/search") {
+        const queryMint = url.searchParams.get("query") ?? BONK_MINT;
+        const price = tokenPrices.get(queryMint) ?? 0.01;
+        const liquidity = lowLiquidityMints.has(queryMint) ? 5_000 : 250_000;
+
+        return Response.json([
+          {
+            id: queryMint,
+            name: queryMint === BONK_MINT ? "Bonk" : `Token ${queryMint.slice(0, 4)}`,
+            symbol: queryMint === BONK_MINT ? "BONK" : "TOK",
+            decimals: 5,
+            usdPrice: price,
+            mcap: 10_000_000,
+            liquidity,
+            isVerified: !unsafeMints.has(queryMint),
+            audit: {
+              mintAuthorityDisabled: !unsafeMints.has(queryMint),
+              freezeAuthorityDisabled: !unsafeMints.has(queryMint),
+              topHoldersPercentage: unsafeMints.has(queryMint) ? 68 : 14,
+            },
+          },
+        ]);
+      }
+
+      if (url.pathname.startsWith("/v1/tokens/") && url.pathname.endsWith("/report")) {
+        const mint = decodeURIComponent(
+          url.pathname.slice("/v1/tokens/".length, -"/report".length),
+        );
+
+        const isUnsafe = unsafeMints.has(mint);
+
+        return Response.json({
+          rugged: isUnsafe,
+          score: isUnsafe ? 9_500 : 120,
+          score_normalised: isUnsafe ? 95 : 10,
+          risks: isUnsafe
+            ? [{ name: "Mutable mint authority", level: "danger", score: 500 }]
+            : [],
+        });
+      }
+
+      if (url.pathname.startsWith("/api/v3/onchain/networks/solana/tokens/")) {
+        const cleanPath = url.pathname.slice("/api/v3/onchain/networks/solana/tokens/".length);
+        const mint = decodeURIComponent(cleanPath.replace(/\/info$/u, ""));
+        const price = tokenPrices.get(mint) ?? 0.01;
+        const liquidity = lowLiquidityMints.has(mint) ? 5_000 : 250_000;
+
+        return Response.json({
+          data: {
+            id: `solana_${mint}`,
+            attributes: {
+              address: mint,
+              name: mint === BONK_MINT ? "Bonk" : `Token ${mint.slice(0, 4)}`,
+              symbol: mint === BONK_MINT ? "BONK" : "TOK",
+              decimals: 5,
+              price_usd: String(price),
+              market_cap_usd: "10000000",
+              total_reserve_in_usd: String(liquidity),
+            },
+          },
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/trigger/v2/auth/challenge") {
+        return Response.json({
+          type: "message",
+          challenge: "Sign in to Jupiter Trigger V2: nonce=agent_trig_001",
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/trigger/v2/auth/verify") {
+        return Response.json({
+          authMode: "access_refresh",
+          accessToken: triggerAccessToken,
+          refreshToken: triggerRefreshToken,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          tokenType: "Bearer",
+        });
+      }
+
+      if (request.method === "GET" && url.pathname === "/trigger/v2/vault") {
+        if (!triggerVaultRegistered) {
+          return Response.json({ error: "Vault not registered" }, { status: 404 });
+        }
+
+        return Response.json({
+          userPubkey: mockBlockhash,
+          vaultPubkey: triggerVaultPubkey,
+          privyVaultId: "privy_agent_vault_01",
+        });
+      }
+
+      if (request.method === "GET" && url.pathname === "/trigger/v2/vault/register") {
+        triggerVaultRegistered = true;
+
+        return Response.json({
+          userPubkey: mockBlockhash,
+          vaultPubkey: triggerVaultPubkey,
+          privyVaultId: "privy_agent_vault_01",
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/trigger/v2/deposit/craft") {
+        triggerCraftCalls += 1;
+
+        return Response.json({
+          transaction: SAMPLE_UNSIGNED_TX_BASE64,
+          requestId: `req_agent_dep_${triggerCraftCalls}`,
+          receiverAddress: triggerVaultPubkey,
+          mint: SOL_MINT,
+          amount: "200000000",
+          tokenDecimals: 9,
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/trigger/v2/orders/price") {
+        return Response.json({
+          id: "order_agent_limit_001",
+          txSignature: encodeBase58(new Uint8Array(64).fill(11)),
+          depositConfirmed: true,
+        });
+      }
+
+      if (request.method === "POST" && url.pathname === "/trigger/v2/orders/dca") {
+        return Response.json({
+          id: "order_agent_dca_001",
+          txSignature: encodeBase58(new Uint8Array(64).fill(12)),
+          depositConfirmed: true,
+        });
+      }
+
+      if (request.method === "GET" && url.pathname === "/trigger/v2/orders/history") {
+        return Response.json({
+          orders: [
+            {
+              id: "order_agent_limit_001",
+              orderType: "single",
+              orderState: "active",
+              inputMint: BONK_MINT,
+              initialInputAmount: "10000000",
+              remainingInputAmount: "10000000",
+              outputMint: SOL_MINT,
+              triggerMint: BONK_MINT,
+              triggerCondition: "above",
+              triggerPriceUsd: 0.00005,
+              slippageBps: 50,
+              expiresAt: Date.now() + 86_400_000,
+              createdAt: Date.now(),
+              fillPercent: 0,
+              trailingBps: null,
+            },
+          ],
+        });
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/trigger/v2/orders/price/cancel/order_agent_limit_001"
+      ) {
+        return Response.json({
+          id: "order_agent_limit_001",
+          transaction: SAMPLE_UNSIGNED_TX_BASE64,
+          requestId: "req_cancel_agent_001",
+        });
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/trigger/v2/orders/price/confirm-cancel/order_agent_limit_001"
+      ) {
+        return Response.json({
+          id: "order_agent_limit_001",
+          txSignature: encodeBase58(new Uint8Array(64).fill(13)),
+        });
+      }
 
       if (url.pathname === "/swap/v2/order") {
         const taker = url.searchParams.get("taker");
@@ -237,7 +463,10 @@ function createAgentTestHarness() {
             jsonrpc: "2.0",
             id: "1",
             result: {
-              nativeBalance: { lamports: 2_000_000_000, price_per_sol: 200 },
+              nativeBalance: {
+                lamports: agentSolLamports,
+                price_per_sol: tokenPrices.get(SOL_MINT) ?? 200,
+              },
               items: [],
             },
           });
@@ -265,6 +494,24 @@ function createAgentTestHarness() {
 
         if (rpc.success && rpc.data.method === "getSignaturesForAddress") {
           return Response.json({ jsonrpc: "2.0", id: "1", result: [] });
+        }
+
+        if (rpc.success && rpc.data.method === "getAccountInfo") {
+          const mintBuf = Buffer.alloc(82, 0);
+
+          mintBuf[44] = 5;
+          mintBuf[45] = 1;
+
+          return Response.json({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              value: {
+                owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                data: [mintBuf.toString("base64"), "base64"],
+              },
+            },
+          });
         }
       }
 
@@ -340,6 +587,13 @@ function createAgentTestHarness() {
   const heliusClient = new HeliusDasAndWebhookClient(config.solanaRpc, config.heliusWebhook, logger);
   const marketClient = new CoinGeckoAndJupiterMarketClient(config.coingecko, config.jupiter, logger);
 
+  const pricePool = new SharedSolanaPricePool({
+    upstream: marketClient,
+    cache,
+    clock,
+    logger,
+  });
+
   const rpcTokenService = new ScopedRpcTokenService(
     { secret: config.rpcTokenSecret, ttlSeconds: 300 },
     clock,
@@ -354,7 +608,7 @@ function createAgentTestHarness() {
 
   const portfolioService = new PortfolioApplicationService({
     holdingsGateway: heliusClient,
-    priceGateway: marketClient,
+    priceGateway: pricePool,
     nftCollectionGateway: marketClient,
     historyGateway: heliusClient,
     domainResolver: new OnChainSnsDomainResolver(solanaRpcUpstream, logger),
@@ -371,7 +625,14 @@ function createAgentTestHarness() {
     config.jupiter,
     solanaRpcUpstream,
     logger,
+    baseHref,
   );
+
+  const triggerService = new TriggerOrderApplicationService({
+    gateway: new HttpJupiterTriggerV2Gateway(config.jupiter, logger),
+    sessionStore: new EncryptedTriggerSessionStore(cache, config.jwtAccessSecret),
+    clock,
+  });
 
   const marketService = new MarketDiscoveryApplicationService({
     gateway: marketClient,
@@ -541,9 +802,15 @@ function createAgentTestHarness() {
       transactionBroadcaster: rpcProxyService,
       pushQueue,
       transferBuilder,
+      transactionGateway: heliusClient,
       newsSocialGateway,
+      triggerService,
+      pricePool,
       memoryGraph,
       memoryExtractionQueue,
+      onAddressesChanged: () => {
+        addressChangedNotifications += 1;
+      },
       cache,
       clock,
       logger,
@@ -552,7 +819,9 @@ function createAgentTestHarness() {
 
   return {
     config,
+    baseHref,
     clock,
+    cache,
     server,
     agentRepository,
     walletGateway,
@@ -560,10 +829,27 @@ function createAgentTestHarness() {
     pushQueue,
     memoryGraph,
     extractionJobs,
+    pricePool,
+    portfolioService,
+    marketService,
+    tokenIntelligence,
+    swapService,
+    triggerService,
+    transactionBroadcaster: rpcProxyService,
+    transferBuilder,
+    transactionGateway: heliusClient,
+    newsSocialGateway,
     createRunner,
     setLatestTweetId: (id: string) => {
       latestTweetId = id;
     },
+    setTokenPrice: (mint: string, usd: number) => {
+      tokenPrices.set(mint, usd);
+    },
+    setAgentSolLamports: (lamports: number) => {
+      agentSolLamports = lamports;
+    },
+    getSimplePriceFetchCount: () => simplePriceFetchCount,
     getAddressChangedNotifications: () => addressChangedNotifications,
     cleanup: () => {
       void server.stop(true);
@@ -1514,6 +1800,7 @@ describe("Autonomous Agents E2E", () => {
           harness.config.jupiter,
           new HttpSolanaRpcUpstream(harness.config.solanaRpc, new StructuredJsonLogger(() => {})),
           new StructuredJsonLogger(() => {}),
+          harness.baseHref,
         ),
         swapService: new SwapApplicationService({
           jupiterGateway: new HttpJupiterSwapGateway(harness.config.jupiter),
@@ -1588,6 +1875,609 @@ describe("Autonomous Agents E2E", () => {
       }
 
       expect(optOutAgent.id).not.toBe(activeAgent.id);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("shares cached prices via SharedSolanaPricePool across user portfolios and agent price sweeps", async () => {
+    const harness = createAgentTestHarness();
+
+    try {
+      const owner = await registerWallet(harness.server.url);
+
+      const createRes = await fetch(new URL("/api/v1/agents/create", harness.server.url), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${owner.accessToken}`,
+        },
+        body: JSON.stringify({
+          agentName: "Price Pool Agent",
+          systemInstruction: "Share price cache.",
+        }),
+      });
+
+      const created = z
+        .object({ success: z.literal(true), agent: agentSummarySchema })
+        .parse(await createRes.json());
+
+      // Concurrent user & agent price pool lookups coalesce into 1 upstream fetch.
+      const [batchA, batchB] = await Promise.all([
+        harness.pricePool.fetchTokenPrices([SOL_MINT, BONK_MINT]),
+        harness.pricePool.fetchTokenPrices([SOL_MINT, BONK_MINT]),
+      ]);
+
+      expect(batchA.ok).toBe(true);
+      expect(batchB.ok).toBe(true);
+      expect(harness.getSimplePriceFetchCount()).toBe(1);
+
+      // Register a price alert for BONK and run an immediate sweep within the 60s fresh window.
+      await harness.agentRepository.createPriceAlert({
+        id: Bun.randomUUIDv7(),
+        agentId: created.agent.id,
+        ownerWalletId: owner.wallet.id,
+        mintAddress: BONK_MINT,
+        symbol: "BONK",
+        direction: "above",
+        targetPriceUsd: 0.00001,
+        note: "Breakout alert",
+      });
+
+      const runner = harness.createRunner({ value: 0 });
+      const sweep = await runner.evaluatePriceAlerts();
+
+      expect(sweep.triggeredAlerts).toBe(1);
+      expect(harness.getSimplePriceFetchCount()).toBe(1);
+
+      // Repeat sweep does not double-fire already triggered alert.
+      const repeatSweep = await runner.evaluatePriceAlerts();
+
+      expect(repeatSweep.activeAlerts).toBe(0);
+      expect(repeatSweep.triggeredAlerts).toBe(0);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("enforces swap risk guardrails and trips daily-loss circuit breaker automatically", async () => {
+    const harness = createAgentTestHarness();
+
+    try {
+      const owner = await registerWallet(harness.server.url);
+
+      const createRes = await fetch(new URL("/api/v1/agents/create", harness.server.url), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${owner.accessToken}`,
+        },
+        body: JSON.stringify({
+          agentName: "Risk Guarded Bot",
+          systemInstruction: "Trade strictly within risk limits.",
+          taskConfig: {
+            maxTradeSol: 0.5,
+            maxTradePctOfPortfolio: 50,
+            minLiquidityUsd: 25_000,
+            blockUnsafeTokens: true,
+            tokenCooldownSeconds: 300,
+            dailyLossLimitPct: 10,
+          },
+        }),
+      });
+
+      const created = z
+        .object({ success: z.literal(true), agent: agentSummarySchema })
+        .parse(await createRes.json());
+
+      const storedOpt = await harness.agentRepository.findById(created.agent.id);
+
+      if (!storedOpt.present) {
+        throw new Error("Expected agent record");
+      }
+
+      const agent = storedOpt.value;
+
+      const tools = createAutonomousAgentTools({
+        agent,
+        signal: {
+          signalId: Bun.randomUUIDv7(),
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          type: "STRATEGY_HEARTBEAT",
+          summary: "Check risk guards",
+          payload: {},
+          createdAtMs: harness.clock.nowMs(),
+        },
+        agentRepository: harness.agentRepository,
+        walletGateway: harness.walletGateway,
+        signalQueue: harness.signalQueue,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        swapService: harness.swapService,
+        transactionBroadcaster: harness.transactionBroadcaster,
+        pushQueue: harness.pushQueue,
+        transferBuilder: harness.transferBuilder,
+        pricePool: harness.pricePool,
+        cache: harness.cache,
+        clock: harness.clock,
+        logger: new StructuredJsonLogger(() => {}),
+      });
+
+      const swapTool = tools["executeAgentSwap"];
+
+      if (swapTool === undefined || swapTool.execute === undefined) {
+        throw new Error("Expected executeAgentSwap tool");
+      }
+
+      // 1) Blocks oversized trade (> maxTradeSol).
+      const oversized = z
+        .object({ ok: z.boolean(), error: z.string().optional() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: BONK_MINT,
+              amountDecimal: "0.9",
+              slippageBps: 100,
+            },
+            { toolCallId: "rg_1", messages: [], context: {} },
+          ),
+        );
+
+      expect(oversized.ok).toBe(false);
+      expect(oversized.error).toContain("maxTradeSol");
+
+      // 2) Blocks unsafe token (RugCheck failure).
+      const unsafeSwap = z
+        .object({ ok: z.boolean(), error: z.string().optional() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: UNSAFE_MINT,
+              amountDecimal: "0.2",
+              slippageBps: 100,
+            },
+            { toolCallId: "rg_2", messages: [], context: {} },
+          ),
+        );
+
+      expect(unsafeSwap.ok).toBe(false);
+      expect(unsafeSwap.error).toContain("rug safety audit");
+
+      // 3) Blocks low-liquidity token.
+      const lowLiqSwap = z
+        .object({ ok: z.boolean(), error: z.string().optional() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: LOW_LIQ_MINT,
+              amountDecimal: "0.2",
+              slippageBps: 100,
+            },
+            { toolCallId: "rg_3", messages: [], context: {} },
+          ),
+        );
+
+      expect(lowLiqSwap.ok).toBe(false);
+      expect(lowLiqSwap.error).toContain("liquidity");
+
+      // 4) Valid swap succeeds, then cooldown blocks immediate re-entry.
+      const validSwap = z
+        .object({ ok: z.boolean() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: BONK_MINT,
+              amountDecimal: "0.2",
+              slippageBps: 100,
+            },
+            { toolCallId: "rg_4", messages: [], context: {} },
+          ),
+        );
+
+      expect(validSwap.ok).toBe(true);
+
+      const cooldownSwap = z
+        .object({ ok: z.boolean(), error: z.string().optional() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: BONK_MINT,
+              amountDecimal: "0.2",
+              slippageBps: 100,
+            },
+            { toolCallId: "rg_5", messages: [], context: {} },
+          ),
+        );
+
+      expect(cooldownSwap.ok).toBe(false);
+      expect(cooldownSwap.error).toContain("cooldown");
+
+      // 5) Circuit breaker: establish baseline equity (2 SOL = $400), then simulate 25% loss.
+      const runner = harness.createRunner({ value: 0 });
+
+      const baselineSignal: AgentSignalJob = {
+        signalId: Bun.randomUUIDv7(),
+        agentId: agent.id,
+        ownerWalletId: agent.ownerWalletId,
+        type: "STRATEGY_HEARTBEAT",
+        summary: "Establish baseline",
+        payload: {},
+        createdAtMs: harness.clock.nowMs(),
+      };
+
+      await runner.processSignal(baselineSignal);
+
+      harness.clock.advanceByMs(65_000);
+      harness.setAgentSolLamports(1_400_000_000);
+
+      const breakerOutcome = await runner.processSignal({
+        ...baselineSignal,
+        signalId: Bun.randomUUIDv7(),
+      });
+
+      expect(breakerOutcome.processed).toBe(false);
+      expect(breakerOutcome.reason).toBe("circuit_breaker_tripped");
+
+      const pausedAgent = await harness.agentRepository.findById(agent.id);
+
+      expect(pausedAgent.present && pausedAgent.value.status).toBe("stopped");
+      expect(
+        harness.pushQueue.jobs.some((msg) => msg.eventType === "AGENT_CIRCUIT_BREAKER"),
+      ).toBe(true);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("creates Trigger V2 limit order via CDP signMessage, self-manages watchlist/heartbeat, and learns from profitable trade post-mortem", async () => {
+    const harness = createAgentTestHarness();
+
+    try {
+      const owner = await registerWallet(harness.server.url);
+
+      const createRes = await fetch(new URL("/api/v1/agents/create", harness.server.url), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${owner.accessToken}`,
+        },
+        body: JSON.stringify({
+          agentName: "Self-Learning Trader",
+          systemInstruction: "Automate TP/SL and inspect winning exits.",
+          taskConfig: {
+            tokenCooldownSeconds: 0,
+            maxTradePctOfPortfolio: 100,
+          },
+        }),
+      });
+
+      const created = z
+        .object({ success: z.literal(true), agent: agentSummarySchema })
+        .parse(await createRes.json());
+
+      const storedOpt = await harness.agentRepository.findById(created.agent.id);
+
+      if (!storedOpt.present) {
+        throw new Error("Expected agent record");
+      }
+
+      const agent = storedOpt.value;
+      const beforeAddrChanges = harness.getAddressChangedNotifications();
+
+      const tools = createAutonomousAgentTools({
+        agent,
+        signal: {
+          signalId: Bun.randomUUIDv7(),
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          type: "STRATEGY_HEARTBEAT",
+          summary: "Execute and manage strategy",
+          payload: {},
+          createdAtMs: harness.clock.nowMs(),
+        },
+        agentRepository: harness.agentRepository,
+        walletGateway: harness.walletGateway,
+        signalQueue: harness.signalQueue,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        swapService: harness.swapService,
+        transactionBroadcaster: harness.transactionBroadcaster,
+        pushQueue: harness.pushQueue,
+        transferBuilder: harness.transferBuilder,
+        transactionGateway: harness.transactionGateway,
+        newsSocialGateway: harness.newsSocialGateway,
+        triggerService: harness.triggerService,
+        pricePool: harness.pricePool,
+        memoryGraph: harness.memoryGraph,
+        cache: harness.cache,
+        onAddressesChanged: () => {
+          // Verify wiring directly via a spy-able harness action below.
+        },
+        clock: harness.clock,
+        logger: new StructuredJsonLogger(() => {}),
+      });
+
+      // 1) Jupiter Trigger V2 autonomous limit order (uses CDP signMessage + signTransaction).
+      const limitTool = tools["createAgentLimitOrder"];
+
+      if (limitTool === undefined || limitTool.execute === undefined) {
+        throw new Error("Expected createAgentLimitOrder");
+      }
+
+      const orderRes = z
+        .object({ ok: z.boolean(), orderId: z.string() })
+        .parse(
+          await limitTool.execute(
+            {
+              orderKind: "single",
+              inputMint: SOL_MINT,
+              outputMint: BONK_MINT,
+              triggerMint: BONK_MINT,
+              amountDecimal: "0.2",
+              triggerCondition: "below",
+              triggerPriceUsd: 0.000015,
+              tpPriceUsd: null,
+              slPriceUsd: null,
+              slippageBps: 50,
+              expiresInDays: 7,
+            },
+            { toolCallId: "trig_1", messages: [], context: {} },
+          ),
+        );
+
+      expect(orderRes.ok).toBe(true);
+      expect(orderRes.orderId).toBe("order_agent_limit_001");
+
+      // 2) Watchlist & dynamic heartbeat self-management.
+      const extraWhale = encodeBase58(new Uint8Array(32).fill(55));
+      let watchlistHookCalls = 0;
+
+      const runnerTools = createAutonomousAgentTools({
+        agent,
+        signal: {
+          signalId: Bun.randomUUIDv7(),
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          type: "STRATEGY_HEARTBEAT",
+          summary: "Update config",
+          payload: {},
+          createdAtMs: harness.clock.nowMs(),
+        },
+        agentRepository: harness.agentRepository,
+        walletGateway: harness.walletGateway,
+        signalQueue: harness.signalQueue,
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        swapService: harness.swapService,
+        transactionBroadcaster: harness.transactionBroadcaster,
+        pushQueue: harness.pushQueue,
+        transferBuilder: harness.transferBuilder,
+        triggerService: harness.triggerService,
+        pricePool: harness.pricePool,
+        memoryGraph: harness.memoryGraph,
+        cache: harness.cache,
+        onAddressesChanged: () => {
+          watchlistHookCalls += 1;
+        },
+        clock: harness.clock,
+        logger: new StructuredJsonLogger(() => {}),
+      });
+
+      const watchTool = runnerTools["manageAgentWatchlist"];
+      const hbTool = runnerTools["updateAgentHeartbeat"];
+
+      if (watchTool?.execute === undefined || hbTool?.execute === undefined) {
+        throw new Error("Expected watchlist/heartbeat tools");
+      }
+
+      const walletWatchRes = z
+        .object({ ok: z.boolean(), watchWallets: z.array(z.string()), watchTwitter: z.array(z.string()) })
+        .parse(
+          await watchTool.execute(
+            { action: "add_wallet", value: extraWhale },
+            { toolCallId: "wl_1", messages: [], context: {} },
+          ),
+        );
+
+      expect(walletWatchRes.ok).toBe(true);
+
+      const watchRes = z
+        .object({ ok: z.boolean(), watchWallets: z.array(z.string()), watchTwitter: z.array(z.string()) })
+        .parse(
+          await watchTool.execute(
+            { action: "add_twitter", value: "@JupiterExchange" },
+            { toolCallId: "wl_2", messages: [], context: {} },
+          ),
+        );
+
+      expect(watchRes.ok).toBe(true);
+      expect(watchRes.watchWallets).toContain(extraWhale);
+      expect(watchRes.watchTwitter).toContain("JupiterExchange");
+      expect(watchlistHookCalls).toBe(2);
+
+      const hbRes = z
+        .object({ ok: z.boolean(), heartbeatMinutes: z.number() })
+        .parse(
+          await hbTool.execute(
+            { heartbeatMinutes: 5 },
+            { toolCallId: "hb_1", messages: [], context: {} },
+          ),
+        );
+
+      expect(hbRes.ok).toBe(true);
+      expect(hbRes.heartbeatMinutes).toBe(5);
+      expect(beforeAddrChanges).toBeGreaterThanOrEqual(0);
+
+      // 3) Buy BONK -> price rallies -> sell BONK -> cost-basis PnL > 0 enqueues TRADE_POSTMORTEM.
+      const swapTool = tools["executeAgentSwap"];
+
+      if (swapTool === undefined || swapTool.execute === undefined) {
+        throw new Error("Expected executeAgentSwap");
+      }
+
+      const buyRes = z
+        .object({ ok: z.boolean() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: SOL_MINT,
+              outputMint: BONK_MINT,
+              amountDecimal: "0.5",
+              slippageBps: 100,
+            },
+            { toolCallId: "pm_buy", messages: [], context: {} },
+          ),
+        );
+
+      expect(buyRes.ok).toBe(true);
+
+      // Price rises 2x ($0.00002 -> $0.00004) after cache advance.
+      harness.clock.advanceByMs(65_000);
+      harness.setTokenPrice(BONK_MINT, 0.00004);
+
+      const sellRes = z
+        .object({ ok: z.boolean(), realizedPnlUsd: z.number().optional() })
+        .parse(
+          await swapTool.execute(
+            {
+              inputMint: BONK_MINT,
+              outputMint: SOL_MINT,
+              amountDecimal: "1000000",
+              slippageBps: 100,
+            },
+            { toolCallId: "pm_sell", messages: [], context: {} },
+          ),
+        );
+
+      expect(sellRes.ok).toBe(true);
+      expect(sellRes.realizedPnlUsd).toBeGreaterThan(0);
+
+      const postmortemJob = harness.signalQueue.enqueued.find(
+        (job) => job.type === "TRADE_POSTMORTEM" && job.agentId === agent.id,
+      );
+
+      expect(postmortemJob).toBeDefined();
+
+      // 4) Run coroutine runner on TRADE_POSTMORTEM: inspects safety/history + saves winning lesson to Relate.
+      let postmortemCalls = 0;
+
+      const postmortemModel = new MockLanguageModelV3({
+        doGenerate: async () => {
+          postmortemCalls += 1;
+
+          if (postmortemCalls === 1) {
+            return {
+              content: [
+                {
+                  type: "tool-call",
+                  toolCallId: "pm_safety",
+                  toolName: "checkTokenSafety",
+                  input: JSON.stringify({ mintAddress: BONK_MINT }),
+                },
+                {
+                  type: "tool-call",
+                  toolCallId: "pm_save",
+                  toolName: "agentLongTermMemory",
+                  input: JSON.stringify({
+                    action: "save",
+                    topicKey: "win/bonk_whale_catalyst",
+                    note: "BONK 2x gain coincided with clean RugCheck score and whale inflow.",
+                  }),
+                },
+              ],
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: {
+                inputTokens: { total: 30, noCache: 30, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 20, text: 0, reasoning: 0 },
+              },
+              warnings: [],
+            };
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  content: "Post-mortem completed: profitable BONK exit driven by clean token safety and whale inflow.",
+                  card: {
+                    type: "agent_research",
+                    title: "Profitable Trade Post-Mortem: BONK",
+                    topic: "Winning Exit Attribution",
+                    sentiment: "bullish",
+                    confidence: "high",
+                    summary: "Realized +$20 profit selling BONK after 2x rally.",
+                    keyFindings: ["Zero rug risk flags", "Saved driver lesson to Relate"],
+                    risks: ["High meme volatility"],
+                    referencedMints: [BONK_MINT],
+                    sources: [{ label: "Solana On-Chain History", url: "https://solscan.io" }],
+                  },
+                }),
+              },
+            ],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: {
+              inputTokens: { total: 25, noCache: 25, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 15, text: 15, reasoning: 0 },
+            },
+            warnings: [],
+          };
+        },
+      });
+
+      const postmortemRunner = new AgentCoroutineRunnerService({
+        agentRepository: harness.agentRepository,
+        walletGateway: harness.walletGateway,
+        signalQueue: harness.signalQueue,
+        modelProvider: {
+          resolveModel: async () => ok(postmortemModel),
+        },
+        portfolioService: harness.portfolioService,
+        marketService: harness.marketService,
+        tokenIntelligence: harness.tokenIntelligence,
+        swapService: harness.swapService,
+        transactionBroadcaster: harness.transactionBroadcaster,
+        pushQueue: harness.pushQueue,
+        transactionGateway: harness.transactionGateway,
+        newsSocialGateway: harness.newsSocialGateway,
+        triggerService: harness.triggerService,
+        pricePool: harness.pricePool,
+        memoryGraph: harness.memoryGraph,
+        cache: harness.cache,
+        clock: harness.clock,
+        logger: new StructuredJsonLogger(() => {}),
+      });
+
+      if (postmortemJob === undefined) {
+        throw new Error("Expected TRADE_POSTMORTEM job");
+      }
+
+      const pmOutcome = await postmortemRunner.processSignal(postmortemJob);
+
+      expect(pmOutcome.processed).toBe(true);
+      expect(pmOutcome.cardType).toBe("agent_research");
+
+      const recalledWin = await harness.memoryGraph.recall({
+        walletId: `agent:${agent.id}`,
+        queryVector: null,
+        queryText: "bonk",
+        limit: 10,
+      });
+
+      expect(recalledWin.ok).toBe(true);
+
+      if (recalledWin.ok) {
+        expect(recalledWin.value.some((f) => f.slot.endsWith("kv/win/bonk_whale_catalyst"))).toBe(true);
+      }
     } finally {
       harness.cleanup();
     }

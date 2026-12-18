@@ -1,6 +1,11 @@
 import { tool } from "ai";
 import { z } from "zod";
 
+import {
+  evaluateSwapRiskGuard,
+  recordTokenCooldown,
+} from "@/application/agents/agentRiskGuard.ts";
+import { createAgentTriggerTools } from "@/application/agents/agentTriggerTools.ts";
 import { createSharedResearchTools } from "@/application/ai/createOtakuAiTools.ts";
 import {
   containsPotentialSecret,
@@ -11,10 +16,12 @@ import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type {
   AgentRepository,
   AgentSignalJob,
+  AgentSignalQueue,
   AgentWalletGateway,
   AutonomousAgent,
 } from "@/domain/agents/ports.ts";
@@ -31,9 +38,9 @@ import type {
   AgentWalletInfoCardContract,
   TxExecutedCardContract,
 } from "@/domain/ai/schemas.ts";
-import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
+import type { TokenPriceGateway, TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
 import type { PushNotificationQueue } from "@/domain/push/ports.ts";
-import type { Clock } from "@/domain/shared/ports.ts";
+import type { Clock, KeyValueCache } from "@/domain/shared/ports.ts";
 import type { SignedTransactionBroadcaster } from "@/domain/swap/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import {
@@ -50,6 +57,12 @@ const USDC_MINT_ADDRESS = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const MAX_AGENT_SLIPPAGE_BPS = 500;
 
 const MIN_AGENT_SLIPPAGE_BPS = 10;
+
+const MAX_ACTIVE_PRICE_ALERTS = 15;
+
+const MAX_WATCHLIST_SIZE = 10;
+
+const TWITTER_HANDLE_PATTERN = /^[A-Za-z0-9_]{1,30}$/u;
 
 class NullAiMemoryRepository implements AiMemoryRepository {
   async getAll(_walletId: string): Promise<JsonObject> {
@@ -70,6 +83,7 @@ export interface AutonomousAgentToolDependencies {
   readonly signal: AgentSignalJob;
   readonly agentRepository: AgentRepository;
   readonly walletGateway: AgentWalletGateway;
+  readonly signalQueue?: AgentSignalQueue | undefined;
   readonly portfolioService: PortfolioApplicationService;
   readonly marketService: MarketDiscoveryApplicationService;
   readonly tokenIntelligence: TokenIntelligenceGateway;
@@ -82,9 +96,15 @@ export interface AutonomousAgentToolDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
+  readonly triggerService?: TriggerOrderApplicationService | undefined;
+  readonly pricePool?: TokenPriceGateway | undefined;
   readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
   readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
-  readonly onToolCardProduced?: ((card: TxExecutedCardContract | AgentWalletInfoCardContract | AgentAlertCardContract) => void) | undefined;
+  readonly cache?: KeyValueCache | undefined;
+  readonly onAddressesChanged?: (() => void) | undefined;
+  readonly onToolCardProduced?:
+    | ((card: TxExecutedCardContract | AgentWalletInfoCardContract | AgentAlertCardContract) => void)
+    | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
 }
@@ -174,6 +194,40 @@ const notifyOwnerInputSchema = z.object({
     .describe("Related Solana transaction signature if applicable, or null."),
 });
 
+const setPriceAlertInputSchema = z.object({
+  mintAddress: z.string().trim().min(32).max(48).describe("Solana token mint address to monitor."),
+  symbol: z.string().trim().min(1).max(20).describe("Ticker symbol, e.g. 'SOL' or 'BONK'."),
+  direction: z.enum(["above", "below"]).describe("Wake the agent when live price goes 'above' or 'below' targetPriceUsd."),
+  targetPriceUsd: z.number().positive().describe("Target USD trigger price."),
+  note: z.string().trim().max(240).describe("Context explaining what action to consider when triggered."),
+});
+
+const listPriceAlertsInputSchema = z.object({});
+
+const cancelPriceAlertInputSchema = z.object({
+  alertId: z.string().trim().uuid().describe("Price alert UUID to cancel."),
+});
+
+const manageAgentWatchlistInputSchema = z.object({
+  action: z
+    .enum(["add_wallet", "remove_wallet", "add_twitter", "remove_twitter"])
+    .describe("Watchlist mutation to perform."),
+  value: z.string().trim().min(1).max(64).describe("Solana address or X handle to add/remove."),
+});
+
+const updateAgentHeartbeatInputSchema = z.object({
+  heartbeatMinutes: z
+    .number()
+    .int()
+    .min(5)
+    .max(1_440)
+    .describe("New check interval in minutes (5-1440). Use faster intervals during volatile positions."),
+});
+
+function isQuoteAssetMint(mint: string): boolean {
+  return mint === SOL_MINT_ADDRESS || mint === USDC_MINT_ADDRESS;
+}
+
 function mapTriggerSource(
   signalType: AgentSignalJob["type"],
 ): AgentAlertCardContract["triggerSource"] {
@@ -183,6 +237,8 @@ function mapTriggerSource(
     case "TWITTER_POST":
       return "twitter_post";
     case "STRATEGY_HEARTBEAT":
+    case "PRICE_TRIGGER":
+    case "TRADE_POSTMORTEM":
       return "market_move";
     case "AGENT_BOOT":
     case "RESUME":
@@ -243,6 +299,7 @@ function buildExecutedTxCard(input: {
   readonly inputAmount: string | null;
   readonly outputSymbol: string | null;
   readonly outputAmount: string | null;
+  readonly valueUsd: number | null;
   readonly slippageBps: number | null;
   readonly protocol: string;
   readonly executedAt: string;
@@ -257,7 +314,7 @@ function buildExecutedTxCard(input: {
     inputAmount: input.inputAmount,
     outputSymbol: input.outputSymbol,
     outputAmount: input.outputAmount,
-    valueUsd: null,
+    valueUsd: input.valueUsd,
     slippageBps: input.slippageBps,
     protocol: input.protocol,
     solscanUrl: `https://solscan.io/tx/${input.txSignature}`,
@@ -265,12 +322,135 @@ function buildExecutedTxCard(input: {
   };
 }
 
+async function resolveUnitPriceUsd(
+  mint: string,
+  pricePool: TokenPriceGateway | undefined,
+  tokenIntelligence: TokenIntelligenceGateway,
+): Promise<number | undefined> {
+  if (pricePool !== undefined) {
+    const pooled = await pricePool.fetchTokenPrices([mint]);
+
+    if (pooled.ok) {
+      const price = pooled.value.get(mint)?.priceUsd;
+
+      if (price !== undefined && price > 0) {
+        return price;
+      }
+    }
+  }
+
+  const details = await tokenIntelligence.fetchTokenDetails(mint);
+
+  if (details.ok && details.value.price !== null && details.value.price > 0) {
+    return details.value.price;
+  }
+
+  return undefined;
+}
+
+async function trackPositionAndPostMortem(input: {
+  readonly deps: AutonomousAgentToolDependencies;
+  readonly cleanInput: string;
+  readonly cleanOutput: string;
+  readonly amountDecimal: string;
+  readonly txSignature: string;
+  readonly executedAt: string;
+}): Promise<{ readonly tradeUsd: number | null; readonly realizedPnlUsd: number | null }> {
+  const { deps, cleanInput, cleanOutput, amountDecimal, txSignature } = input;
+  const amountNum = Number(amountDecimal);
+
+  if (!Number.isFinite(amountNum) || amountNum <= 0) {
+    return { tradeUsd: null, realizedPnlUsd: null };
+  }
+
+  const [inputPriceUsd, outputPriceUsd] = await Promise.all([
+    resolveUnitPriceUsd(cleanInput, deps.pricePool, deps.tokenIntelligence),
+    resolveUnitPriceUsd(cleanOutput, deps.pricePool, deps.tokenIntelligence),
+  ]);
+
+  const tradeUsd = inputPriceUsd !== undefined ? Number((amountNum * inputPriceUsd).toFixed(4)) : null;
+
+  // Buy non-quote token: accumulate cost basis into agent_positions.
+  if (isQuoteAssetMint(cleanInput) && !isQuoteAssetMint(cleanOutput) && tradeUsd !== null && outputPriceUsd !== undefined && outputPriceUsd > 0) {
+    const acquiredQty = tradeUsd / outputPriceUsd;
+    const existingOpt = await deps.agentRepository.getPosition(deps.agent.id, cleanOutput);
+
+    const prev = existingOpt.present
+      ? existingOpt.value
+      : { quantityUi: 0, totalCostUsd: 0, realizedPnlUsd: 0 };
+
+    const nextQty = prev.quantityUi + acquiredQty;
+    const nextCost = prev.totalCostUsd + tradeUsd;
+
+    await deps.agentRepository.upsertPosition({
+      agentId: deps.agent.id,
+      mintAddress: cleanOutput,
+      symbol: cleanOutput.slice(0, 8),
+      quantityUi: nextQty,
+      avgEntryPriceUsd: nextQty > 0 ? nextCost / nextQty : 0,
+      totalCostUsd: nextCost,
+      realizedPnlUsd: prev.realizedPnlUsd,
+    });
+
+    return { tradeUsd, realizedPnlUsd: null };
+  }
+
+  // Sell tracked token back to SOL/USDC: realize PnL and trigger post-mortem if profitable.
+  if (!isQuoteAssetMint(cleanInput) && isQuoteAssetMint(cleanOutput)) {
+    const existingOpt = await deps.agentRepository.getPosition(deps.agent.id, cleanInput);
+
+    if (!existingOpt.present || existingOpt.value.quantityUi <= 0 || inputPriceUsd === undefined) {
+      return { tradeUsd, realizedPnlUsd: null };
+    }
+
+    const pos = existingOpt.value;
+    const soldFraction = Math.min(1, amountNum / pos.quantityUi);
+    const allocatedCost = pos.totalCostUsd * soldFraction;
+    const proceedsUsd = amountNum * inputPriceUsd;
+    const realizedDelta = Number((proceedsUsd - allocatedCost).toFixed(4));
+    const returnPct = allocatedCost > 0 ? Number(((realizedDelta / allocatedCost) * 100).toFixed(2)) : 0;
+    const nextQty = Math.max(0, pos.quantityUi - amountNum);
+    const nextCost = Math.max(0, pos.totalCostUsd - allocatedCost);
+
+    await deps.agentRepository.upsertPosition({
+      agentId: deps.agent.id,
+      mintAddress: cleanInput,
+      symbol: pos.symbol || cleanInput.slice(0, 8),
+      quantityUi: nextQty,
+      avgEntryPriceUsd: nextQty > 0 ? nextCost / nextQty : 0,
+      totalCostUsd: nextCost,
+      realizedPnlUsd: Number((pos.realizedPnlUsd + realizedDelta).toFixed(4)),
+    });
+
+    if (realizedDelta > 0 && deps.signalQueue !== undefined) {
+      await deps.signalQueue.enqueue({
+        signalId: Bun.randomUUIDv7(),
+        agentId: deps.agent.id,
+        ownerWalletId: deps.agent.ownerWalletId,
+        type: "TRADE_POSTMORTEM",
+        summary: `Profitable trade closed on ${cleanInput} (+$${realizedDelta.toFixed(2)} USD, +${returnPct.toFixed(1)}%). Investigate news, KOL chatter, dev holdings, and on-chain wallet/token history to save why it succeeded.`,
+        payload: {
+          mintAddress: cleanInput,
+          txSignature,
+          entryPriceUsd: pos.avgEntryPriceUsd,
+          exitPriceUsd: inputPriceUsd,
+          realizedPnlUsd: realizedDelta,
+          returnPct,
+        },
+        createdAtMs: deps.clock.nowMs(),
+      });
+    }
+
+    return { tradeUsd: proceedsUsd, realizedPnlUsd: realizedDelta };
+  }
+
+  return { tradeUsd, realizedPnlUsd: null };
+}
+
 export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies) {
   const { agent, signal } = deps;
-  const allowedWalletSet = new Set<string>([agent.cdpWalletAddress, ...agent.watchWallets]);
-
-  // Share the exact same research/market/intelligence tools used by interactive Chat & Voice.
   const agentNamespace = `agent:${agent.id}`;
+  const allowedWalletSet = new Set<string>([agent.cdpWalletAddress, ...agent.watchWallets]);
 
   const sharedTools = createSharedResearchTools({
     walletId: agentNamespace,
@@ -290,8 +470,23 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
     logger: deps.logger,
   });
 
+  const triggerTools = createAgentTriggerTools({
+    agent,
+    agentRepository: deps.agentRepository,
+    walletGateway: deps.walletGateway,
+    portfolioService: deps.portfolioService,
+    tokenIntelligence: deps.tokenIntelligence,
+    triggerService: deps.triggerService,
+    transferBuilder: deps.transferBuilder,
+    pricePool: deps.pricePool,
+    cache: deps.cache,
+    onToolCardProduced: deps.onToolCardProduced,
+    clock: deps.clock,
+  });
+
   return {
     ...sharedTools,
+    ...triggerTools,
 
     getAgentWalletInfo: tool({
       description:
@@ -300,7 +495,7 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
       inputSchema: getAgentWalletInfoInputSchema,
       execute: async () => {
         const portfolio = await deps.portfolioService.getUnifiedPortfolio({
-          walletId: `agent:${agent.id}`,
+          walletId: agentNamespace,
           publicKey: agent.cdpWalletAddress,
           bypassCache: true,
         });
@@ -397,7 +592,7 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
 
     agentLongTermMemory: tool({
       description:
-        "Save, recall, or forget long-term lessons, whale behavior notes, and strategy outcomes in Relate by Neo4j isolated exclusively to this agent.",
+        "Save, recall, or forget long-term lessons, whale behavior notes, and winning trade insights in Relate by Neo4j isolated exclusively to this agent.",
       strict: true,
       inputSchema: agentLongTermMemoryInputSchema,
       execute: async ({ action, topicKey, note }) => {
@@ -499,9 +694,162 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
       },
     }),
 
+    setPriceAlert: tool({
+      description:
+        "Register a real-time price alert monitored by the shared price ring so the worker wakes this agent as soon as targetPriceUsd is crossed.",
+      strict: true,
+      inputSchema: setPriceAlertInputSchema,
+      execute: async ({ mintAddress, symbol, direction, targetPriceUsd, note }) => {
+        const cleanMint = mintAddress.trim();
+
+        if (!decodeSolanaPublicKey(cleanMint).ok) {
+          return { ok: false, error: "Invalid Solana token mint address." };
+        }
+
+        const existing = await deps.agentRepository.listPriceAlertsForAgent(agent.id, "active");
+
+        if (existing.length >= MAX_ACTIVE_PRICE_ALERTS) {
+          return {
+            ok: false,
+            error: `Maximum of ${String(MAX_ACTIVE_PRICE_ALERTS)} active price alerts reached.`,
+          };
+        }
+
+        const created = await deps.agentRepository.createPriceAlert({
+          id: Bun.randomUUIDv7(),
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          mintAddress: cleanMint,
+          symbol: symbol.trim().toUpperCase(),
+          direction,
+          targetPriceUsd,
+          note: note.trim(),
+        });
+
+        return { ok: true, alert: created };
+      },
+    }),
+
+    listPriceAlerts: tool({
+      description: "List this agent's active price trigger alerts.",
+      strict: true,
+      inputSchema: listPriceAlertsInputSchema,
+      execute: async () => {
+        const alerts = await deps.agentRepository.listPriceAlertsForAgent(agent.id, "active");
+
+        return { ok: true, alerts };
+      },
+    }),
+
+    cancelPriceAlert: tool({
+      description: "Cancel one of this agent's active price trigger alerts.",
+      strict: true,
+      inputSchema: cancelPriceAlertInputSchema,
+      execute: async ({ alertId }) => {
+        const cancelled = await deps.agentRepository.cancelPriceAlert(alertId, agent.id);
+
+        return { ok: cancelled, alertId };
+      },
+    }),
+
+    manageAgentWatchlist: tool({
+      description:
+        "Dynamically add or remove a watched Solana wallet or X handle on this agent (max 10 wallets, 10 handles).",
+      strict: true,
+      inputSchema: manageAgentWatchlistInputSchema,
+      execute: async ({ action, value }) => {
+        const trimmed = value.trim();
+        const latestOpt = await deps.agentRepository.findById(agent.id);
+        const currentAgent = latestOpt.present ? latestOpt.value : agent;
+        let nextWallets = [...currentAgent.watchWallets];
+        let nextTwitter = [...currentAgent.watchTwitter];
+
+        if (action === "add_wallet") {
+          if (!decodeSolanaPublicKey(trimmed).ok) {
+            return { ok: false, error: "Invalid Solana wallet address." };
+          }
+
+          if (!nextWallets.includes(trimmed)) {
+            if (nextWallets.length >= MAX_WATCHLIST_SIZE) {
+              return { ok: false, error: "Maximum 10 watched wallets reached." };
+            }
+
+            nextWallets.push(trimmed);
+          }
+        } else if (action === "remove_wallet") {
+          nextWallets = nextWallets.filter((w) => w !== trimmed);
+        } else if (action === "add_twitter") {
+          const handle = trimmed.replace(/^@+/u, "");
+
+          if (!TWITTER_HANDLE_PATTERN.test(handle)) {
+            return { ok: false, error: "Invalid X handle format." };
+          }
+
+          if (!nextTwitter.some((h) => h.toLowerCase() === handle.toLowerCase())) {
+            if (nextTwitter.length >= MAX_WATCHLIST_SIZE) {
+              return { ok: false, error: "Maximum 10 watched X handles reached." };
+            }
+
+            nextTwitter.push(handle);
+          }
+        } else {
+          const handle = trimmed.replace(/^@+/u, "").toLowerCase();
+
+          nextTwitter = nextTwitter.filter((h) => h.toLowerCase() !== handle);
+        }
+
+        const updated = await deps.agentRepository.updateWatchlists({
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          watchWallets: nextWallets,
+          watchTwitter: nextTwitter,
+        });
+
+        if (!updated.present) {
+          return { ok: false, error: "Failed to persist updated watchlist." };
+        }
+
+        deps.onAddressesChanged?.();
+
+        return {
+          ok: true,
+          watchWallets: updated.value.watchWallets,
+          watchTwitter: updated.value.watchTwitter,
+        };
+      },
+    }),
+
+    updateAgentHeartbeat: tool({
+      description:
+        "Adjust this agent's scheduled heartbeat interval in minutes (5-1440) to monitor active positions faster or slow down when idle.",
+      strict: true,
+      inputSchema: updateAgentHeartbeatInputSchema,
+      execute: async ({ heartbeatMinutes }) => {
+        const latestOpt = await deps.agentRepository.findById(agent.id);
+        const currentAgent = latestOpt.present ? latestOpt.value : agent;
+
+        const nextTaskConfig: JsonObject = {
+          ...currentAgent.taskConfig,
+          heartbeatMinutes,
+        };
+
+        const updated = await deps.agentRepository.updateTaskConfig({
+          agentId: agent.id,
+          ownerWalletId: agent.ownerWalletId,
+          taskConfig: nextTaskConfig,
+        });
+
+        if (!updated.present) {
+          return { ok: false, error: "Failed to update heartbeat cadence." };
+        }
+
+        return { ok: true, heartbeatMinutes };
+      },
+    }),
+
     executeAgentSwap: tool({
       description:
-        "Execute an autonomous Solana token swap from this agent's Coinbase CDP wallet via Jupiter Swap v2 and broadcast it on-chain. Returns a tx_executed card.",
+        "Execute an autonomous Solana token swap from this agent's Coinbase CDP wallet via Jupiter Swap v2 after deterministic risk checks. Tracks PnL and triggers post-mortem learning on profitable exits.",
       strict: true,
       inputSchema: executeAgentSwapInputSchema,
       execute: async ({ inputMint, outputMint, amountDecimal, slippageBps }) => {
@@ -514,6 +862,21 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
 
         if (cleanInput === cleanOutput) {
           return { ok: false, error: "Input and output mints must differ." };
+        }
+
+        const riskCheck = await evaluateSwapRiskGuard({
+          agent,
+          inputMint: cleanInput,
+          outputMint: cleanOutput,
+          amountDecimal,
+          tokenIntelligence: deps.tokenIntelligence,
+          portfolioService: deps.portfolioService,
+          pricePool: deps.pricePool,
+          cache: deps.cache,
+        });
+
+        if (!riskCheck.allowed) {
+          return { ok: false, error: riskCheck.reason ?? "Blocked by agent risk policy." };
         }
 
         const baseUnitsResult = await resolveAmountBaseUnits(
@@ -563,6 +926,21 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
         const txSignature = broadcast.value;
         const executedAt = deps.clock.nowDate().toISOString();
 
+        await recordTokenCooldown({
+          cache: deps.cache,
+          agent,
+          mintAddress: cleanOutput,
+        });
+
+        const pnlSummary = await trackPositionAndPostMortem({
+          deps,
+          cleanInput,
+          cleanOutput,
+          amountDecimal,
+          txSignature,
+          executedAt,
+        });
+
         const card = buildExecutedTxCard({
           actionKind: "swap",
           title: `Agent Swapped ${amountDecimal} ${cleanInput === SOL_MINT_ADDRESS ? "SOL" : cleanInput.slice(0, 6)}`,
@@ -571,6 +949,7 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
           inputAmount: amountDecimal,
           outputSymbol: cleanOutput === SOL_MINT_ADDRESS ? "SOL" : cleanOutput.slice(0, 6),
           outputAmount: null,
+          valueUsd: pnlSummary.tradeUsd,
           slippageBps: boundedSlippage,
           protocol: "Jupiter Swap v2",
           executedAt,
@@ -592,11 +971,12 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
             amountBaseUnits: baseUnitsResult.value,
             slippageBps: boundedSlippage,
             jupiterRequestId: built.value.jupiterRequestId,
+            realizedPnlUsd: pnlSummary.realizedPnlUsd,
             card,
           },
         });
 
-        return { ok: true, txSignature, card };
+        return { ok: true, txSignature, realizedPnlUsd: pnlSummary.realizedPnlUsd, card };
       },
     }),
 
@@ -659,6 +1039,7 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
           inputAmount: amountDecimal,
           outputSymbol: null,
           outputAmount: null,
+          valueUsd: null,
           slippageBps: null,
           protocol: normalizedMint === null ? "Solana SystemProgram" : "Solana SPL Token",
           executedAt: deps.clock.nowDate().toISOString(),

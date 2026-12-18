@@ -3,11 +3,16 @@ import { z } from "zod";
 
 import type {
   AgentActionRecord,
+  AgentPositionRecord,
+  AgentPriceAlertRecord,
+  AgentPriceAlertStatus,
   AgentRepository,
   AutonomousAgent,
+  CreateAgentPriceAlertInput,
   CreateAgentRecordInput,
   RecordAgentActionInput,
   UpdateAgentStatusInput,
+  UpsertAgentPositionInput,
 } from "@/domain/agents/ports.ts";
 import { jsonObjectSchema, type JsonObject } from "@/shared/json.ts";
 import { none, some, type Option } from "@/shared/result.ts";
@@ -55,6 +60,32 @@ const actionRowSchema = z.object({
   tx_signature: z.string().nullable().optional(),
   metadata: z.union([jsonObjectSchema, z.string()]).default({}),
   created_at: z.union([z.date(), z.string()]),
+});
+
+const priceAlertRowSchema = z.object({
+  id: z.string(),
+  agent_id: z.string(),
+  owner_wallet_id: z.string(),
+  mint_address: z.string(),
+  symbol: z.string(),
+  direction: z.enum(["above", "below"]),
+  target_price_usd: z.number(),
+  note: z.string(),
+  status: z.enum(["active", "triggered", "cancelled"]),
+  triggered_price_usd: z.number().nullable().optional(),
+  created_at: z.union([z.date(), z.string()]),
+  triggered_at: z.union([z.date(), z.string()]).nullable().optional(),
+});
+
+const positionRowSchema = z.object({
+  agent_id: z.string(),
+  mint_address: z.string(),
+  symbol: z.string(),
+  quantity_ui: z.number(),
+  avg_entry_price_usd: z.number(),
+  total_cost_usd: z.number(),
+  realized_pnl_usd: z.number(),
+  updated_at: z.union([z.date(), z.string()]),
 });
 
 function toIsoString(value: Date | string): string {
@@ -658,4 +689,370 @@ export class PostgresAgentRepository implements AgentRepository {
       return true;
     });
   }
+
+  async updateWatchlists(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly watchWallets: readonly string[];
+    readonly watchTwitter: readonly string[];
+  }): Promise<Option<AutonomousAgent>> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      update autonomous_agents
+      set watch_wallets = ${[...input.watchWallets]},
+          watch_twitter = ${[...input.watchTwitter]},
+          updated_at = now()
+      where id = ${input.agentId}
+        and owner_wallet_id = ${input.ownerWalletId}
+      returning
+        id,
+        owner_wallet_id,
+        owner_public_key,
+        name,
+        system_instruction,
+        cdp_wallet_id,
+        cdp_wallet_address,
+        status,
+        deployment_ui_label,
+        watch_wallets,
+        watch_twitter,
+        task_config,
+        ai_model,
+        created_at,
+        updated_at,
+        last_active_at
+    `;
+
+    const parsed = z.array(agentRowSchema).parse(rows);
+    const first = parsed[0];
+
+    return first !== undefined ? some(mapAgentRow(first)) : none();
+  }
+
+  async updateTaskConfig(input: {
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly taskConfig: JsonObject;
+  }): Promise<Option<AutonomousAgent>> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      update autonomous_agents
+      set task_config = ${JSON.stringify(input.taskConfig)}::jsonb,
+          updated_at = now()
+      where id = ${input.agentId}
+        and owner_wallet_id = ${input.ownerWalletId}
+      returning
+        id,
+        owner_wallet_id,
+        owner_public_key,
+        name,
+        system_instruction,
+        cdp_wallet_id,
+        cdp_wallet_address,
+        status,
+        deployment_ui_label,
+        watch_wallets,
+        watch_twitter,
+        task_config,
+        ai_model,
+        created_at,
+        updated_at,
+        last_active_at
+    `;
+
+    const parsed = z.array(agentRowSchema).parse(rows);
+    const first = parsed[0];
+
+    return first !== undefined ? some(mapAgentRow(first)) : none();
+  }
+
+  async createPriceAlert(input: CreateAgentPriceAlertInput): Promise<AgentPriceAlertRecord> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      insert into agent_price_alerts (
+        id,
+        agent_id,
+        owner_wallet_id,
+        mint_address,
+        symbol,
+        direction,
+        target_price_usd,
+        note
+      )
+      values (
+        ${input.id},
+        ${input.agentId},
+        ${input.ownerWalletId},
+        ${input.mintAddress},
+        ${input.symbol},
+        ${input.direction},
+        ${input.targetPriceUsd},
+        ${input.note}
+      )
+      returning
+        id,
+        agent_id,
+        owner_wallet_id,
+        mint_address,
+        symbol,
+        direction,
+        target_price_usd,
+        note,
+        status,
+        triggered_price_usd,
+        created_at,
+        triggered_at
+    `;
+
+    const parsed = z.array(priceAlertRowSchema).min(1).parse(rows);
+    const first = parsed[0];
+
+    if (first === undefined) {
+      throw new Error("Failed to insert agent_price_alerts row.");
+    }
+
+    return mapPriceAlertRow(first);
+  }
+
+  async listPriceAlertsForAgent(
+    agentId: string,
+    status?: AgentPriceAlertStatus,
+  ): Promise<readonly AgentPriceAlertRecord[]> {
+    const sql = this.#sql;
+
+    const rows =
+      status !== undefined
+        ? await sql`
+            select
+              id,
+              agent_id,
+              owner_wallet_id,
+              mint_address,
+              symbol,
+              direction,
+              target_price_usd,
+              note,
+              status,
+              triggered_price_usd,
+              created_at,
+              triggered_at
+            from agent_price_alerts
+            where agent_id = ${agentId}
+              and status = ${status}
+            order by created_at desc
+          `
+        : await sql`
+            select
+              id,
+              agent_id,
+              owner_wallet_id,
+              mint_address,
+              symbol,
+              direction,
+              target_price_usd,
+              note,
+              status,
+              triggered_price_usd,
+              created_at,
+              triggered_at
+            from agent_price_alerts
+            where agent_id = ${agentId}
+            order by created_at desc
+          `;
+
+    const parsed = z.array(priceAlertRowSchema).parse(rows);
+    const records: AgentPriceAlertRecord[] = [];
+
+    for (const row of parsed) {
+      records.push(mapPriceAlertRow(row));
+    }
+
+    return records;
+  }
+
+  async listAllActivePriceAlerts(): Promise<readonly AgentPriceAlertRecord[]> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      select
+        pa.id,
+        pa.agent_id,
+        pa.owner_wallet_id,
+        pa.mint_address,
+        pa.symbol,
+        pa.direction,
+        pa.target_price_usd,
+        pa.note,
+        pa.status,
+        pa.triggered_price_usd,
+        pa.created_at,
+        pa.triggered_at
+      from agent_price_alerts pa
+      inner join autonomous_agents aa
+        on aa.id = pa.agent_id
+      where pa.status = 'active'
+        and aa.status = 'active'
+      order by pa.created_at asc
+    `;
+
+    const parsed = z.array(priceAlertRowSchema).parse(rows);
+    const records: AgentPriceAlertRecord[] = [];
+
+    for (const row of parsed) {
+      records.push(mapPriceAlertRow(row));
+    }
+
+    return records;
+  }
+
+  async markPriceAlertTriggered(input: {
+    readonly alertId: string;
+    readonly triggeredPriceUsd: number;
+    readonly triggeredAtIso: string;
+  }): Promise<boolean> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      update agent_price_alerts
+      set status = 'triggered',
+          triggered_price_usd = ${input.triggeredPriceUsd},
+          triggered_at = ${input.triggeredAtIso}::timestamptz
+      where id = ${input.alertId}
+        and status = 'active'
+      returning id
+    `;
+
+    return rows.length > 0;
+  }
+
+  async cancelPriceAlert(alertId: string, agentId: string): Promise<boolean> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      update agent_price_alerts
+      set status = 'cancelled'
+      where id = ${alertId}
+        and agent_id = ${agentId}
+        and status = 'active'
+      returning id
+    `;
+
+    return rows.length > 0;
+  }
+
+  async getPosition(agentId: string, mintAddress: string): Promise<Option<AgentPositionRecord>> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      select
+        agent_id,
+        mint_address,
+        symbol,
+        quantity_ui,
+        avg_entry_price_usd,
+        total_cost_usd,
+        realized_pnl_usd,
+        updated_at
+      from agent_positions
+      where agent_id = ${agentId}
+        and mint_address = ${mintAddress}
+    `;
+
+    const parsed = z.array(positionRowSchema).parse(rows);
+    const first = parsed[0];
+
+    return first !== undefined ? some(mapPositionRow(first)) : none();
+  }
+
+  async upsertPosition(input: UpsertAgentPositionInput): Promise<AgentPositionRecord> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      insert into agent_positions (
+        agent_id,
+        mint_address,
+        symbol,
+        quantity_ui,
+        avg_entry_price_usd,
+        total_cost_usd,
+        realized_pnl_usd,
+        updated_at
+      )
+      values (
+        ${input.agentId},
+        ${input.mintAddress},
+        ${input.symbol},
+        ${input.quantityUi},
+        ${input.avgEntryPriceUsd},
+        ${input.totalCostUsd},
+        ${input.realizedPnlUsd},
+        now()
+      )
+      on conflict (agent_id, mint_address)
+      do update set
+        symbol = excluded.symbol,
+        quantity_ui = excluded.quantity_ui,
+        avg_entry_price_usd = excluded.avg_entry_price_usd,
+        total_cost_usd = excluded.total_cost_usd,
+        realized_pnl_usd = excluded.realized_pnl_usd,
+        updated_at = now()
+      returning
+        agent_id,
+        mint_address,
+        symbol,
+        quantity_ui,
+        avg_entry_price_usd,
+        total_cost_usd,
+        realized_pnl_usd,
+        updated_at
+    `;
+
+    const parsed = z.array(positionRowSchema).min(1).parse(rows);
+    const first = parsed[0];
+
+    if (first === undefined) {
+      throw new Error("Failed to upsert agent_positions row.");
+    }
+
+    return mapPositionRow(first);
+  }
+}
+
+function mapPriceAlertRow(row: z.infer<typeof priceAlertRowSchema>): AgentPriceAlertRecord {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    ownerWalletId: row.owner_wallet_id,
+    mintAddress: row.mint_address,
+    symbol: row.symbol,
+    direction: row.direction,
+    targetPriceUsd: row.target_price_usd,
+    note: row.note,
+    status: row.status,
+    triggeredPriceUsd:
+      row.triggered_price_usd !== undefined && row.triggered_price_usd !== null
+        ? row.triggered_price_usd
+        : undefined,
+    createdAt: toIsoString(row.created_at),
+    triggeredAt:
+      row.triggered_at !== undefined && row.triggered_at !== null
+        ? toIsoString(row.triggered_at)
+        : undefined,
+  };
+}
+
+function mapPositionRow(row: z.infer<typeof positionRowSchema>): AgentPositionRecord {
+  return {
+    agentId: row.agent_id,
+    mintAddress: row.mint_address,
+    symbol: row.symbol,
+    quantityUi: row.quantity_ui,
+    avgEntryPriceUsd: row.avg_entry_price_usd,
+    totalCostUsd: row.total_cost_usd,
+    realizedPnlUsd: row.realized_pnl_usd,
+    updatedAt: toIsoString(row.updated_at),
+  };
 }

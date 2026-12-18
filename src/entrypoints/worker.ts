@@ -9,6 +9,7 @@ import { PredictionMarketApplicationService } from "@/application/prediction/pre
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import { TriggerOrderApplicationService } from "@/application/trigger/triggerUseCases.ts";
 import { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
@@ -21,8 +22,11 @@ import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coin
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
+import { EncryptedTriggerSessionStore } from "@/infrastructure/jupiter/jupiterTriggerSessionStore.ts";
+import { HttpJupiterTriggerV2Gateway } from "@/infrastructure/jupiter/jupiterTriggerV2Client.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
+import { SharedSolanaPricePool } from "@/infrastructure/market/sharedSolanaPricePool.ts";
 import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
 import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { createSqlClient } from "@/infrastructure/postgres/createSqlClient.ts";
@@ -129,11 +133,18 @@ function bootWorker(): void {
     logger,
   );
 
+  const pricePool = new SharedSolanaPricePool({
+    upstream: coingeckoMarketClient,
+    cache,
+    clock,
+    logger,
+  });
+
   const profileRepository = new PostgresUserProfileRepository(sql);
 
   const portfolioService = new PortfolioApplicationService({
     holdingsGateway: heliusClient,
-    priceGateway: coingeckoMarketClient,
+    priceGateway: pricePool,
     nftCollectionGateway: coingeckoMarketClient,
     historyGateway: heliusClient,
     domainResolver: new OnChainSnsDomainResolver(solanaRpcUpstream, logger),
@@ -183,6 +194,15 @@ function bootWorker(): void {
     logger,
   });
 
+  const triggerService = new TriggerOrderApplicationService({
+    gateway: new HttpJupiterTriggerV2Gateway(config.jupiter, logger),
+    sessionStore: new EncryptedTriggerSessionStore(
+      new RedisKeyValueCache(redisQueue),
+      config.jwtAccessSecret,
+    ),
+    clock,
+  });
+
   const relateMemoryGraph =
     config.relate.httpUrl.length > 0
       ? new HttpRelateMemoryRepository(config.relate, logger)
@@ -216,11 +236,16 @@ function bootWorker(): void {
     newsSocialGateway: socialFeedClient,
     predictionService,
     perpsService,
+    triggerService,
     yieldService,
+    pricePool,
     memoryGraph: relateMemoryGraph,
     embeddingGenerator:
       embeddingClient !== undefined && embeddingClient.enabled ? embeddingClient : undefined,
     memoryExtractionQueue: memoryQueue,
+    onAddressesChanged: () => {
+      heliusWebhookSync.scheduleSync();
+    },
     cache,
     clock,
     logger,
@@ -399,6 +424,34 @@ function bootWorker(): void {
     { tz: "UTC" },
   );
 
+  const agentPriceAlertCron = Bun.cron(
+    "* * * * *",
+    async () => {
+      try {
+        await pricePool.refreshHotRing();
+
+        const summary = await agentRunner.evaluatePriceAlerts();
+
+        if (summary.triggeredAlerts > 0) {
+          logger.info({
+            event: "worker.agent_price_alerts_triggered",
+            context: {
+              activeAlerts: summary.activeAlerts,
+              triggeredAlerts: summary.triggeredAlerts,
+              enqueuedSignals: summary.enqueuedSignals,
+            },
+          });
+        }
+      } catch (error) {
+        logger.warn({
+          event: "worker.agent_price_alert_sweep_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
+
   const heartbeatCron = Bun.cron(
     "*/5 * * * *",
     () => {
@@ -520,6 +573,7 @@ function bootWorker(): void {
     memoryPruneCron.stop();
     agentTwitterCron.stop();
     agentHeartbeatCron.stop();
+    agentPriceAlertCron.stop();
     heliusWebhookSync.stop();
     redisCache.close();
     redisQueue.close();
