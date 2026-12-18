@@ -1835,8 +1835,9 @@ describe("Autonomous Agents E2E", () => {
       const spyOutcome = await spyRunner.processSignal(heartbeatJob);
 
       expect(spyOutcome.processed).toBe(true);
-      expect(capturedPrompts[0]).toContain("Avoid chasing green candles on BONK after 300% pump.");
-      expect(capturedPrompts[0]).not.toContain("TOP_SECRET_OTHER_WALLET_FACT");
+      expect(capturedPrompts[0]).toContain("AGENT IDENTITY & STRATEGY:");
+      expect(capturedPrompts[1]).toContain("Avoid chasing green candles on BONK after 300% pump.");
+      expect(capturedPrompts[1]).not.toContain("TOP_SECRET_OTHER_WALLET_FACT");
 
       // Verify secret seed mnemonic was blocked and durable pullback lesson was saved to Relate.
       const savedFacts = await harness.memoryGraph.recall({

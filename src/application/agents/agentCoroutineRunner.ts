@@ -157,11 +157,7 @@ export const AUTONOMOUS_AGENT_STATIC_SYSTEM_PROMPT = [
   "   - Use `conversation` only when no structured card applies.",
 ].join("\n");
 
-function buildAgentSignalPrompt(
-  agent: AutonomousAgent,
-  recalledFacts: readonly RecalledMemoryFact[],
-  job: AgentSignalJob,
-): string {
+function buildAgentIdentityPrefix(agent: AutonomousAgent): string {
   const watchedWalletsLine =
     agent.watchWallets.length > 0 ? agent.watchWallets.join(", ") : "none configured";
 
@@ -170,6 +166,23 @@ function buildAgentSignalPrompt(
       ? agent.watchTwitter.map((handle) => `@${handle}`).join(", ")
       : "none configured";
 
+  return [
+    "AGENT IDENTITY & STRATEGY:",
+    `Agent Name: "${agent.name}"`,
+    `Dedicated Coinbase CDP Solana Server Wallet address: ${agent.cdpWalletAddress}`,
+    `Owner Solana wallet address (exclusive transfer recipient): ${agent.ownerPublicKey}`,
+    `Watched Solana wallets: ${watchedWalletsLine}`,
+    `Watched X (Twitter) handles: ${watchedTwitterLine}`,
+    "",
+    "OWNER STRATEGY / INSTRUCTIONS:",
+    agent.systemInstruction,
+  ].join("\n");
+}
+
+function buildAgentSignalTail(
+  recalledFacts: readonly RecalledMemoryFact[],
+  job: AgentSignalJob,
+): string {
   const signalGuidance =
     job.type === "TRADE_POSTMORTEM"
       ? [
@@ -193,16 +206,6 @@ function buildAgentSignalPrompt(
         : [];
 
   return [
-    "AGENT IDENTITY & STRATEGY:",
-    `Agent Name: "${agent.name}"`,
-    `Dedicated Coinbase CDP Solana Server Wallet address: ${agent.cdpWalletAddress}`,
-    `Owner Solana wallet address (exclusive transfer recipient): ${agent.ownerPublicKey}`,
-    `Watched Solana wallets: ${watchedWalletsLine}`,
-    `Watched X (Twitter) handles: ${watchedTwitterLine}`,
-    "",
-    "OWNER STRATEGY / INSTRUCTIONS:",
-    agent.systemInstruction,
-    "",
     "LONG-TERM AGENT MEMORY (Relate by Neo4j):",
     formatRecalledFactsBlock(recalledFacts),
     "",
@@ -330,10 +333,18 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
     try {
       const response = await generateText({
         model: modelResult.value,
-        system: AUTONOMOUS_AGENT_STATIC_SYSTEM_PROMPT,
-        prompt: buildAgentSignalPrompt(agent, recalledFacts, job),
+        instructions: AUTONOMOUS_AGENT_STATIC_SYSTEM_PROMPT,
+        messages: [
+          { role: "user", content: buildAgentIdentityPrefix(agent) },
+          { role: "user", content: buildAgentSignalTail(recalledFacts, job) },
+        ],
         tools,
         stopWhen: stepCountIs(MAX_TOOL_STEPS),
+        timeout: {
+          totalMs: 90_000,
+          stepMs: 30_000,
+          toolMs: 15_000,
+        },
         providerOptions: buildDeepSeekResponsesProviderOptions("agent", agent.id),
         output: Output.object({
           name: "OtakuAgentResponse",

@@ -94,7 +94,7 @@ describe("DeepSeekModelProvider and KV-cache optimization", () => {
   });
 
   test("keeps static system prompts 100% invariant with zero dynamic per-user data", () => {
-    expect(OTAKU_STATIC_SYSTEM_PROMPT).toContain("<session_context>");
+    expect(OTAKU_STATIC_SYSTEM_PROMPT).toContain("<wallet_context>");
     expect(OTAKU_STATIC_SYSTEM_PROMPT).not.toContain("Saved User Memory:");
     expect(OTAKU_STATIC_SYSTEM_PROMPT).not.toContain("Recalled Long-Term User Context");
 

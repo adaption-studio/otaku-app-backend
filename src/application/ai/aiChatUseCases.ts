@@ -147,15 +147,16 @@ function sanitizeGeneratedTitle(raw: string, fallbackPrompt: string): string {
 }
 
 /**
- * 100% static, byte-identical system prompt shared across every user and every chat turn.
+ * 100% static, byte-identical instructions shared across every user and every chat turn.
  *
- * Keeping all per-user / per-turn data (wallet pubkey, saved memory, RelateDB recalled facts)
- * out of `system` ensures DeepSeek's prefix KV-cache reuses the entire `[system + tools + schema]`
- * prefix (~99% cache hit rate across users and multi-step tool calls).
+ * Keeping all per-user / per-turn data out of `instructions` ensures DeepSeek's common-prefix
+ * KV-cache detector persists `[instructions + tools + schema]` as a shared cache unit across all
+ * users, while the stable leading `<wallet_context>` message preserves exact multi-turn prefix
+ * boundaries (`kv_cache.md` Sliding Window Attention rules).
  */
 export const OTAKU_STATIC_SYSTEM_PROMPT = [
   "You are Otaku Sensei, the non-custodial Solana AI assistant built into the Otaku Seeker mobile wallet.",
-  "Authenticated user wallet public key and recalled user context are provided in the `<session_context>` block at the end of the latest user message.",
+  "The authenticated user's wallet public key is provided in the leading `<wallet_context>` message, and any saved or recalled long-term memory appears in `<recalled_memory>` on the latest user message.",
   "Security Rules:",
   "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
   "- Always use your tools (CoinGecko Pro, Helius DAS, Jupiter Swap v2, Jupiter/Polymarket Prediction, Phoenix Perps, SNS) for live data instead of guessing. Use getMarketData/searchTokens filters (minMarketCapUsd, maxMarketCapUsd, minVolume24hUsd, minChange24hPct, sortBy) when users ask for filtered/sorted tokens. Every returned token has a 1-based `rank` (#1, #2, #3...) — ALWAYS preserve that exact rank order in both your card and your narrative so your text matches the rendered card 1:1. Never reorder or pick a different #1.",
@@ -197,40 +198,51 @@ export const OTAKU_STATIC_SYSTEM_PROMPT = [
   "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
 ].join("\n");
 
-function buildSessionContextBlock(
-  publicKey: string,
+function buildWalletContextMessage(publicKey: string): ModelMessage {
+  return {
+    role: "user",
+    content: `<wallet_context>Authenticated wallet public key: ${publicKey}</wallet_context>`,
+  };
+}
+
+function buildRecalledMemoryBlock(
   savedMemory: JsonObject,
   recalledFacts: readonly RecalledMemoryFact[],
 ): string {
   const memoryEntries = Object.entries(savedMemory);
+  const graphBlock = formatRecalledFactsBlock(recalledFacts).trim();
 
-  const lines: string[] = [
-    "<session_context>",
-    `Authenticated wallet public key: ${publicKey}`,
-  ];
+  if (memoryEntries.length === 0 && graphBlock.length === 0) {
+    return "";
+  }
+
+  const lines: string[] = ["<recalled_memory>"];
 
   if (memoryEntries.length > 0) {
     lines.push(`Saved User Memory: ${JSON.stringify(savedMemory).slice(0, 2_000)}`);
   }
 
-  const graphBlock = formatRecalledFactsBlock(recalledFacts).trim();
-
   if (graphBlock.length > 0) {
     lines.push(graphBlock);
   }
 
-  lines.push("</session_context>");
+  lines.push("</recalled_memory>");
 
   return lines.join("\n");
 }
 
-function appendSessionContextToLatestUserMessage(
+function buildCacheStableChatMessages(
   messages: readonly ModelMessage[],
-  contextBlock: string,
+  publicKey: string,
+  memoryBlock: string,
 ): ModelMessage[] {
-  const nextMessages: ModelMessage[] = [...messages];
+  const nextMessages: ModelMessage[] = [buildWalletContextMessage(publicKey), ...messages];
 
-  for (let idx = nextMessages.length - 1; idx >= 0; idx -= 1) {
+  if (memoryBlock.length === 0) {
+    return nextMessages;
+  }
+
+  for (let idx = nextMessages.length - 1; idx >= 1; idx -= 1) {
     const message = nextMessages[idx];
 
     if (message === undefined || message.role !== "user") {
@@ -240,7 +252,7 @@ function appendSessionContextToLatestUserMessage(
     if (Array.isArray(message.content)) {
       nextMessages[idx] = {
         role: "user",
-        content: [...message.content, { type: "text", text: contextBlock }],
+        content: [...message.content, { type: "text", text: memoryBlock }],
       };
 
       return nextMessages;
@@ -248,7 +260,7 @@ function appendSessionContextToLatestUserMessage(
 
     nextMessages[idx] = {
       role: "user",
-      content: `${message.content}\n\n${contextBlock}`,
+      content: `${message.content}\n\n${memoryBlock}`,
     };
 
     return nextMessages;
@@ -540,15 +552,12 @@ export class AiChatApplicationService {
       this.#recallGraphFacts(input.walletId, latestUserText),
     ]);
 
-    const sessionContextBlock = buildSessionContextBlock(
-      input.publicKey,
-      savedMemory,
-      recalledFacts,
-    );
+    const recalledMemoryBlock = buildRecalledMemoryBlock(savedMemory, recalledFacts);
 
-    const messagesWithContext = appendSessionContextToLatestUserMessage(
+    const messagesWithContext = buildCacheStableChatMessages(
       modelMessages,
-      sessionContextBlock,
+      input.publicKey,
+      recalledMemoryBlock,
     );
 
     const startedAtMs = this.#clock.nowMs();
@@ -632,10 +641,17 @@ export class AiChatApplicationService {
 
           const result = streamText({
             model: modelResult.value,
-            system: OTAKU_STATIC_SYSTEM_PROMPT,
+            instructions: OTAKU_STATIC_SYSTEM_PROMPT,
             messages: messagesWithContext,
             tools,
             stopWhen: stepCountIs(this.#maxSteps),
+            streamRetries: 1,
+            timeout: {
+              totalMs: 60_000,
+              stepMs: 25_000,
+              firstChunkMs: 15_000,
+              toolMs: 12_000,
+            },
             providerOptions: buildDeepSeekResponsesProviderOptions("wallet", input.walletId),
             experimental_transform: smoothStream({
               delayInMs: 10,
@@ -647,7 +663,7 @@ export class AiChatApplicationService {
                 "Structured Otaku Sensei response containing a Markdown narrative and a typed UI card.",
               schema: otakuAgentResponseSchema,
             }),
-            onFinish: ({ finishReason, steps, text, totalUsage }) => {
+            onEnd: ({ finishReason, steps, text, totalUsage }) => {
               this.#enqueueMemoryExtraction({
                 walletId: input.walletId,
                 chatId: `stream_${input.requestId}`,
@@ -983,7 +999,7 @@ export class AiChatApplicationService {
 
       const generated = await generateText({
         model: modelResult.value,
-        system:
+        instructions:
           "Generate a concise 2 to 5 word title for this Solana wallet chat. Return ONLY the plain title with no quotes, no markdown, and no punctuation.",
         prompt: snippet,
         maxOutputTokens: 20,

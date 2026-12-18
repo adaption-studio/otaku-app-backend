@@ -744,8 +744,9 @@ describe("RelateDB Bi-Temporal Graph + Vector Memory", () => {
     }
 
     expect(capturedSystemPrompts[0]).not.toContain("Recalled Long-Term User Context (RelateDB):");
-    expect(capturedUserPrompts[0]).toContain("Recalled Long-Term User Context (RelateDB):");
-    expect(capturedUserPrompts[0]).toContain("Prefers 20 bps max slippage on Jupiter routes");
+    expect(capturedUserPrompts[0]).toContain("<wallet_context>");
+    expect(capturedUserPrompts[1]).toContain("Recalled Long-Term User Context (RelateDB):");
+    expect(capturedUserPrompts[1]).toContain("Prefers 20 bps max slippage on Jupiter routes");
     expect(enqueuedJobs.length).toBe(1);
 
     // Syncing the exact same user message right after streamChat must deduplicate

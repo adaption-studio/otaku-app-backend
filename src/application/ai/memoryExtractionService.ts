@@ -226,7 +226,7 @@ export class AgentMemoryExtractionService {
 
     const generated = await generateText({
       model: modelResult.value,
-      system: [
+      instructions: [
         "Extract ONLY durable user preferences, trading constraints, risk settings, watchlist interests, or explicit personal goals from this Solana wallet chat turn.",
         "IGNORE transient spot prices, one-off greetings, general market trivia, and assistant tool disclaimers.",
         "NEVER extract private keys, seed phrases, mnemonics, or passwords.",
