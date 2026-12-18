@@ -65,6 +65,8 @@ export interface EnvironmentVariablesInput {
   readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
   readonly TWITTER_PROXY_URL?: string | undefined;
   readonly TWITTER_PROXY_PATH_PREFIX?: string | undefined;
+  readonly DEEPSEEK_API_BASE_URL?: string | undefined;
+  readonly DEEPSEEK_API_KEY?: string | undefined;
   readonly CDP_API_KEY_ID?: string | undefined;
   readonly CDP_API_KEY_SECRET?: string | undefined;
   readonly CDP_WALLET_SECRET?: string | undefined;
@@ -127,6 +129,8 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
     TWITTER_PROXY_URL: Bun.env["TWITTER_PROXY_URL"],
     TWITTER_PROXY_PATH_PREFIX: Bun.env["TWITTER_PROXY_PATH_PREFIX"],
+    DEEPSEEK_API_BASE_URL: Bun.env["DEEPSEEK_API_BASE_URL"],
+    DEEPSEEK_API_KEY: Bun.env["DEEPSEEK_API_KEY"],
     CDP_API_KEY_ID: Bun.env["CDP_API_KEY_ID"],
     CDP_API_KEY_SECRET: Bun.env["CDP_API_KEY_SECRET"],
     CDP_WALLET_SECRET: Bun.env["CDP_WALLET_SECRET"],
@@ -211,6 +215,12 @@ export interface SocialFeedConfig {
   readonly twitterProxyPathPrefix: string;
 }
 
+export interface DeepSeekConfig {
+  readonly apiBaseUrl: string;
+  readonly apiKey: string;
+  readonly enabled: boolean;
+}
+
 export interface CdpConfig {
   readonly enabled: boolean;
   readonly apiKeyId: string;
@@ -243,6 +253,7 @@ export interface AppConfig {
   readonly relate: RelateMemoryConfig;
   readonly voice: ZoomVoiceConfig;
   readonly socialFeed: SocialFeedConfig;
+  readonly deepSeek: DeepSeekConfig;
   readonly cdp: CdpConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
@@ -327,6 +338,8 @@ const rawEnvSchema = z.object({
     })
     .default(""),
   TWITTER_PROXY_PATH_PREFIX: z.string().trim().default("/twitter-x-api8"),
+  DEEPSEEK_API_BASE_URL: z.url().default("https://api.deepseek.com"),
+  DEEPSEEK_API_KEY: z.string().trim().default(""),
   CDP_API_KEY_ID: z.string().trim().default(""),
   CDP_API_KEY_SECRET: z.string().trim().default(""),
   CDP_WALLET_SECRET: z.string().trim().default(""),
@@ -523,6 +536,12 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       twitterProxyPathPrefix: data.TWITTER_PROXY_PATH_PREFIX.startsWith("/")
         ? data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")
         : `/${data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")}`,
+    },
+    deepSeek: {
+      apiBaseUrl: data.DEEPSEEK_API_BASE_URL.replace(/\/+$/u, ""),
+      apiKey: data.DEEPSEEK_API_KEY,
+      enabled:
+        data.DEEPSEEK_API_KEY.length > 0 && !hasPlaceholderSecret([data.DEEPSEEK_API_KEY]),
     },
     cdp: {
       enabled:

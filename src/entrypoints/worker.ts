@@ -20,6 +20,7 @@ import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbed
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
+import { HttpDeepSeekWebResearchClient } from "@/infrastructure/ai/deepSeekWebResearchClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { EncryptedTriggerSessionStore } from "@/infrastructure/jupiter/jupiterTriggerSessionStore.ts";
@@ -218,6 +219,8 @@ function bootWorker(): void {
       ? new RedisStreamMemoryExtractionQueue(redisQueue, logger)
       : undefined;
 
+  const webResearchGateway = new HttpDeepSeekWebResearchClient(config.deepSeek, logger, cache);
+
   const agentSignalQueue = new RedisStreamAgentSignalQueue(redisQueue, logger);
 
   const agentRunner = new AgentCoroutineRunnerService({
@@ -234,6 +237,7 @@ function bootWorker(): void {
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
     transactionGateway: heliusClient,
     newsSocialGateway: socialFeedClient,
+    webResearchGateway,
     predictionService,
     perpsService,
     triggerService,

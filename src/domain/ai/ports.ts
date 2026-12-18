@@ -185,6 +185,40 @@ export interface CryptoNewsAndSocialGateway {
   refreshCuratedKolCache?(): Promise<number>;
 }
 
+export interface WebSearchResultItem {
+  readonly title: string;
+  readonly url: string;
+  readonly snippet: string;
+  readonly summary: string;
+  readonly content: string;
+  readonly siteName: string | null;
+  readonly date: string | null;
+  readonly authority: number;
+  readonly rerankScore: number;
+}
+
+export interface WebSearchResponse {
+  readonly query: string;
+  readonly results: readonly WebSearchResultItem[];
+}
+
+export interface WebFetchResponse {
+  readonly url: string;
+  readonly title: string;
+  readonly content: string;
+}
+
+export interface WebResearchGateway {
+  readonly enabled: boolean;
+  searchWeb(input: {
+    readonly query: string;
+    readonly count?: number | undefined;
+    readonly needContent?: boolean | undefined;
+    readonly originalQuestion?: string | undefined;
+  }): Promise<Result<WebSearchResponse, AppError>>;
+  fetchWebPage(input: { readonly url: string }): Promise<Result<WebFetchResponse, AppError>>;
+}
+
 export interface PreparedTransferResult {
   readonly transactionBase64: string;
   readonly blockhash: string;

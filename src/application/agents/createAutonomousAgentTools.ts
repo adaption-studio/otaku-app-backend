@@ -1,6 +1,7 @@
 import { tool } from "ai";
 import { z } from "zod";
 
+import { createAgentPerpsAndPredictionTools } from "@/application/agents/agentPerpsAndPredictionTools.ts";
 import {
   evaluateSwapRiskGuard,
   recordTokenCooldown,
@@ -32,6 +33,7 @@ import type {
   SolanaTransferBuilder,
   TextEmbeddingGenerator,
   TokenIntelligenceGateway,
+  WebResearchGateway,
 } from "@/domain/ai/ports.ts";
 import type {
   AgentAlertCardContract,
@@ -93,6 +95,7 @@ export interface AutonomousAgentToolDependencies {
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
+  readonly webResearchGateway?: WebResearchGateway | undefined;
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
@@ -484,9 +487,96 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
     clock: deps.clock,
   });
 
+  const perpsAndPredictionTools = createAgentPerpsAndPredictionTools({
+    agent,
+    agentRepository: deps.agentRepository,
+    walletGateway: deps.walletGateway,
+    signalQueue: deps.signalQueue,
+    transactionBroadcaster: deps.transactionBroadcaster,
+    predictionService: deps.predictionService,
+    perpsService: deps.perpsService,
+    cache: deps.cache,
+    onToolCardProduced: deps.onToolCardProduced,
+    clock: deps.clock,
+  });
+
   return {
     ...sharedTools,
     ...triggerTools,
+    ...perpsAndPredictionTools,
+
+    searchWeb: tool({
+      description:
+        "Search the live web via DeepSeek Search API for breaking macro/crypto news, ETF flows, Fed/CPI releases, Polymarket event facts, or token catalysts. Supports operators like site:, after:YYYY-MM-DD, and exact phrases.",
+      strict: true,
+      inputSchema: z.object({
+        query: z
+          .string()
+          .trim()
+          .min(2)
+          .max(500)
+          .describe("Focused web search query (supports site:, after:, exact quotes)."),
+        count: z
+          .number()
+          .int()
+          .min(1)
+          .max(15)
+          .describe("Number of search results to return (1-15, recommended 5)."),
+        needContent: z
+          .boolean()
+          .describe("Set true only when full page excerpts are needed alongside summaries."),
+      }),
+      execute: async ({ query, count, needContent }) => {
+        if (deps.webResearchGateway === undefined || !deps.webResearchGateway.enabled) {
+          return {
+            ok: false,
+            error: "DeepSeek web search is not configured on this worker (DEEPSEEK_API_KEY missing).",
+          };
+        }
+
+        const res = await deps.webResearchGateway.searchWeb({
+          query,
+          count,
+          needContent,
+        });
+
+        if (!res.ok) {
+          return { ok: false, error: res.error.message };
+        }
+
+        return { ok: true, query: res.value.query, results: res.value.results };
+      },
+    }),
+
+    fetchWebPage: tool({
+      description:
+        "Fetch and read a full public web page as clean Markdown via DeepSeek Fetch API for deep thesis verification.",
+      strict: true,
+      inputSchema: z.object({
+        url: z
+          .string()
+          .trim()
+          .min(8)
+          .max(2_048)
+          .describe("Public HTTP/HTTPS article or filing URL returned by searchWeb or news."),
+      }),
+      execute: async ({ url }) => {
+        if (deps.webResearchGateway === undefined || !deps.webResearchGateway.enabled) {
+          return {
+            ok: false,
+            error: "DeepSeek web fetch is not configured on this worker (DEEPSEEK_API_KEY missing).",
+          };
+        }
+
+        const res = await deps.webResearchGateway.fetchWebPage({ url });
+
+        if (!res.ok) {
+          return { ok: false, error: res.error.message };
+        }
+
+        return { ok: true, url: res.value.url, title: res.value.title, content: res.value.content };
+      },
+    }),
 
     getAgentWalletInfo: tool({
       description:

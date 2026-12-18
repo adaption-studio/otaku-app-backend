@@ -21,6 +21,12 @@ const DEFAULT_MIN_LIQUIDITY_USD = 25_000;
 
 const DEFAULT_COOLDOWN_SECONDS = 300;
 
+const DEFAULT_MAX_PREDICTION_BET_USDC = 25;
+
+const DEFAULT_MAX_PERP_LEVERAGE = 3;
+
+const DEFAULT_MAX_PERP_NOTIONAL_USD = 100;
+
 const OPENING_EQUITY_TTL_SECONDS = 36 * 3_600;
 
 const riskPolicyInputSchema = z.object({
@@ -30,6 +36,11 @@ const riskPolicyInputSchema = z.object({
   blockUnsafeTokens: z.boolean().optional(),
   tokenCooldownSeconds: z.number().int().min(0).max(86_400).optional(),
   dailyLossLimitPct: z.number().min(1).max(90).nullable().optional(),
+  allowPredictionTrading: z.boolean().optional(),
+  maxPredictionBetUsdc: z.number().positive().max(5_000).optional(),
+  allowPerpsTrading: z.boolean().optional(),
+  maxPerpLeverage: z.number().min(1).max(10).optional(),
+  maxPerpNotionalUsd: z.number().positive().max(50_000).optional(),
 });
 
 export interface AgentRiskPolicy {
@@ -39,6 +50,11 @@ export interface AgentRiskPolicy {
   readonly blockUnsafeTokens: boolean;
   readonly tokenCooldownSeconds: number;
   readonly dailyLossLimitPct: number | null;
+  readonly allowPredictionTrading: boolean;
+  readonly maxPredictionBetUsdc: number;
+  readonly allowPerpsTrading: boolean;
+  readonly maxPerpLeverage: number;
+  readonly maxPerpNotionalUsd: number;
 }
 
 export interface SwapRiskEvaluationResult {
@@ -62,6 +78,11 @@ export function parseAgentRiskPolicy(taskConfig: JsonObject): AgentRiskPolicy {
       blockUnsafeTokens: true,
       tokenCooldownSeconds: DEFAULT_COOLDOWN_SECONDS,
       dailyLossLimitPct: null,
+      allowPredictionTrading: true,
+      maxPredictionBetUsdc: DEFAULT_MAX_PREDICTION_BET_USDC,
+      allowPerpsTrading: true,
+      maxPerpLeverage: DEFAULT_MAX_PERP_LEVERAGE,
+      maxPerpNotionalUsd: DEFAULT_MAX_PERP_NOTIONAL_USD,
     };
   }
 
@@ -72,6 +93,11 @@ export function parseAgentRiskPolicy(taskConfig: JsonObject): AgentRiskPolicy {
     blockUnsafeTokens: parsed.data.blockUnsafeTokens ?? true,
     tokenCooldownSeconds: parsed.data.tokenCooldownSeconds ?? DEFAULT_COOLDOWN_SECONDS,
     dailyLossLimitPct: parsed.data.dailyLossLimitPct ?? null,
+    allowPredictionTrading: parsed.data.allowPredictionTrading ?? true,
+    maxPredictionBetUsdc: parsed.data.maxPredictionBetUsdc ?? DEFAULT_MAX_PREDICTION_BET_USDC,
+    allowPerpsTrading: parsed.data.allowPerpsTrading ?? true,
+    maxPerpLeverage: parsed.data.maxPerpLeverage ?? DEFAULT_MAX_PERP_LEVERAGE,
+    maxPerpNotionalUsd: parsed.data.maxPerpNotionalUsd ?? DEFAULT_MAX_PERP_NOTIONAL_USD,
   };
 }
 
@@ -193,6 +219,192 @@ export async function recordTokenCooldown(input: {
 
   await input.cache.writeString({
     key: `agent:cooldown:${input.agent.id}:${input.mintAddress}`,
+    value: "1",
+    ttlSeconds: policy.tokenCooldownSeconds,
+  });
+}
+
+export async function evaluatePredictionRiskGuard(input: {
+  readonly agent: AutonomousAgent;
+  readonly marketId: string;
+  readonly amountUsdc: number;
+  readonly cache?: KeyValueCache | undefined;
+}): Promise<SwapRiskEvaluationResult> {
+  const policy = parseAgentRiskPolicy(input.agent.taskConfig);
+
+  if (!policy.allowPredictionTrading) {
+    return {
+      allowed: false,
+      reason: "Risk guard blocked order: prediction market trading is disabled for this agent.",
+    };
+  }
+
+  if (!Number.isFinite(input.amountUsdc) || input.amountUsdc <= 0) {
+    return { allowed: false, reason: "Prediction bet amount must be greater than zero." };
+  }
+
+  if (input.amountUsdc > policy.maxPredictionBetUsdc) {
+    return {
+      allowed: false,
+      reason: `Risk limit: $${input.amountUsdc.toFixed(2)} USDC exceeds maxPredictionBetUsdc ($${String(policy.maxPredictionBetUsdc)}).`,
+    };
+  }
+
+  if (input.cache !== undefined && policy.tokenCooldownSeconds > 0) {
+    const cooling = await input.cache.readString(
+      `agent:pred:cooldown:${input.agent.id}:${input.marketId}`,
+    );
+
+    if (cooling.present) {
+      return {
+        allowed: false,
+        reason: `Prediction market ${input.marketId} is in cooldown (${String(policy.tokenCooldownSeconds)}s) to prevent duplicate entries.`,
+      };
+    }
+  }
+
+  return { allowed: true, reason: undefined };
+}
+
+export async function recordPredictionCooldown(input: {
+  readonly cache?: KeyValueCache | undefined;
+  readonly agent: AutonomousAgent;
+  readonly marketId: string;
+}): Promise<void> {
+  if (input.cache === undefined) {
+    return;
+  }
+
+  const policy = parseAgentRiskPolicy(input.agent.taskConfig);
+
+  if (policy.tokenCooldownSeconds <= 0) {
+    return;
+  }
+
+  await input.cache.writeString({
+    key: `agent:pred:cooldown:${input.agent.id}:${input.marketId}`,
+    value: "1",
+    ttlSeconds: policy.tokenCooldownSeconds,
+  });
+}
+
+export async function evaluatePerpRiskGuard(input: {
+  readonly agent: AutonomousAgent;
+  readonly symbol: string;
+  readonly side: "buy" | "sell";
+  readonly size: number;
+  readonly leverage: number;
+  readonly stopLossPrice: number;
+  readonly takeProfitPrice: number;
+  readonly referencePriceUsd?: number | undefined;
+  readonly cache?: KeyValueCache | undefined;
+}): Promise<SwapRiskEvaluationResult> {
+  const policy = parseAgentRiskPolicy(input.agent.taskConfig);
+
+  if (!policy.allowPerpsTrading) {
+    return {
+      allowed: false,
+      reason: "Risk guard blocked order: perpetual futures trading is disabled for this agent.",
+    };
+  }
+
+  if (!Number.isFinite(input.size) || input.size <= 0) {
+    return { allowed: false, reason: "Perp order size must be greater than zero." };
+  }
+
+  if (!Number.isFinite(input.leverage) || input.leverage < 1 || input.leverage > policy.maxPerpLeverage) {
+    return {
+      allowed: false,
+      reason: `Risk limit: leverage ${String(input.leverage)}x exceeds maxPerpLeverage (${String(policy.maxPerpLeverage)}x).`,
+    };
+  }
+
+  if (
+    !Number.isFinite(input.stopLossPrice) ||
+    input.stopLossPrice <= 0 ||
+    !Number.isFinite(input.takeProfitPrice) ||
+    input.takeProfitPrice <= 0
+  ) {
+    return {
+      allowed: false,
+      reason: "Risk guard blocked perp order: both positive stopLossPrice and takeProfitPrice are mandatory.",
+    };
+  }
+
+  const isLong = input.side === "buy";
+
+  if (isLong && input.stopLossPrice >= input.takeProfitPrice) {
+    return {
+      allowed: false,
+      reason: "Risk guard blocked LONG perp: stopLossPrice must be strictly below takeProfitPrice.",
+    };
+  }
+
+  if (!isLong && input.takeProfitPrice >= input.stopLossPrice) {
+    return {
+      allowed: false,
+      reason: "Risk guard blocked SHORT perp: takeProfitPrice must be strictly below stopLossPrice.",
+    };
+  }
+
+  if (input.referencePriceUsd !== undefined && Number.isFinite(input.referencePriceUsd) && input.referencePriceUsd > 0) {
+    if (isLong && (input.stopLossPrice >= input.referencePriceUsd || input.takeProfitPrice <= input.referencePriceUsd)) {
+      return {
+        allowed: false,
+        reason: `Risk guard blocked LONG perp: require stopLossPrice ($${String(input.stopLossPrice)}) < mark price ($${input.referencePriceUsd.toFixed(2)}) < takeProfitPrice ($${String(input.takeProfitPrice)}).`,
+      };
+    }
+
+    if (!isLong && (input.takeProfitPrice >= input.referencePriceUsd || input.stopLossPrice <= input.referencePriceUsd)) {
+      return {
+        allowed: false,
+        reason: `Risk guard blocked SHORT perp: require takeProfitPrice ($${String(input.takeProfitPrice)}) < mark price ($${input.referencePriceUsd.toFixed(2)}) < stopLossPrice ($${String(input.stopLossPrice)}).`,
+      };
+    }
+
+    const notionalUsd = input.size * input.referencePriceUsd;
+
+    if (notionalUsd > policy.maxPerpNotionalUsd) {
+      return {
+        allowed: false,
+        reason: `Risk limit: notional ($${notionalUsd.toFixed(2)}) exceeds maxPerpNotionalUsd ($${String(policy.maxPerpNotionalUsd)}).`,
+      };
+    }
+  }
+
+  if (input.cache !== undefined && policy.tokenCooldownSeconds > 0) {
+    const cooling = await input.cache.readString(
+      `agent:perp:cooldown:${input.agent.id}:${input.symbol.toUpperCase()}`,
+    );
+
+    if (cooling.present) {
+      return {
+        allowed: false,
+        reason: `Perp market ${input.symbol.toUpperCase()} is in cooldown (${String(policy.tokenCooldownSeconds)}s) to prevent over-trading.`,
+      };
+    }
+  }
+
+  return { allowed: true, reason: undefined };
+}
+
+export async function recordPerpCooldown(input: {
+  readonly cache?: KeyValueCache | undefined;
+  readonly agent: AutonomousAgent;
+  readonly symbol: string;
+}): Promise<void> {
+  if (input.cache === undefined) {
+    return;
+  }
+
+  const policy = parseAgentRiskPolicy(input.agent.taskConfig);
+
+  if (policy.tokenCooldownSeconds <= 0) {
+    return;
+  }
+
+  await input.cache.writeString({
+    key: `agent:perp:cooldown:${input.agent.id}:${input.symbol.toUpperCase()}`,
     value: "1",
     ttlSeconds: policy.tokenCooldownSeconds,
   });
