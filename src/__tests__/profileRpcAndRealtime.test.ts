@@ -33,6 +33,10 @@ import {
   ManualClock,
 } from "@/infrastructure/memory/inMemoryStores.ts";
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
+import {
+  resolveIncomingTopics,
+  type RefCountedSubscription,
+} from "@/infrastructure/phoenix/phoenixWsRelay.ts";
 import { CloudflareR2AvatarStorage } from "@/infrastructure/storage/r2AvatarStorage.ts";
 import { encodeBase58 } from "@/security/base58.ts";
 import { WebCryptoEd25519Verifier } from "@/security/ed25519Verifier.ts";
@@ -660,6 +664,221 @@ describe("User Profile, Cloudflare R2 S3 Avatar Upload, Secured RPC Proxy & Real
         phoenixRelay.retained.some(
           (sub) =>
             sub.channel === "traderState" && sub.payload["authority"] === user.wallet.publicKey,
+        ),
+      ).toBe(true);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("routes Phoenix live candle/l2Book/fills/allMids/marketStatsV2 frames accurately and isolates traderState by authority (OWASP A01)", () => {
+    const active = new Map<string, RefCountedSubscription>([
+      [
+        "phoenix:candles:SOL:1m",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "candles",
+            topic: "phoenix:candles:SOL:1m",
+            payload: { channel: "candles", symbol: "SOL", timeframe: "1m" },
+          },
+        },
+      ],
+      [
+        "phoenix:candles:SOL:15m",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "candles",
+            topic: "phoenix:candles:SOL:15m",
+            payload: { channel: "candles", symbol: "SOL", timeframe: "15m" },
+          },
+        },
+      ],
+      [
+        "phoenix:l2Book:SOL",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "l2Book",
+            topic: "phoenix:l2Book:SOL",
+            payload: { channel: "l2Book", coin: "SOL", bypassExecutionBand: true },
+          },
+        },
+      ],
+      [
+        "phoenix:fills:SOL",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "fills",
+            topic: "phoenix:fills:SOL",
+            payload: { channel: "fills", marketSymbol: "SOL" },
+          },
+        },
+      ],
+      [
+        "phoenix:allMids",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "allMids",
+            topic: "phoenix:allMids",
+            payload: { channel: "allMids" },
+          },
+        },
+      ],
+      [
+        "phoenix:traderState:WalletA111111111111111111111111111111111",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "traderState",
+            topic: "phoenix:traderState:WalletA111111111111111111111111111111111",
+            payload: {
+              channel: "traderState",
+              authority: "WalletA111111111111111111111111111111111",
+              traderPdaIndex: 0,
+            },
+          },
+        },
+      ],
+      [
+        "phoenix:traderState:WalletB222222222222222222222222222222222",
+        {
+          refCount: 1,
+          subscription: {
+            channel: "traderState",
+            topic: "phoenix:traderState:WalletB222222222222222222222222222222222",
+            payload: {
+              channel: "traderState",
+              authority: "WalletB222222222222222222222222222222222",
+              traderPdaIndex: 0,
+            },
+          },
+        },
+      ],
+    ]);
+
+    // Phoenix emits singular "candle" for "candles" subscriptions and must isolate by timeframe.
+    expect(
+      resolveIncomingTopics(
+        { channel: "candle", symbol: "SOL", timeframe: "1m", candle: { close: 55.2 } },
+        active,
+      ),
+    ).toEqual(["phoenix:candles:SOL:1m"]);
+
+    expect(
+      resolveIncomingTopics(
+        { channel: "candle", symbol: "SOL", timeframe: "15m", candle: { close: 55.2 } },
+        active,
+      ),
+    ).toEqual(["phoenix:candles:SOL:15m"]);
+
+    // Live fills frame uses `symbol` at top level and must match normalized marketSymbol.
+    expect(
+      resolveIncomingTopics(
+        { channel: "fills", symbol: "SOL", fills: [{ price: "55.21", baseQty: "2.5" }] },
+        active,
+      ),
+    ).toEqual(["phoenix:fills:SOL"]);
+
+    expect(
+      resolveIncomingTopics({ channel: "fills", symbol: "BTC", fills: [] }, active),
+    ).toEqual([]);
+
+    // allMids routes to global topic.
+    expect(
+      resolveIncomingTopics({ channel: "allMids", mids: { SOL: 55.2 } }, active),
+    ).toEqual(["phoenix:allMids"]);
+
+    // OWASP A01: traderState strictly routes ONLY to matching authority, never another wallet.
+    expect(
+      resolveIncomingTopics(
+        {
+          channel: "traderState",
+          authority: "WalletA111111111111111111111111111111111",
+          subaccounts: [],
+        },
+        active,
+      ),
+    ).toEqual(["phoenix:traderState:WalletA111111111111111111111111111111111"]);
+
+    // Missing authority must drop frame (fail closed).
+    expect(
+      resolveIncomingTopics({ channel: "traderState", subaccounts: [] }, active),
+    ).toEqual([]);
+  });
+
+  test("normalizes SOL-PERP symbols for fills/candles and hydrates recent fills on subscribe", async () => {
+    const { server, phoenixRelay, realtimeHub } = createHarness();
+
+    try {
+      const user = await registerWallet(server.url);
+      const wsBase = server.url.href.replace(/^http/u, "ws");
+
+      realtimeHub.publishMarketChannelUpdate("phoenix:fills:SOL", {
+        channel: "fills",
+        symbol: "SOL",
+        fills: [
+          {
+            marketSymbol: "SOL",
+            baseQty: "1.5",
+            quoteQty: "-82.8",
+            price: "55.20",
+            timestamp: "2026-12-18T10:43:42Z",
+            transactionSignature: "sigFillHydrate1",
+          },
+        ],
+      });
+
+      const received: string[] = [];
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}api/v1/realtime/wallet`, [`otaku.${user.accessToken}`]);
+
+        const timeout = setTimeout(() => {
+          ws.close();
+          reject(new Error("Timed out waiting for fills hydration frame"));
+        }, 4_000);
+
+        ws.addEventListener("open", () => {
+          ws.send(JSON.stringify({ type: "subscribe", channel: "fills", symbol: "SOL-PERP" }));
+          ws.send(
+            JSON.stringify({
+              type: "subscribe",
+              channel: "candles",
+              symbol: "SOL-PERP",
+              timeframe: "1m",
+            }),
+          );
+        });
+
+        ws.addEventListener("message", (event) => {
+          const text = String(event.data);
+
+          received.push(text);
+
+          if (text.includes("sigFillHydrate1")) {
+            clearTimeout(timeout);
+            ws.close();
+            resolve();
+          }
+        });
+      });
+
+      expect(received.some((msg) => msg.includes("sigFillHydrate1"))).toBe(true);
+      expect(
+        phoenixRelay.retained.some(
+          (sub) => sub.topic === "phoenix:fills:SOL" && sub.payload["marketSymbol"] === "SOL",
+        ),
+      ).toBe(true);
+      expect(
+        phoenixRelay.retained.some(
+          (sub) =>
+            sub.topic === "phoenix:candles:SOL:1m" &&
+            sub.payload["symbol"] === "SOL" &&
+            sub.payload["timeframe"] === "1m",
         ),
       ).toBe(true);
     } finally {

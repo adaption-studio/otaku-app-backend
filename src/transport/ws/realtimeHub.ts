@@ -13,7 +13,7 @@ import type { Clock } from "@/domain/shared/ports.ts";
 import type { WalletEventPublisher } from "@/domain/swap/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { AppError } from "@/shared/errors.ts";
-import type { JsonObject } from "@/shared/json.ts";
+import { jsonObjectSchema, type JsonObject } from "@/shared/json.ts";
 import { err, ok, type Result } from "@/shared/result.ts";
 
 const AUTH_PROTOCOL_PREFIX = "otaku.";
@@ -23,6 +23,12 @@ const MAX_REPLAY_BUFFER_PER_WALLET = 50;
 const MAX_DYNAMIC_TOPICS_PER_SOCKET = 16;
 
 const MAX_INCOMING_FRAME_BYTES = 4 * 1024;
+
+const MAX_CACHED_TOPIC_SNAPSHOTS = 256;
+
+const MAX_CACHED_FILL_TOPICS = 128;
+
+const MAX_RECENT_FILLS_PER_TOPIC = 40;
 
 const SAFE_SYMBOL_PATTERN = /^[A-Z0-9-]{2,24}$/u;
 
@@ -181,8 +187,13 @@ function buildChannelDescriptor(
     return err(AppError.validation(`${command.channel} channel requires a valid symbol.`));
   }
 
+  const coin = symbol.replace(/-USD$/u, "").replace(/-PERP$/u, "");
+
+  if (coin.length < 2) {
+    return err(AppError.validation(`${command.channel} channel requires a valid symbol.`));
+  }
+
   if (command.channel === "l2Book") {
-    const coin = symbol.replace(/-USD$/u, "").replace(/-PERP$/u, "");
     const topic = `phoenix:l2Book:${coin}`;
 
     return ok({
@@ -196,14 +207,14 @@ function buildChannelDescriptor(
   }
 
   if (command.channel === "fills") {
-    const topic = `phoenix:fills:${symbol}`;
+    const topic = `phoenix:fills:${coin}`;
 
     return ok({
       topic,
       phoenixSubscription: {
         channel: "fills",
         topic,
-        payload: { channel: "fills", marketSymbol: symbol },
+        payload: { channel: "fills", marketSymbol: coin },
       },
     });
   }
@@ -214,16 +225,46 @@ function buildChannelDescriptor(
     return err(AppError.validation("candles channel requires a supported timeframe."));
   }
 
-  const topic = `phoenix:candles:${symbol}:${timeframe}`;
+  const topic = `phoenix:candles:${coin}:${timeframe}`;
 
   return ok({
     topic,
     phoenixSubscription: {
       channel: "candles",
       topic,
-      payload: { channel: "candles", symbol, timeframe },
+      payload: { channel: "candles", symbol: coin, timeframe },
     },
   });
+}
+
+const fillsArraySchema = z.array(jsonObjectSchema);
+
+function buildFillDedupKey(fill: JsonObject): string {
+  const sig = z.string().safeParse(fill["transactionSignature"]);
+  const price = z.union([z.string(), z.number()]).safeParse(fill["price"]);
+  const baseQty = z.union([z.string(), z.number()]).safeParse(fill["baseQty"]);
+  const ts = z.union([z.string(), z.number()]).safeParse(fill["timestamp"]);
+
+  return [
+    sig.success ? sig.data : "",
+    price.success ? String(price.data) : "",
+    baseQty.success ? String(baseQty.data) : "",
+    ts.success ? String(ts.data) : "",
+  ].join("|");
+}
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+
+  map.set(key, value);
 }
 
 export class RealtimeStreamHub implements WalletEventPublisher {
@@ -234,6 +275,8 @@ export class RealtimeStreamHub implements WalletEventPublisher {
   #phoenixRelay: UpstreamMarketStreamRelay | undefined;
   #publisher: TopicPublisher | undefined = undefined;
   readonly #walletHistory = new Map<string, WalletRealtimeEventEnvelope[]>();
+  readonly #latestTopicSnapshots = new Map<string, WalletRealtimeEventEnvelope>();
+  readonly #recentFillsByTopic = new Map<string, JsonObject[]>();
 
   constructor(deps: RealtimeHubDependencies) {
     this.#accessTokenService = deps.accessTokenService;
@@ -403,6 +446,7 @@ export class RealtimeStreamHub implements WalletEventPublisher {
         }
 
         ws.send(JSON.stringify({ type: "subscribed", topic, channel: parsed.data.channel }));
+        this.#sendCachedTopicHydration(ws, topic);
 
         return;
       }
@@ -412,6 +456,10 @@ export class RealtimeStreamHub implements WalletEventPublisher {
 
         if (phoenixSubscription !== undefined) {
           this.#phoenixRelay?.releaseSubscription(topic);
+        }
+
+        if (topic.startsWith("phoenix:traderState:")) {
+          this.#latestTopicSnapshots.delete(topic);
         }
       }
 
@@ -431,6 +479,10 @@ export class RealtimeStreamHub implements WalletEventPublisher {
     for (const topic of data.dynamicTopics) {
       if (topic.startsWith("phoenix:")) {
         this.#phoenixRelay?.releaseSubscription(topic);
+      }
+
+      if (topic.startsWith("phoenix:traderState:")) {
+        this.#latestTopicSnapshots.delete(topic);
       }
     }
 
@@ -469,7 +521,87 @@ export class RealtimeStreamHub implements WalletEventPublisher {
       timestamp: this.#clock.nowMs(),
     };
 
+    if (topic.startsWith("phoenix:fills:")) {
+      this.#recordRecentFills(topic, data);
+    } else {
+      setBoundedMapEntry(this.#latestTopicSnapshots, topic, envelope, MAX_CACHED_TOPIC_SNAPSHOTS);
+    }
+
     this.#publisher?.publish(topic, JSON.stringify(envelope));
+  }
+
+  #recordRecentFills(topic: string, data: JsonObject): void {
+    const parsedFills = fillsArraySchema.safeParse(data["fills"]);
+
+    if (!parsedFills.success || parsedFills.data.length === 0) {
+      return;
+    }
+
+    const existing = this.#recentFillsByTopic.get(topic) ?? [];
+    const seen = new Set<string>();
+    const merged: JsonObject[] = [];
+
+    for (const fill of parsedFills.data) {
+      const key = buildFillDedupKey(fill);
+
+      if (seen.has(key)) {
+        continue;
+      }
+
+      seen.add(key);
+      merged.push(fill);
+    }
+
+    for (const fill of existing) {
+      if (merged.length >= MAX_RECENT_FILLS_PER_TOPIC) {
+        break;
+      }
+
+      const key = buildFillDedupKey(fill);
+
+      if (seen.has(key)) {
+        continue;
+      }
+
+      seen.add(key);
+      merged.push(fill);
+    }
+
+    setBoundedMapEntry(this.#recentFillsByTopic, topic, merged, MAX_CACHED_FILL_TOPICS);
+  }
+
+  #sendCachedTopicHydration(ws: RealtimeClientSocket, topic: string): void {
+    if (topic.startsWith("phoenix:fills:")) {
+      const fills = this.#recentFillsByTopic.get(topic);
+
+      if (fills === undefined || fills.length === 0) {
+        return;
+      }
+
+      const symbol = topic.slice("phoenix:fills:".length);
+
+      const hydrationEnvelope: WalletRealtimeEventEnvelope = {
+        id: Bun.randomUUIDv7(),
+        type: "market.stream.update",
+        topic,
+        data: {
+          channel: "fills",
+          symbol,
+          fills,
+        },
+        timestamp: this.#clock.nowMs(),
+      };
+
+      ws.send(JSON.stringify(hydrationEnvelope));
+
+      return;
+    }
+
+    const cachedSnapshot = this.#latestTopicSnapshots.get(topic);
+
+    if (cachedSnapshot !== undefined) {
+      ws.send(JSON.stringify(cachedSnapshot));
+    }
   }
 
   #collectMissedEvents(

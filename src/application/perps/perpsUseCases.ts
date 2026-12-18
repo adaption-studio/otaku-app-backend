@@ -45,7 +45,7 @@ export interface PerpsServiceDependencies {
 }
 
 function normalizeSymbol(rawSymbol: string): Result<string, AppError> {
-  const normalized = rawSymbol.trim().toUpperCase();
+  const normalized = rawSymbol.trim().toUpperCase().replace(/-USD$/u, "").replace(/-PERP$/u, "");
 
   if (!SAFE_SYMBOL_PATTERN.test(normalized)) {
     return err(AppError.validation("Invalid perpetual market symbol."));

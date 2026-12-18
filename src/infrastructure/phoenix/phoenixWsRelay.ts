@@ -11,7 +11,7 @@ const RECONNECT_BASE_MS = 1_000;
 
 const RECONNECT_MAX_MS = 30_000;
 
-interface RefCountedSubscription {
+export interface RefCountedSubscription {
   readonly subscription: PhoenixUpstreamSubscription;
   refCount: number;
 }
@@ -22,7 +22,20 @@ export interface PhoenixWsRelayDependencies {
   readonly onChannelPayload: (topic: string, payload: JsonObject) => void;
 }
 
-function resolveIncomingTopics(
+function normalizeIncomingChannel(rawChannel: string): string {
+  // Phoenix Trade WS subscribes with "candles" (plural) but emits frames with "candle" (singular).
+  if (rawChannel === "candle") {
+    return "candles";
+  }
+
+  return rawChannel;
+}
+
+function normalizeMarketCoin(raw: string): string {
+  return raw.trim().toUpperCase().replace(/-USD$/u, "").replace(/-PERP$/u, "");
+}
+
+export function resolveIncomingTopics(
   message: JsonObject,
   active: ReadonlyMap<string, RefCountedSubscription>,
 ): readonly string[] {
@@ -32,7 +45,7 @@ function resolveIncomingTopics(
     return [];
   }
 
-  const channel = channelParse.data;
+  const channel = normalizeIncomingChannel(channelParse.data);
   const matched: string[] = [];
 
   for (const [topic, entry] of active.entries()) {
@@ -40,7 +53,49 @@ function resolveIncomingTopics(
       continue;
     }
 
-    const coin = z.string().safeParse(message["coin"] ?? message["symbol"]);
+    if (channel === "traderState") {
+      // OWASP A01: strictly isolate traderState frames to the matching wallet authority.
+      const msgAuthority = z.string().safeParse(message["authority"]);
+      const subAuthority = z.string().safeParse(entry.subscription.payload["authority"]);
+
+      if (!msgAuthority.success || !subAuthority.success || msgAuthority.data !== subAuthority.data) {
+        continue;
+      }
+
+      matched.push(topic);
+      continue;
+    }
+
+    if (channel === "allMids" || channel === "marketStatsV2") {
+      matched.push(topic);
+      continue;
+    }
+
+    if (channel === "candles") {
+      const msgSymbol = z.string().safeParse(message["symbol"] ?? message["coin"]);
+      const subSymbol = z.string().safeParse(entry.subscription.payload["symbol"]);
+      const msgTimeframe = z.string().safeParse(message["timeframe"]);
+      const subTimeframe = z.string().safeParse(entry.subscription.payload["timeframe"]);
+
+      if (
+        !msgSymbol.success ||
+        !subSymbol.success ||
+        normalizeMarketCoin(msgSymbol.data) !== normalizeMarketCoin(subSymbol.data)
+      ) {
+        continue;
+      }
+
+      if (!msgTimeframe.success || !subTimeframe.success || msgTimeframe.data !== subTimeframe.data) {
+        continue;
+      }
+
+      matched.push(topic);
+      continue;
+    }
+
+    const msgCoin = z
+      .string()
+      .safeParse(message["coin"] ?? message["symbol"] ?? message["marketSymbol"]);
 
     const subCoin = z.string().safeParse(
       entry.subscription.payload["coin"] ??
@@ -48,7 +103,11 @@ function resolveIncomingTopics(
         entry.subscription.payload["marketSymbol"],
     );
 
-    if (subCoin.success && coin.success && subCoin.data.toUpperCase() !== coin.data.toUpperCase()) {
+    if (
+      !msgCoin.success ||
+      !subCoin.success ||
+      normalizeMarketCoin(msgCoin.data) !== normalizeMarketCoin(subCoin.data)
+    ) {
       continue;
     }
 
@@ -150,6 +209,22 @@ export class PhoenixWebSocketRelay implements UpstreamMarketStreamRelay {
           const parsed = jsonObjectSchema.safeParse(JSON.parse(raw));
 
           if (!parsed.success) {
+            return;
+          }
+
+          const frameChannel = z.string().safeParse(parsed.data["channel"] ?? parsed.data["type"]);
+
+          if (
+            frameChannel.success &&
+            (frameChannel.data === "error" || frameChannel.data === "subscriptionError")
+          ) {
+            const errorDetail = z.string().safeParse(parsed.data["error"] ?? parsed.data["message"]);
+
+            this.#logger.warn({
+              event: "phoenix.ws_upstream_error",
+              detail: errorDetail.success ? errorDetail.data.slice(0, 240) : frameChannel.data,
+            });
+
             return;
           }
 
