@@ -1,10 +1,12 @@
 import { generateText, NoObjectGeneratedError, Output, stepCountIs } from "ai";
+import { z } from "zod";
 
 import type {
   AgentSignalProcessor,
   SignalProcessingResult,
 } from "@/application/agents/agentSignalDispatcher.ts";
 import { createAutonomousAgentTools } from "@/application/agents/createAutonomousAgentTools.ts";
+import { containsPotentialSecret } from "@/application/ai/memoryExtractionService.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
@@ -19,9 +21,13 @@ import type {
   AutonomousAgent,
 } from "@/domain/agents/ports.ts";
 import type {
+  AgentMemoryGraphRepository,
   AiLanguageModelProvider,
   CryptoNewsAndSocialGateway,
+  MemoryExtractionQueue,
+  RecalledMemoryFact,
   SolanaTransferBuilder,
+  TextEmbeddingGenerator,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
 import {
@@ -40,6 +46,10 @@ const MAX_TOOL_STEPS = 5;
 
 const TWITTER_LAST_ID_TTL_SECONDS = 86_400 * 7;
 
+const DEFAULT_HEARTBEAT_MINUTES = 15;
+
+const heartbeatMinutesSchema = z.number().int().min(0).max(1_440);
+
 export interface AgentCoroutineRunnerDependencies {
   readonly agentRepository: AgentRepository;
   readonly walletGateway: AgentWalletGateway;
@@ -57,6 +67,9 @@ export interface AgentCoroutineRunnerDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
+  readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
+  readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
+  readonly memoryExtractionQueue?: MemoryExtractionQueue | undefined;
   readonly cache: KeyValueCache;
   readonly clock: Clock;
   readonly logger: Logger;
@@ -68,11 +81,39 @@ export interface TwitterPollSummary {
   readonly enqueuedSignals: number;
 }
 
+export interface HeartbeatSweepSummary {
+  readonly activeAgents: number;
+  readonly enqueuedSignals: number;
+}
+
+function resolveHeartbeatIntervalMinutes(agent: AutonomousAgent): number {
+  const checked = heartbeatMinutesSchema.safeParse(agent.taskConfig["heartbeatMinutes"]);
+
+  return checked.success ? checked.data : DEFAULT_HEARTBEAT_MINUTES;
+}
+
+function formatRecalledFactsBlock(facts: readonly RecalledMemoryFact[]): string {
+  if (facts.length === 0) {
+    return "No prior long-term memories recorded yet.";
+  }
+
+  const lines: string[] = [];
+
+  for (const fact of facts) {
+    lines.push(`- (${fact.slot} | ${fact.recordedAt}): ${fact.text}`);
+  }
+
+  return lines.join("\n");
+}
+
 function toStoredCardJson(card: OtakuCardContract): JsonValue {
   return jsonValueSchema.parse(JSON.parse(JSON.stringify(card)));
 }
 
-function buildAgentSystemPrompt(agent: AutonomousAgent): string {
+function buildAgentSystemPrompt(
+  agent: AutonomousAgent,
+  recalledFacts: readonly RecalledMemoryFact[],
+): string {
   const watchedWalletsLine =
     agent.watchWallets.length > 0 ? agent.watchWallets.join(", ") : "none configured";
 
@@ -91,12 +132,16 @@ function buildAgentSystemPrompt(agent: AutonomousAgent): string {
     "OWNER STRATEGY / INSTRUCTIONS:",
     agent.systemInstruction,
     "",
+    "LONG-TERM AGENT MEMORY (Relate by Neo4j):",
+    formatRecalledFactsBlock(recalledFacts),
+    "",
     "TOOL & STRUCTURED OUTPUT CONTRACT:",
-    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) alongside your CDP tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, executeAgentSwap, executeAgentTransfer, notifyOwner).",
+    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) alongside your CDP & memory tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, agentLongTermMemory, executeAgentSwap, executeAgentTransfer, notifyOwner).",
     "2. Never fabricate prices, holdings, or transaction signatures — rely strictly on verified tool results.",
     "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps.",
-    "4. Call notifyOwner after executing trades or detecting critical wallet/KOL signals.",
-    "5. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
+    "4. Use agentLongTermMemory to save durable trading lessons (whale behavior, entry outcomes, tokens to avoid). Never store keys or secrets.",
+    "5. Call notifyOwner after executing trades or detecting critical wallet/KOL signals.",
+    "6. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
     "   - Use `tx_executed` card when you executed an on-chain swap or transfer.",
     "   - Use `agent_research` card when summarizing token/market/KOL research or multi-signal analysis.",
     "   - Use `agent_wallet_info` card when reporting wallet holdings/status.",
@@ -172,6 +217,8 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
     let latestToolCard: OtakuCardContract | undefined = undefined;
     let totalStepsUsed = 0;
 
+    const recalledFacts = await this.#recallLongTermMemory(agent, job);
+
     const tools = createAutonomousAgentTools({
       agent,
       signal: job,
@@ -189,6 +236,8 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       predictionService: this.#deps.predictionService,
       perpsService: this.#deps.perpsService,
       yieldService: this.#deps.yieldService,
+      memoryGraph: this.#deps.memoryGraph,
+      embeddingGenerator: this.#deps.embeddingGenerator,
       onToolCardProduced: (card) => {
         latestToolCard = card;
       },
@@ -199,7 +248,7 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
     try {
       const response = await generateText({
         model: modelResult.value,
-        system: buildAgentSystemPrompt(agent),
+        system: buildAgentSystemPrompt(agent, recalledFacts),
         prompt: buildSignalPrompt(job),
         tools,
         stopWhen: stepCountIs(MAX_TOOL_STEPS),
@@ -220,6 +269,7 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       );
 
       await this.#persistThoughtResult(agent, job, structured, totalStepsUsed);
+      await this.#enqueueMemoryExtraction(agent, job, structured.content);
 
       return {
         processed: true,
@@ -240,6 +290,7 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
           );
 
           await this.#persistThoughtResult(agent, job, fallbackStructured, totalStepsUsed);
+          await this.#enqueueMemoryExtraction(agent, job, fallbackStructured.content);
 
           return {
             processed: true,
@@ -351,6 +402,139 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       polledHandles,
       enqueuedSignals,
     };
+  }
+
+  async enqueueStrategyHeartbeats(): Promise<HeartbeatSweepSummary> {
+    const activeAgents = await this.#deps.agentRepository.listActiveAgents();
+    let enqueuedSignals = 0;
+
+    for (const agent of activeAgents) {
+      const intervalMinutes = resolveHeartbeatIntervalMinutes(agent);
+
+      if (intervalMinutes <= 0) {
+        continue;
+      }
+
+      const cooldownKey = `agent:heartbeat:last:${agent.id}`;
+      const existing = await this.#deps.cache.readString(cooldownKey);
+
+      if (existing.present) {
+        continue;
+      }
+
+      const nowIso = this.#deps.clock.nowDate().toISOString();
+
+      await this.#deps.cache.writeString({
+        key: cooldownKey,
+        value: nowIso,
+        ttlSeconds: intervalMinutes * 60,
+      });
+
+      await this.#deps.signalQueue.enqueue({
+        signalId: Bun.randomUUIDv7(),
+        agentId: agent.id,
+        ownerWalletId: agent.ownerWalletId,
+        type: "STRATEGY_HEARTBEAT",
+        summary:
+          "Scheduled strategy check: inspect CDP wallet holdings, live market prices, and evaluate whether any entry, take-profit, or stop-loss rule in your strategy should execute.",
+        payload: {
+          intervalMinutes,
+          scheduledAtIso: nowIso,
+        },
+        createdAtMs: this.#deps.clock.nowMs(),
+      });
+
+      enqueuedSignals += 1;
+    }
+
+    return {
+      activeAgents: activeAgents.length,
+      enqueuedSignals,
+    };
+  }
+
+  async #recallLongTermMemory(
+    agent: AutonomousAgent,
+    job: AgentSignalJob,
+  ): Promise<readonly RecalledMemoryFact[]> {
+    if (this.#deps.memoryGraph === undefined) {
+      return [];
+    }
+
+    const queryText = `${job.type}: ${job.summary}`.slice(0, 320);
+    let queryVector: readonly number[] | null = null;
+
+    try {
+      if (this.#deps.embeddingGenerator !== undefined && this.#deps.embeddingGenerator.enabled) {
+        const embedded = await this.#deps.embeddingGenerator.embedText(queryText);
+
+        if (embedded.ok) {
+          queryVector = embedded.value;
+        }
+      }
+
+      const recalled = await this.#deps.memoryGraph.recall({
+        walletId: `agent:${agent.id}`,
+        queryVector,
+        queryText,
+        limit: 8,
+      });
+
+      if (!recalled.ok) {
+        this.#deps.logger.warn({
+          event: "agent.relate_recall_failed",
+          context: { agentId: agent.id, code: recalled.error.code },
+        });
+
+        return [];
+      }
+
+      return recalled.value;
+    } catch (error) {
+      this.#deps.logger.warn({
+        event: "agent.relate_recall_exception",
+        context: { agentId: agent.id },
+        detail: error instanceof Error ? error.message : String(error),
+      });
+
+      return [];
+    }
+  }
+
+  async #enqueueMemoryExtraction(
+    agent: AutonomousAgent,
+    job: AgentSignalJob,
+    assistantSummary: string,
+  ): Promise<void> {
+    if (this.#deps.memoryExtractionQueue === undefined) {
+      return;
+    }
+
+    const cleanSummary = assistantSummary.trim();
+
+    if (
+      cleanSummary.length < 10 ||
+      containsPotentialSecret(job.summary) ||
+      containsPotentialSecret(cleanSummary)
+    ) {
+      return;
+    }
+
+    try {
+      await this.#deps.memoryExtractionQueue.enqueue({
+        walletId: `agent:${agent.id}`,
+        chatId: `agent_signal_${job.signalId}`,
+        userText: `[${job.type}] ${job.summary}`,
+        assistantText: cleanSummary,
+        occurredAtIso: this.#deps.clock.nowDate().toISOString(),
+      });
+    } catch (error) {
+      this.#deps.logger.warn({
+        event: "agent.memory_extraction_enqueue_failed",
+        context: { agentId: agent.id, signalId: job.signalId },
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   #normalizeStructuredOutput(

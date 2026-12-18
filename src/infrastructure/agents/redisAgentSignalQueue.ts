@@ -27,6 +27,7 @@ const agentSignalJobSchema = z.object({
     "AGENT_BOOT",
     "WALLET_ACTIVITY",
     "TWITTER_POST",
+    "STRATEGY_HEARTBEAT",
     "USER_MESSAGE",
     "MANUAL_PROMPT",
     "CORRECTION",

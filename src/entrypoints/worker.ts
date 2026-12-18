@@ -183,6 +183,21 @@ function bootWorker(): void {
     logger,
   });
 
+  const relateMemoryGraph =
+    config.relate.httpUrl.length > 0
+      ? new HttpRelateMemoryRepository(config.relate, logger)
+      : undefined;
+
+  const embeddingClient =
+    relateMemoryGraph !== undefined
+      ? new AzureOpenAiEmbeddingClient(config.ai, config.relate.embeddingDimensions, logger)
+      : undefined;
+
+  const memoryQueue =
+    relateMemoryGraph !== undefined
+      ? new RedisStreamMemoryExtractionQueue(redisQueue, logger)
+      : undefined;
+
   const agentSignalQueue = new RedisStreamAgentSignalQueue(redisQueue, logger);
 
   const agentRunner = new AgentCoroutineRunnerService({
@@ -202,6 +217,10 @@ function bootWorker(): void {
     predictionService,
     perpsService,
     yieldService,
+    memoryGraph: relateMemoryGraph,
+    embeddingGenerator:
+      embeddingClient !== undefined && embeddingClient.enabled ? embeddingClient : undefined,
+    memoryExtractionQueue: memoryQueue,
     cache,
     clock,
     logger,
@@ -252,24 +271,12 @@ function bootWorker(): void {
     });
   });
 
-  const relateMemoryGraph =
-    config.relate.httpUrl.length > 0
-      ? new HttpRelateMemoryRepository(config.relate, logger)
-      : undefined;
-
-  if (relateMemoryGraph !== undefined) {
-    const embeddingClient = new AzureOpenAiEmbeddingClient(
-      config.ai,
-      config.relate.embeddingDimensions,
-      logger,
-    );
-
-    const memoryQueue = new RedisStreamMemoryExtractionQueue(redisQueue, logger);
-
+  if (relateMemoryGraph !== undefined && memoryQueue !== undefined) {
     const memoryExtractionService = new AgentMemoryExtractionService({
       modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
       memoryGraph: relateMemoryGraph,
-      embeddingGenerator: embeddingClient.enabled ? embeddingClient : undefined,
+      embeddingGenerator:
+        embeddingClient !== undefined && embeddingClient.enabled ? embeddingClient : undefined,
       clock,
       logger,
     });
@@ -360,6 +367,31 @@ function bootWorker(): void {
       } catch (error) {
         logger.warn({
           event: "worker.agent_twitter_poll_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
+
+  const agentHeartbeatCron = Bun.cron(
+    "*/5 * * * *",
+    async () => {
+      try {
+        const summary = await agentRunner.enqueueStrategyHeartbeats();
+
+        if (summary.enqueuedSignals > 0) {
+          logger.info({
+            event: "worker.agent_heartbeats_enqueued",
+            context: {
+              activeAgents: summary.activeAgents,
+              enqueuedSignals: summary.enqueuedSignals,
+            },
+          });
+        }
+      } catch (error) {
+        logger.warn({
+          event: "worker.agent_heartbeat_sweep_failed",
           detail: error instanceof Error ? error.message : String(error),
         });
       }
@@ -487,6 +519,7 @@ function bootWorker(): void {
     kolRefreshCron.stop();
     memoryPruneCron.stop();
     agentTwitterCron.stop();
+    agentHeartbeatCron.stop();
     heliusWebhookSync.stop();
     redisCache.close();
     redisQueue.close();

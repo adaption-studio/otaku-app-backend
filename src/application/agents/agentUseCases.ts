@@ -7,7 +7,10 @@ import type {
   AgentWalletGateway,
   AutonomousAgent,
 } from "@/domain/agents/ports.ts";
-import type { SolanaTransferBuilder } from "@/domain/ai/ports.ts";
+import type {
+  AgentMemoryGraphRepository,
+  SolanaTransferBuilder,
+} from "@/domain/ai/ports.ts";
 import {
   otakuCardSchema,
   type OtakuCardContract,
@@ -38,6 +41,7 @@ export interface AgentApplicationDependencies {
   readonly signalQueue: AgentSignalQueue;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
   readonly transactionBroadcaster?: SignedTransactionBroadcaster | undefined;
+  readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
   readonly onAddressesChanged?: (() => void) | undefined;
   readonly eventPublisher?: WalletEventPublisher | undefined;
   readonly clock: Clock;
@@ -610,6 +614,18 @@ export class AgentApplicationService {
 
     if (!deleted) {
       return err(AppError.notFound("Agent not found."));
+    }
+
+    if (this.#deps.memoryGraph !== undefined) {
+      try {
+        await this.#deps.memoryGraph.clearWalletMemory(`agent:${agentId}`);
+      } catch (error) {
+        this.#deps.logger.warn({
+          event: "agent.relate_clear_failed",
+          context: { agentId, walletId: ownerWalletId },
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
 
     this.#deps.onAddressesChanged?.();

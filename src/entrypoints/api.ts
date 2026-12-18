@@ -349,6 +349,7 @@ function bootApi(): void {
     signalQueue: new RedisStreamAgentSignalQueue(redisQueue, logger),
     transferBuilder: solanaTransferBuilder,
     transactionBroadcaster: rpcProxyService,
+    memoryGraph: relateMemoryGraph,
     onAddressesChanged: () => {
       heliusWebhookSync.scheduleSync();
     },

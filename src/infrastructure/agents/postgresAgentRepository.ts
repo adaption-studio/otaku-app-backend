@@ -412,6 +412,42 @@ export class PostgresAgentRepository implements AgentRepository {
     return addresses;
   }
 
+  async listActiveAgents(): Promise<readonly AutonomousAgent[]> {
+    const sql = this.#sql;
+
+    const rows = await sql`
+      select
+        id,
+        owner_wallet_id,
+        owner_public_key,
+        name,
+        system_instruction,
+        cdp_wallet_id,
+        cdp_wallet_address,
+        status,
+        deployment_ui_label,
+        watch_wallets,
+        watch_twitter,
+        task_config,
+        ai_model,
+        created_at,
+        updated_at,
+        last_active_at
+      from autonomous_agents
+      where status = 'active'
+      order by created_at desc
+    `;
+
+    const parsed = z.array(agentRowSchema).parse(rows);
+    const agents: AutonomousAgent[] = [];
+
+    for (const row of parsed) {
+      agents.push(mapAgentRow(row));
+    }
+
+    return agents;
+  }
+
   async listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]> {
     const sql = this.#sql;
 

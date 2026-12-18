@@ -129,6 +129,20 @@ export class InMemoryAgentRepository implements AgentRepository {
     return [...addresses];
   }
 
+  async listActiveAgents(): Promise<readonly AutonomousAgent[]> {
+    const active: AutonomousAgent[] = [];
+
+    for (const agent of this.#agents.values()) {
+      if (agent.status === "active") {
+        active.push(agent);
+      }
+    }
+
+    active.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return active;
+  }
+
   async listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]> {
     const matching: AutonomousAgent[] = [];
 

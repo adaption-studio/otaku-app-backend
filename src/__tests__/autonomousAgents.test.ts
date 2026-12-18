@@ -20,6 +20,7 @@ import { PortfolioApplicationService } from "@/application/portfolio/portfolioUs
 import { ReferralApplicationService } from "@/application/referral/referralUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { MemoryExtractionJob, MemoryExtractionQueue } from "@/domain/ai/ports.ts";
 import { parseEnvironment } from "@/config/environment.ts";
 import { otakuCardSchema } from "@/domain/ai/schemas.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
@@ -32,7 +33,10 @@ import {
   InMemoryAgentRepository,
   InMemoryAgentSignalQueue,
 } from "@/infrastructure/memory/inMemoryAgentStores.ts";
-import { InMemoryAiMemoryRepository } from "@/infrastructure/memory/inMemoryAiStores.ts";
+import {
+  InMemoryAgentMemoryGraphRepository,
+  InMemoryAiMemoryRepository,
+} from "@/infrastructure/memory/inMemoryAiStores.ts";
 import {
   InMemoryAccessTokenRevocationStore,
   InMemoryChallengeNonceStore,
@@ -387,6 +391,15 @@ function createAgentTestHarness() {
   const walletGateway = new FakeAgentWalletGateway();
   const signalQueue = new InMemoryAgentSignalQueue();
   const pushQueue = new InMemoryPushNotificationQueue();
+  const memoryGraph = new InMemoryAgentMemoryGraphRepository();
+  const extractionJobs: MemoryExtractionJob[] = [];
+
+  const memoryExtractionQueue: MemoryExtractionQueue = {
+    async enqueue(job) {
+      extractionJobs.push(job);
+    },
+  };
+
   const transferBuilder = new SolanaRpcTransferBuilder(solanaRpcUpstream);
 
   const newsSocialGateway = new HttpCryptoNewsAndSocialClient(
@@ -408,6 +421,7 @@ function createAgentTestHarness() {
     signalQueue,
     transferBuilder,
     transactionBroadcaster: rpcProxyService,
+    memoryGraph,
     onAddressesChanged: () => {
       addressChangedNotifications += 1;
     },
@@ -528,6 +542,8 @@ function createAgentTestHarness() {
       pushQueue,
       transferBuilder,
       newsSocialGateway,
+      memoryGraph,
+      memoryExtractionQueue,
       cache,
       clock,
       logger,
@@ -542,6 +558,8 @@ function createAgentTestHarness() {
     walletGateway,
     signalQueue,
     pushQueue,
+    memoryGraph,
+    extractionJobs,
     createRunner,
     setLatestTweetId: (id: string) => {
       latestTweetId = id;
@@ -1262,5 +1280,316 @@ describe("Autonomous Agents E2E", () => {
     expect(recovered.acked).toBe(1);
     expect(executionOrder.some((entry) => entry.includes("sig-stale"))).toBe(true);
     expect(logs.some((line) => line.includes("worker.agent_signal_dead_lettered"))).toBe(true);
+  });
+
+  test("integrates Relate by Neo4j per-agent memory (recall, secret guard, auto-extraction, delete cleanup) and STRATEGY_HEARTBEAT cadence", async () => {
+    const harness = createAgentTestHarness();
+
+    try {
+      const owner = await registerWallet(harness.server.url);
+
+      const activeCreateRes = await fetch(new URL("/api/v1/agents/create", harness.server.url), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${owner.accessToken}`,
+        },
+        body: JSON.stringify({
+          agentName: "Relate Trader",
+          systemInstruction: "Remember whale lessons and check BONK momentum every 5 minutes.",
+          watchWallets: [],
+          watchTwitter: [],
+          taskConfig: { heartbeatMinutes: 5 },
+        }),
+      });
+
+      const activeAgent = z
+        .object({ success: z.literal(true), agent: agentSummarySchema })
+        .parse(await activeCreateRes.json()).agent;
+
+      const optOutRes = await fetch(new URL("/api/v1/agents/create", harness.server.url), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${owner.accessToken}`,
+        },
+        body: JSON.stringify({
+          agentName: "Manual Only",
+          systemInstruction: "Only respond when messaged.",
+          watchWallets: [],
+          watchTwitter: [],
+          taskConfig: { heartbeatMinutes: 0 },
+        }),
+      });
+
+      const optOutAgent = z
+        .object({ success: z.literal(true), agent: agentSummarySchema })
+        .parse(await optOutRes.json()).agent;
+
+      // Seed Relate graph facts for this agent and verify unrelated wallet facts stay isolated.
+      await harness.memoryGraph.recordEpisodeAndFacts({
+        walletId: `agent:${activeAgent.id}`,
+        sessionId: "seed-1",
+        episodeId: "ep-seed-1",
+        kind: "explicit_memory",
+        occurredAt: harness.clock.nowDate(),
+        text: "Avoid chasing green candles on BONK after 300% pump.",
+        entities: [{ key: "token:BONK", name: "BONK", entityType: "token" }],
+        facts: [
+          {
+            id: "fact-seed-1",
+            slot: "lesson/chase",
+            text: "Avoid chasing green candles on BONK after 300% pump.",
+            aboutKeys: ["token:BONK"],
+            validFrom: harness.clock.nowDate(),
+            embedding: null,
+          },
+        ],
+      });
+      await harness.memoryGraph.recordEpisodeAndFacts({
+        walletId: "other-wallet-isolated",
+        sessionId: "seed-other",
+        episodeId: "ep-seed-other",
+        kind: "explicit_memory",
+        occurredAt: harness.clock.nowDate(),
+        text: "TOP_SECRET_OTHER_WALLET_FACT",
+        entities: [],
+        facts: [
+          {
+            id: "fact-other-1",
+            slot: "private/secret",
+            text: "TOP_SECRET_OTHER_WALLET_FACT",
+            aboutKeys: [],
+            validFrom: harness.clock.nowDate(),
+            embedding: null,
+          },
+        ],
+      });
+
+      // Heartbeat sweep enqueues STRATEGY_HEARTBEAT only for activeAgent (optOutAgent has heartbeatMinutes=0).
+      const firstSweep = await harness.agentRepository.listActiveAgents();
+
+      expect(firstSweep).toHaveLength(2);
+
+      const runner = harness.createRunner({ value: 0 });
+      const sweep1 = await runner.enqueueStrategyHeartbeats();
+
+      expect(sweep1.activeAgents).toBe(2);
+      expect(sweep1.enqueuedSignals).toBe(1);
+
+      const heartbeatJob = harness.signalQueue.enqueued.find(
+        (job) => job.type === "STRATEGY_HEARTBEAT" && job.agentId === activeAgent.id,
+      );
+
+      expect(heartbeatJob).toBeDefined();
+
+      // Immediate second sweep within 15m cooldown skips.
+      const sweep2 = await runner.enqueueStrategyHeartbeats();
+
+      expect(sweep2.enqueuedSignals).toBe(0);
+
+      // After advancing past 5m cooldown (staying within 15m JWT window), sweep enqueues another heartbeat.
+      harness.clock.advanceByMs(6 * 60 * 1_000);
+      const sweep3 = await runner.enqueueStrategyHeartbeats();
+
+      expect(sweep3.enqueuedSignals).toBe(1);
+
+      // Process signal with a model spy confirming Relate facts are injected & post-run extraction queues.
+      const capturedPrompts: string[] = [];
+      let callIdx = 0;
+
+      const spyModel = new MockLanguageModelV3({
+        doGenerate: async (options) => {
+          callIdx += 1;
+
+          for (const part of options.prompt) {
+            if (part.role === "system") {
+              capturedPrompts.push(part.content);
+            }
+          }
+
+          if (callIdx === 1) {
+            return {
+              content: [
+                {
+                  type: "tool-call",
+                  toolCallId: "tc_mem_secret",
+                  toolName: "agentLongTermMemory",
+                  input: JSON.stringify({
+                    action: "save",
+                    topicKey: "bad/seed",
+                    note: "abandon ability able about above absent absorb abstract absurd abuse access accident",
+                  }),
+                },
+                {
+                  type: "tool-call",
+                  toolCallId: "tc_mem_save",
+                  toolName: "agentLongTermMemory",
+                  input: JSON.stringify({
+                    action: "save",
+                    topicKey: "whale/momentum",
+                    note: "Wait for 15m pullback confirmation before adding SOL size.",
+                  }),
+                },
+              ],
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: {
+                inputTokens: { total: 30, noCache: 30, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 15, text: 0, reasoning: 0 },
+              },
+              warnings: [],
+            };
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  content: "Heartbeat checked: recalled prior BONK discipline and stood by.",
+                  card: { type: "conversation" },
+                }),
+              },
+            ],
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: {
+              inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 10, text: 10, reasoning: 0 },
+            },
+            warnings: [],
+          };
+        },
+      });
+
+      const spyRunner = new AgentCoroutineRunnerService({
+        agentRepository: harness.agentRepository,
+        walletGateway: harness.walletGateway,
+        signalQueue: harness.signalQueue,
+        modelProvider: {
+          resolveModel: async () => ok(spyModel),
+        },
+        portfolioService: new PortfolioApplicationService({
+          holdingsGateway: new HeliusDasAndWebhookClient(
+            harness.config.solanaRpc,
+            harness.config.heliusWebhook,
+            new StructuredJsonLogger(() => {}),
+          ),
+          priceGateway: new CoinGeckoAndJupiterMarketClient(
+            harness.config.coingecko,
+            harness.config.jupiter,
+            new StructuredJsonLogger(() => {}),
+          ),
+          nftCollectionGateway: new CoinGeckoAndJupiterMarketClient(
+            harness.config.coingecko,
+            harness.config.jupiter,
+            new StructuredJsonLogger(() => {}),
+          ),
+          historyGateway: new HeliusDasAndWebhookClient(
+            harness.config.solanaRpc,
+            harness.config.heliusWebhook,
+            new StructuredJsonLogger(() => {}),
+          ),
+          domainResolver: new OnChainSnsDomainResolver(
+            new HttpSolanaRpcUpstream(harness.config.solanaRpc, new StructuredJsonLogger(() => {})),
+            new StructuredJsonLogger(() => {}),
+          ),
+          snapshotRepository: new InMemoryWalletAndReferralStore(),
+          webhookRegistry: new InMemoryWalletAndReferralStore(),
+          cache: new InMemoryKeyValueCache(harness.clock),
+          clock: harness.clock,
+          logger: new StructuredJsonLogger(() => {}),
+          profileRepository: new InMemoryWalletAndReferralStore(),
+        }),
+        marketService: new MarketDiscoveryApplicationService({
+          gateway: new CoinGeckoAndJupiterMarketClient(
+            harness.config.coingecko,
+            harness.config.jupiter,
+            new StructuredJsonLogger(() => {}),
+          ),
+          cache: new InMemoryKeyValueCache(harness.clock),
+          logger: new StructuredJsonLogger(() => {}),
+        }),
+        tokenIntelligence: new CoinGeckoHeliusTokenIntelligenceClient(
+          harness.config.coingecko,
+          harness.config.jupiter,
+          new HttpSolanaRpcUpstream(harness.config.solanaRpc, new StructuredJsonLogger(() => {})),
+          new StructuredJsonLogger(() => {}),
+        ),
+        swapService: new SwapApplicationService({
+          jupiterGateway: new HttpJupiterSwapGateway(harness.config.jupiter),
+          transactionBroadcaster: {
+            broadcastSignedTransaction: async () => ok(encodeBase58(new Uint8Array(64).fill(5))),
+          },
+          cache: new InMemoryKeyValueCache(harness.clock),
+        }),
+        transactionBroadcaster: {
+          broadcastSignedTransaction: async () => ok(encodeBase58(new Uint8Array(64).fill(5))),
+        },
+        pushQueue: harness.pushQueue,
+        memoryGraph: harness.memoryGraph,
+        memoryExtractionQueue: {
+          async enqueue(job) {
+            harness.extractionJobs.push(job);
+          },
+        },
+        cache: new InMemoryKeyValueCache(harness.clock),
+        clock: harness.clock,
+        logger: new StructuredJsonLogger(() => {}),
+      });
+
+      if (heartbeatJob === undefined) {
+        throw new Error("Expected heartbeat job");
+      }
+
+      const spyOutcome = await spyRunner.processSignal(heartbeatJob);
+
+      expect(spyOutcome.processed).toBe(true);
+      expect(capturedPrompts[0]).toContain("Avoid chasing green candles on BONK after 300% pump.");
+      expect(capturedPrompts[0]).not.toContain("TOP_SECRET_OTHER_WALLET_FACT");
+
+      // Verify secret seed mnemonic was blocked and durable pullback lesson was saved to Relate.
+      const savedFacts = await harness.memoryGraph.recall({
+        walletId: `agent:${activeAgent.id}`,
+        queryVector: null,
+        queryText: "pullback",
+        limit: 10,
+      });
+
+      expect(savedFacts.ok).toBe(true);
+
+      if (savedFacts.ok) {
+        expect(savedFacts.value.some((f) => f.slot.endsWith("kv/whale/momentum"))).toBe(true);
+        expect(savedFacts.value.some((f) => f.slot.includes("bad/seed"))).toBe(false);
+      }
+
+      // Post-run MemoryExtractionJob queued cleanly for agent:<id>.
+      expect(harness.extractionJobs).toHaveLength(1);
+      expect(harness.extractionJobs[0]?.walletId).toBe(`agent:${activeAgent.id}`);
+
+      // Deleting agent clears Relate graph memory for that agent without touching optOutAgent or other wallets.
+      const delRes = await fetch(new URL(`/api/v1/agents/${activeAgent.id}`, harness.server.url), {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${owner.accessToken}` },
+      });
+
+      expect(delRes.status).toBe(200);
+
+      const postDeleteFacts = await harness.memoryGraph.recall({
+        walletId: `agent:${activeAgent.id}`,
+        queryVector: null,
+        queryText: "",
+        limit: 10,
+      });
+
+      expect(postDeleteFacts.ok).toBe(true);
+
+      if (postDeleteFacts.ok) {
+        expect(postDeleteFacts.value).toHaveLength(0);
+      }
+
+      expect(optOutAgent.id).not.toBe(activeAgent.id);
+    } finally {
+      harness.cleanup();
+    }
   });
 });

@@ -2,6 +2,10 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import { createSharedResearchTools } from "@/application/ai/createOtakuAiTools.ts";
+import {
+  containsPotentialSecret,
+  recordExplicitGraphMemory,
+} from "@/application/ai/memoryExtractionService.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
@@ -15,9 +19,11 @@ import type {
   AutonomousAgent,
 } from "@/domain/agents/ports.ts";
 import type {
+  AgentMemoryGraphRepository,
   AiMemoryRepository,
   CryptoNewsAndSocialGateway,
   SolanaTransferBuilder,
+  TextEmbeddingGenerator,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
 import type {
@@ -76,6 +82,8 @@ export interface AutonomousAgentToolDependencies {
   readonly predictionService?: PredictionMarketApplicationService | undefined;
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
+  readonly memoryGraph?: AgentMemoryGraphRepository | undefined;
+  readonly embeddingGenerator?: TextEmbeddingGenerator | undefined;
   readonly onToolCardProduced?: ((card: TxExecutedCardContract | AgentWalletInfoCardContract | AgentAlertCardContract) => void) | undefined;
   readonly clock: Clock;
   readonly logger: Logger;
@@ -95,6 +103,24 @@ const getWatchedWalletActivityInputSchema = z.object({
 
 const getAgentRecentActionsInputSchema = z.object({
   limit: z.number().int().min(1).max(20).describe("Number of past agent actions to recall."),
+});
+
+const agentLongTermMemoryInputSchema = z.object({
+  action: z
+    .enum(["save", "recall", "forget"])
+    .describe("Long-term RelateDB graph memory operation."),
+  topicKey: z
+    .string()
+    .trim()
+    .min(1)
+    .max(80)
+    .describe("Memory slot/topic key, e.g. 'whale/7xKX' or 'token/BONK_entry_lesson'."),
+  note: z
+    .string()
+    .trim()
+    .max(320)
+    .nullable()
+    .describe("Durable lesson/fact to save (required when action is 'save') or recall query, or null."),
 });
 
 const executeAgentSwapInputSchema = z.object({
@@ -156,6 +182,8 @@ function mapTriggerSource(
       return "wallet_activity";
     case "TWITTER_POST":
       return "twitter_post";
+    case "STRATEGY_HEARTBEAT":
+      return "market_move";
     case "AGENT_BOOT":
     case "RESUME":
       return "boot";
@@ -242,8 +270,10 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
   const allowedWalletSet = new Set<string>([agent.cdpWalletAddress, ...agent.watchWallets]);
 
   // Share the exact same research/market/intelligence tools used by interactive Chat & Voice.
+  const agentNamespace = `agent:${agent.id}`;
+
   const sharedTools = createSharedResearchTools({
-    walletId: `agent:${agent.id}`,
+    walletId: agentNamespace,
     publicKey: agent.cdpWalletAddress,
     memoryRepository: new NullAiMemoryRepository(),
     portfolioService: deps.portfolioService,
@@ -360,6 +390,110 @@ export function createAutonomousAgentTools(deps: AutonomousAgentToolDependencies
             message: item.message,
             txSignature: item.txSignature ?? null,
             createdAt: item.createdAt,
+          })),
+        };
+      },
+    }),
+
+    agentLongTermMemory: tool({
+      description:
+        "Save, recall, or forget long-term lessons, whale behavior notes, and strategy outcomes in Relate by Neo4j isolated exclusively to this agent.",
+      strict: true,
+      inputSchema: agentLongTermMemoryInputSchema,
+      execute: async ({ action, topicKey, note }) => {
+        if (deps.memoryGraph === undefined) {
+          return { ok: false, error: "Long-term graph memory is not configured." };
+        }
+
+        if (action === "save") {
+          const cleanNote = (note ?? "").trim();
+
+          if (cleanNote.length === 0) {
+            return { ok: false, error: "A non-empty note is required when saving memory." };
+          }
+
+          if (containsPotentialSecret(topicKey) || containsPotentialSecret(cleanNote)) {
+            return {
+              ok: false,
+              error: "Secrets, mnemonics, and private keys cannot be stored in memory.",
+            };
+          }
+
+          await recordExplicitGraphMemory({
+            memoryGraph: deps.memoryGraph,
+            embeddingGenerator: deps.embeddingGenerator,
+            walletId: agentNamespace,
+            key: topicKey,
+            serializedValue: cleanNote,
+            occurredAt: deps.clock.nowDate(),
+            logger: deps.logger,
+          });
+
+          return { ok: true, saved: true, topicKey };
+        }
+
+        if (action === "forget") {
+          const cleanSlot = topicKey.trim();
+
+          const closed = await deps.memoryGraph.closeSlot({
+            walletId: agentNamespace,
+            slot: cleanSlot,
+            closedAt: deps.clock.nowDate(),
+          });
+
+          if (!closed.ok) {
+            return { ok: false, error: closed.error.message };
+          }
+
+          if (closed.value || cleanSlot.startsWith("kv/")) {
+            return { ok: true, forgotten: closed.value, topicKey: cleanSlot };
+          }
+
+          const kvSlot = `kv/${cleanSlot.toLowerCase()}`;
+
+          const kvClosed = await deps.memoryGraph.closeSlot({
+            walletId: agentNamespace,
+            slot: kvSlot,
+            closedAt: deps.clock.nowDate(),
+          });
+
+          if (!kvClosed.ok) {
+            return { ok: false, error: kvClosed.error.message };
+          }
+
+          return { ok: true, forgotten: kvClosed.value, topicKey: kvSlot };
+        }
+
+        const queryText = (note ?? topicKey).trim();
+        let queryVector: readonly number[] | null = null;
+
+        if (deps.embeddingGenerator !== undefined && deps.embeddingGenerator.enabled) {
+          const embedRes = await deps.embeddingGenerator.embedText(queryText);
+
+          if (embedRes.ok) {
+            queryVector = embedRes.value;
+          }
+        }
+
+        const recalled = await deps.memoryGraph.recall({
+          walletId: agentNamespace,
+          queryVector,
+          queryText,
+          limit: 8,
+        });
+
+        if (!recalled.ok) {
+          return { ok: false, error: recalled.error.message };
+        }
+
+        return {
+          ok: true,
+          facts: recalled.value.map((fact) => ({
+            id: fact.id,
+            slot: fact.slot,
+            text: fact.text,
+            score: fact.score,
+            recordedAt: fact.recordedAt,
           })),
         };
       },

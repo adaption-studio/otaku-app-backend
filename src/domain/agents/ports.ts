@@ -21,6 +21,7 @@ export type AgentSignalType =
   | "AGENT_BOOT"
   | "WALLET_ACTIVITY"
   | "TWITTER_POST"
+  | "STRATEGY_HEARTBEAT"
   | "USER_MESSAGE"
   | "MANUAL_PROMPT"
   | "CORRECTION"
@@ -120,6 +121,7 @@ export interface AgentRepository {
   listByOwner(ownerWalletId: string): Promise<readonly AutonomousAgent[]>;
   findActiveWatchingAddresses(addresses: readonly string[]): Promise<readonly AutonomousAgent[]>;
   listAllActiveMonitoredAddresses(): Promise<readonly string[]>;
+  listActiveAgents(): Promise<readonly AutonomousAgent[]>;
   listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]>;
   updateStatus(input: UpdateAgentStatusInput): Promise<Option<AutonomousAgent>>;
   touchLastActive(agentId: string, timestampIso: string): Promise<void>;
