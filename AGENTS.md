@@ -8,8 +8,8 @@ Every contributor and AI coding agent MUST read and obey these rules before writ
 
 ## 1. Product Scope & Open-Source Standards
 
-- **100% Non-Custodial**: Private keys, BIP-39 mnemonics, Seed Vault tokens, and signing buffers exist exclusively inside the mobile device's hardware keystore (StrongBox / TEE). This backend **never** accepts, generates, logs, caches, or stores user private keys or raw signing secrets.
-- **Excluded Scope**: Autonomous on-chain agent deployment (`/api/v1/agents*`) is intentionally excluded from this backend. AI capabilities are strictly non-custodial chat, voice/screen assistant streaming, token analysis, and user memory (`/api/v1/chat`, `/api/v1/chats*`, `/api/v1/ai/memory`).
+- **100% Non-Custodial User Seed Vault**: User private keys, BIP-39 mnemonics, Seed Vault tokens, and primary wallet signing buffers exist exclusively inside the mobile device's hardware keystore (StrongBox / TEE). This backend **never** accepts, generates, logs, caches, or stores user Seed Vault private keys.
+- **Autonomous Agent Server Wallets (`/api/v1/agents*`)**: User-deployed autonomous monitoring/trading agents run inside `otaku-worker` as lightweight coroutines dispatched via Redis Streams, Helius webhooks, CoinGecko intelligence, Jupiter Swap v2, and Vercel AI SDK v7. Each agent is provisioned an isolated **Coinbase CDP Server Wallet** (`@coinbase/cdp-sdk`), strictly separate from the user's non-custodial wallet, with JWT-enforced withdrawals back to the owner's public key only. AI assistant chat/voice remains `/api/v1/chat`, `/api/v1/chats*`, `/api/v1/ai/voice`, and `/api/v1/ai/memory`.
 - **Open-Source Hygiene**:
   - Zero hardcoded API keys, RPC URLs with embedded tokens, webhook secrets, internal IPs, or personal data anywhere in source, tests, fixtures, or commit history.
   - Every environment variable must be documented in `.env.example` with safe placeholder values and validated at startup.

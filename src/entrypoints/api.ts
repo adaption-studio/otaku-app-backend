@@ -1,3 +1,4 @@
+import { AgentApplicationService } from "@/application/agents/agentUseCases.ts";
 import { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { DappDirectoryApplicationService } from "@/application/dapps/dappUseCases.ts";
@@ -18,6 +19,9 @@ import { TriggerOrderApplicationService } from "@/application/trigger/triggerUse
 import { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { CdpAgentWalletGateway } from "@/infrastructure/agents/cdpAgentWalletGateway.ts";
+import { PostgresAgentRepository } from "@/infrastructure/agents/postgresAgentRepository.ts";
+import { RedisStreamAgentSignalQueue } from "@/infrastructure/agents/redisAgentSignalQueue.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
@@ -130,12 +134,14 @@ function bootApi(): void {
 
   const heliusClient = new HeliusDasAndWebhookClient(config.solanaRpc, config.heliusWebhook, logger);
   const webhookRegistry = new PostgresWebhookAddressRegistryRepository(sql);
+  const agentRepository = new PostgresAgentRepository(sql);
 
   const heliusWebhookSync = new HeliusWebhookSyncService({
     enabled: config.heliusWebhook.enabled,
     targetWebhookUrl: config.heliusWebhook.targetWebhookUrl,
     webhookSecret: config.solanaWebhookSecret,
     registry: webhookRegistry,
+    getExtraAddresses: () => agentRepository.listAllActiveMonitoredAddresses(),
     gateway: heliusClient,
     logger,
   });
@@ -335,6 +341,22 @@ function bootApi(): void {
       ? new RedisStreamMemoryExtractionQueue(redisQueue, logger)
       : undefined;
 
+  const solanaTransferBuilder = new SolanaRpcTransferBuilder(solanaRpcUpstream);
+
+  const agentService = new AgentApplicationService({
+    agentRepository,
+    walletGateway: new CdpAgentWalletGateway(config.cdp, logger),
+    signalQueue: new RedisStreamAgentSignalQueue(redisQueue, logger),
+    transferBuilder: solanaTransferBuilder,
+    transactionBroadcaster: rpcProxyService,
+    onAddressesChanged: () => {
+      heliusWebhookSync.scheduleSync();
+    },
+    eventPublisher: realtimeHub,
+    clock,
+    logger,
+  });
+
   const aiChatService = new AiChatApplicationService({
     modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
     maxSteps: config.ai.maxSteps,
@@ -350,7 +372,7 @@ function bootApi(): void {
     perpsService,
     triggerService,
     yieldService,
-    transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
+    transferBuilder: solanaTransferBuilder,
     transactionGateway: heliusClient,
     newsSocialGateway: new HttpCryptoNewsAndSocialClient(config.socialFeed, logger, {
       cache,
@@ -402,6 +424,7 @@ function bootApi(): void {
       perpsService,
       triggerService,
       yieldService,
+      agentService,
       realtimeHub,
       voiceAgentHub,
     },

@@ -1,5 +1,7 @@
 import type { BunRequest } from "bun";
+import { z } from "zod";
 
+import type { AgentApplicationService } from "@/application/agents/agentUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import type {
   AccessTokenRevocationStore,
@@ -12,8 +14,11 @@ import { AppError } from "@/shared/errors.ts";
 import { createAppErrorResponse, createSecuredJsonResponse } from "@/transport/http/envelope.ts";
 import { authenticateBearerRequest, enforceRateLimit } from "@/transport/http/requestGuards.ts";
 
+const portfolioAgentIdSchema = z.string().trim().uuid();
+
 export interface PortfolioAndWalletRoutesDependencies {
   readonly portfolioService: PortfolioApplicationService;
+  readonly agentService?: AgentApplicationService | undefined;
   readonly accessTokenService: AccessTokenService;
   readonly revocationStore: AccessTokenRevocationStore;
   readonly rateLimiter: RateLimiter;
@@ -57,10 +62,41 @@ export function buildPortfolioAndWalletRoutes(deps: PortfolioAndWalletRoutesDepe
         const url = new URL(request.url);
         const bypassCache = url.searchParams.get("no_cache") === "true";
         const currency = url.searchParams.get("currency") ?? undefined;
+        const requestedAgentId = url.searchParams.get("agentId")?.trim();
+
+        let targetWalletId = authResult.value.walletId;
+        let targetPublicKey = authResult.value.publicKey;
+
+        if (requestedAgentId !== undefined && requestedAgentId.length > 0) {
+          const idCheck = portfolioAgentIdSchema.safeParse(requestedAgentId);
+
+          if (!idCheck.success) {
+            return createAppErrorResponse(
+              AppError.validation("Invalid agent identifier."),
+              headerPolicy,
+            );
+          }
+
+          if (deps.agentService === undefined) {
+            return createAppErrorResponse(AppError.notFound("Agent not found."), headerPolicy);
+          }
+
+          const resolvedAddress = await deps.agentService.resolveOwnedAgentWalletAddress(
+            idCheck.data,
+            authResult.value.walletId,
+          );
+
+          if (!resolvedAddress.present) {
+            return createAppErrorResponse(AppError.notFound("Agent not found."), headerPolicy);
+          }
+
+          targetWalletId = `agent:${idCheck.data}`;
+          targetPublicKey = resolvedAddress.value;
+        }
 
         const portfolioResult = await deps.portfolioService.getUnifiedPortfolio({
-          walletId: authResult.value.walletId,
-          publicKey: authResult.value.publicKey,
+          walletId: targetWalletId,
+          publicKey: targetPublicKey,
           bypassCache,
           currency,
         });

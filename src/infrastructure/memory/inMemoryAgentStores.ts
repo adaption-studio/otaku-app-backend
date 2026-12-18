@@ -1,0 +1,309 @@
+import type {
+  AgentActionRecord,
+  AgentRepository,
+  AgentSignalJob,
+  AgentSignalQueue,
+  AgentWalletGateway,
+  AutonomousAgent,
+  CreateAgentRecordInput,
+  ProvisionedAgentWallet,
+  RecordAgentActionInput,
+  StreamAgentSignalEnvelope,
+  UpdateAgentStatusInput,
+} from "@/domain/agents/ports.ts";
+import { encodeBase58 } from "@/security/base58.ts";
+import type { AppError } from "@/shared/errors.ts";
+import { none, ok, some, type Option, type Result } from "@/shared/result.ts";
+
+export class InMemoryAgentRepository implements AgentRepository {
+  readonly #agents = new Map<string, AutonomousAgent>();
+  readonly #actions = new Map<string, AgentActionRecord[]>();
+  readonly deletedAuditLog: Array<{
+    readonly agentId: string;
+    readonly ownerWalletId: string;
+    readonly reason: string;
+  }> = [];
+
+  async create(input: CreateAgentRecordInput): Promise<AutonomousAgent> {
+    const nowIso = new Date().toISOString();
+
+    const record: AutonomousAgent = {
+      id: input.id,
+      ownerWalletId: input.ownerWalletId,
+      ownerPublicKey: input.ownerPublicKey,
+      name: input.name,
+      systemInstruction: input.systemInstruction,
+      cdpWalletId: input.cdpWalletId,
+      cdpWalletAddress: input.cdpWalletAddress,
+      status: input.status,
+      deploymentUiLabel: input.deploymentUiLabel,
+      watchWallets: [...input.watchWallets],
+      watchTwitter: [...input.watchTwitter],
+      taskConfig: input.taskConfig,
+      aiModel: input.aiModel,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastActiveAt: undefined,
+    };
+
+    this.#agents.set(record.id, record);
+    this.#actions.set(record.id, []);
+
+    return record;
+  }
+
+  async findById(agentId: string): Promise<Option<AutonomousAgent>> {
+    const found = this.#agents.get(agentId);
+
+    return found !== undefined ? some(found) : none();
+  }
+
+  async findByIdForOwner(
+    agentId: string,
+    ownerWalletId: string,
+  ): Promise<Option<AutonomousAgent>> {
+    const found = this.#agents.get(agentId);
+
+    if (found === undefined || found.ownerWalletId !== ownerWalletId) {
+      return none();
+    }
+
+    return some(found);
+  }
+
+  async listByOwner(ownerWalletId: string): Promise<readonly AutonomousAgent[]> {
+    const owned: AutonomousAgent[] = [];
+
+    for (const agent of this.#agents.values()) {
+      if (agent.ownerWalletId === ownerWalletId) {
+        owned.push(agent);
+      }
+    }
+
+    owned.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return owned;
+  }
+
+  async findActiveWatchingAddresses(
+    addresses: readonly string[],
+  ): Promise<readonly AutonomousAgent[]> {
+    if (addresses.length === 0) {
+      return [];
+    }
+
+    const addressSet = new Set(addresses);
+    const matching: AutonomousAgent[] = [];
+
+    for (const agent of this.#agents.values()) {
+      if (agent.status !== "active") {
+        continue;
+      }
+
+      const matchesSelf = addressSet.has(agent.cdpWalletAddress);
+      const matchesWatch = agent.watchWallets.some((w) => addressSet.has(w));
+
+      if (matchesSelf || matchesWatch) {
+        matching.push(agent);
+      }
+    }
+
+    return matching;
+  }
+
+  async listAllActiveMonitoredAddresses(): Promise<readonly string[]> {
+    const addresses = new Set<string>();
+
+    for (const agent of this.#agents.values()) {
+      if (agent.status !== "active") {
+        continue;
+      }
+
+      addresses.add(agent.cdpWalletAddress);
+
+      for (const watch of agent.watchWallets) {
+        addresses.add(watch);
+      }
+    }
+
+    return [...addresses];
+  }
+
+  async listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]> {
+    const matching: AutonomousAgent[] = [];
+
+    for (const agent of this.#agents.values()) {
+      if (agent.status === "active" && agent.watchTwitter.length > 0) {
+        matching.push(agent);
+      }
+    }
+
+    return matching;
+  }
+
+  async updateStatus(input: UpdateAgentStatusInput): Promise<Option<AutonomousAgent>> {
+    const found = this.#agents.get(input.agentId);
+
+    if (found === undefined || found.ownerWalletId !== input.ownerWalletId) {
+      return none();
+    }
+
+    const updated: AutonomousAgent = {
+      ...found,
+      status: input.status,
+      deploymentUiLabel: input.deploymentUiLabel,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.#agents.set(updated.id, updated);
+
+    return some(updated);
+  }
+
+  async touchLastActive(agentId: string, timestampIso: string): Promise<void> {
+    const found = this.#agents.get(agentId);
+
+    if (found === undefined) {
+      return;
+    }
+
+    this.#agents.set(agentId, {
+      ...found,
+      lastActiveAt: timestampIso,
+      updatedAt: timestampIso,
+    });
+  }
+
+  async recordAction(input: RecordAgentActionInput): Promise<AgentActionRecord> {
+    const action: AgentActionRecord = {
+      id: input.id,
+      agentId: input.agentId,
+      ownerWalletId: input.ownerWalletId,
+      actionType: input.actionType,
+      message: input.message,
+      txSignature: input.txSignature,
+      metadata: input.metadata,
+      createdAt: new Date().toISOString(),
+    };
+
+    const existing = this.#actions.get(input.agentId) ?? [];
+
+    existing.unshift(action);
+    this.#actions.set(input.agentId, existing);
+
+    return action;
+  }
+
+  async listActionsForOwner(
+    agentId: string,
+    ownerWalletId: string,
+    limit: number,
+  ): Promise<readonly AgentActionRecord[]> {
+    const found = this.#agents.get(agentId);
+
+    if (found === undefined || found.ownerWalletId !== ownerWalletId) {
+      return [];
+    }
+
+    return (this.#actions.get(agentId) ?? []).slice(0, limit);
+  }
+
+  async deleteWithAudit(
+    agentId: string,
+    ownerWalletId: string,
+    reason: string,
+  ): Promise<boolean> {
+    const found = this.#agents.get(agentId);
+
+    if (found === undefined || found.ownerWalletId !== ownerWalletId) {
+      return false;
+    }
+
+    this.#agents.delete(agentId);
+    this.#actions.delete(agentId);
+    this.deletedAuditLog.push({ agentId, ownerWalletId, reason });
+
+    return true;
+  }
+}
+
+export class FakeAgentWalletGateway implements AgentWalletGateway {
+  readonly provisioned: ProvisionedAgentWallet[] = [];
+  readonly signedRequests: Array<{ readonly address: string; readonly idempotencyKey: string }> = [];
+  #counter = 1;
+
+  async provisionWallet(input: {
+    readonly agentId: string;
+    readonly ownerPublicKey: string;
+    readonly agentName: string;
+  }): Promise<Result<ProvisionedAgentWallet, AppError>> {
+    const seedBytes = new Uint8Array(32);
+
+    seedBytes.fill(this.#counter % 250 || 1);
+    seedBytes[31] = (this.#counter * 7) % 255;
+    this.#counter += 1;
+
+    const walletAddress = encodeBase58(seedBytes);
+
+    const wallet: ProvisionedAgentWallet = {
+      cdpWalletId: `cdp:${input.agentId}`,
+      walletAddress,
+    };
+
+    this.provisioned.push(wallet);
+
+    return ok(wallet);
+  }
+
+  async signTransaction(input: {
+    readonly address: string;
+    readonly unsignedTransactionBase64: string;
+    readonly idempotencyKey: string;
+  }): Promise<Result<string, AppError>> {
+    this.signedRequests.push({
+      address: input.address,
+      idempotencyKey: input.idempotencyKey,
+    });
+
+    return ok(input.unsignedTransactionBase64);
+  }
+}
+
+export class InMemoryAgentSignalQueue implements AgentSignalQueue {
+  readonly enqueued: AgentSignalJob[] = [];
+  readonly ackedMessageIds: string[] = [];
+  #cursor = 0;
+
+  async enqueue(job: AgentSignalJob): Promise<void> {
+    this.enqueued.push(job);
+  }
+
+  async ensureConsumerGroup(): Promise<void> {}
+
+  async readNextBatch(
+    _consumerName: string,
+    count: number,
+    _blockMs: number,
+  ): Promise<readonly StreamAgentSignalEnvelope[]> {
+    const batch: StreamAgentSignalEnvelope[] = [];
+
+    while (this.#cursor < this.enqueued.length && batch.length < count) {
+      const job = this.enqueued[this.#cursor];
+
+      if (job !== undefined) {
+        batch.push({
+          messageId: `mem-${this.#cursor}`,
+          job,
+        });
+      }
+
+      this.#cursor += 1;
+    }
+
+    return batch;
+  }
+
+  async acknowledge(messageId: string): Promise<void> {
+    this.ackedMessageIds.push(messageId);
+  }
+}

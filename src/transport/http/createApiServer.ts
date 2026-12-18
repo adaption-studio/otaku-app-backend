@@ -1,3 +1,4 @@
+import type { AgentApplicationService } from "@/application/agents/agentUseCases.ts";
 import type { AiChatApplicationService } from "@/application/ai/aiChatUseCases.ts";
 import type { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import type { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
@@ -30,6 +31,7 @@ import {
   createEmptyCorsResponse,
   createSecuredJsonResponse,
 } from "@/transport/http/envelope.ts";
+import { buildAgentRoutes } from "@/transport/http/routes/agentRoutes.ts";
 import { buildAiRoutes } from "@/transport/http/routes/aiRoutes.ts";
 import { buildAuthRoutes } from "@/transport/http/routes/authRoutes.ts";
 import { buildCleanupRoutes } from "@/transport/http/routes/cleanupRoutes.ts";
@@ -77,6 +79,7 @@ export interface TradingAndWalletHttpServices {
   readonly perpsService?: PerpsApplicationService | undefined;
   readonly triggerService?: TriggerOrderApplicationService | undefined;
   readonly yieldService?: YieldApplicationService | undefined;
+  readonly agentService?: AgentApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
   readonly voiceAgentHub?: VoiceAgentHub | undefined;
 }
@@ -309,6 +312,7 @@ export function createApiServer(
     phase1 !== undefined && trading?.portfolioService !== undefined
       ? buildPortfolioAndWalletRoutes({
           portfolioService: trading.portfolioService,
+          agentService: trading.agentService,
           accessTokenService: phase1.accessTokenService,
           revocationStore: phase1.revocationStore,
           rateLimiter: phase1.rateLimiter,
@@ -333,6 +337,7 @@ export function createApiServer(
     phase1 !== undefined && trading?.portfolioService !== undefined
       ? buildWebhookRoutes({
           portfolioService: trading.portfolioService,
+          agentService: trading.agentService,
           solanaWebhookSecret: config.solanaWebhookSecret,
           rateLimiter: phase1.rateLimiter,
           logger,
@@ -376,6 +381,19 @@ export function createApiServer(
         })
       : undefined;
 
+  const agentRoutes =
+    phase1 !== undefined && trading?.agentService !== undefined
+      ? buildAgentRoutes({
+          agentService: trading.agentService,
+          accessTokenService: phase1.accessTokenService,
+          revocationStore: phase1.revocationStore,
+          idempotencyStore: phase1.idempotencyStore,
+          rateLimiter: phase1.rateLimiter,
+          logger,
+          buildHeaderPolicy,
+        })
+      : undefined;
+
   const domainRoutes = {
     ...phase1Routes,
     ...profileRoutes,
@@ -393,6 +411,7 @@ export function createApiServer(
     ...dappRoutes,
     ...pushRoutes,
     ...aiRoutes,
+    ...agentRoutes,
   };
 
   const server = Bun.serve<ApiSocketData>({

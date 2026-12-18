@@ -1,0 +1,154 @@
+import type { AppError } from "@/shared/errors.ts";
+import type { JsonObject } from "@/shared/json.ts";
+import type { Option } from "@/shared/result.ts";
+import type { Result } from "@/shared/result.ts";
+
+export type AgentDeploymentStatus = "deploying" | "active" | "stopped" | "failed";
+
+export type AgentActionType =
+  | "thought"
+  | "buy"
+  | "sell"
+  | "swap"
+  | "transfer"
+  | "signal"
+  | "alert"
+  | "error"
+  | "lifecycle"
+  | "withdraw";
+
+export type AgentSignalType =
+  | "AGENT_BOOT"
+  | "WALLET_ACTIVITY"
+  | "TWITTER_POST"
+  | "USER_MESSAGE"
+  | "MANUAL_PROMPT"
+  | "CORRECTION"
+  | "STOP"
+  | "RESUME";
+
+export interface AutonomousAgent {
+  readonly id: string;
+  readonly ownerWalletId: string;
+  readonly ownerPublicKey: string;
+  readonly name: string;
+  readonly systemInstruction: string;
+  readonly cdpWalletId: string;
+  readonly cdpWalletAddress: string;
+  readonly status: AgentDeploymentStatus;
+  readonly deploymentUiLabel: string;
+  readonly watchWallets: readonly string[];
+  readonly watchTwitter: readonly string[];
+  readonly taskConfig: JsonObject;
+  readonly aiModel: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastActiveAt: string | undefined;
+}
+
+export interface AgentActionRecord {
+  readonly id: string;
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly actionType: AgentActionType;
+  readonly message: string;
+  readonly txSignature: string | undefined;
+  readonly metadata: JsonObject;
+  readonly createdAt: string;
+}
+
+export interface AgentSignalJob {
+  readonly signalId: string;
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly type: AgentSignalType;
+  readonly summary: string;
+  readonly payload: JsonObject;
+  readonly createdAtMs: number;
+}
+
+export interface StreamAgentSignalEnvelope {
+  readonly messageId: string;
+  readonly job: AgentSignalJob;
+}
+
+export interface ProvisionedAgentWallet {
+  readonly cdpWalletId: string;
+  readonly walletAddress: string;
+}
+
+export interface CreateAgentRecordInput {
+  readonly id: string;
+  readonly ownerWalletId: string;
+  readonly ownerPublicKey: string;
+  readonly name: string;
+  readonly systemInstruction: string;
+  readonly cdpWalletId: string;
+  readonly cdpWalletAddress: string;
+  readonly status: AgentDeploymentStatus;
+  readonly deploymentUiLabel: string;
+  readonly watchWallets: readonly string[];
+  readonly watchTwitter: readonly string[];
+  readonly taskConfig: JsonObject;
+  readonly aiModel: string;
+}
+
+export interface RecordAgentActionInput {
+  readonly id: string;
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly actionType: AgentActionType;
+  readonly message: string;
+  readonly txSignature?: string | undefined;
+  readonly metadata: JsonObject;
+}
+
+export interface UpdateAgentStatusInput {
+  readonly agentId: string;
+  readonly ownerWalletId: string;
+  readonly status: AgentDeploymentStatus;
+  readonly deploymentUiLabel: string;
+}
+
+export interface AgentRepository {
+  create(input: CreateAgentRecordInput): Promise<AutonomousAgent>;
+  findById(agentId: string): Promise<Option<AutonomousAgent>>;
+  findByIdForOwner(agentId: string, ownerWalletId: string): Promise<Option<AutonomousAgent>>;
+  listByOwner(ownerWalletId: string): Promise<readonly AutonomousAgent[]>;
+  findActiveWatchingAddresses(addresses: readonly string[]): Promise<readonly AutonomousAgent[]>;
+  listAllActiveMonitoredAddresses(): Promise<readonly string[]>;
+  listActiveWithWatchTwitter(): Promise<readonly AutonomousAgent[]>;
+  updateStatus(input: UpdateAgentStatusInput): Promise<Option<AutonomousAgent>>;
+  touchLastActive(agentId: string, timestampIso: string): Promise<void>;
+  recordAction(input: RecordAgentActionInput): Promise<AgentActionRecord>;
+  listActionsForOwner(
+    agentId: string,
+    ownerWalletId: string,
+    limit: number,
+  ): Promise<readonly AgentActionRecord[]>;
+  deleteWithAudit(agentId: string, ownerWalletId: string, reason: string): Promise<boolean>;
+}
+
+export interface AgentWalletGateway {
+  provisionWallet(input: {
+    readonly agentId: string;
+    readonly ownerPublicKey: string;
+    readonly agentName: string;
+  }): Promise<Result<ProvisionedAgentWallet, AppError>>;
+  signTransaction(input: {
+    readonly address: string;
+    readonly unsignedTransactionBase64: string;
+    readonly idempotencyKey: string;
+  }): Promise<Result<string, AppError>>;
+}
+
+export interface AgentSignalQueue {
+  enqueue(job: AgentSignalJob): Promise<void>;
+  ensureConsumerGroup(): Promise<void>;
+  readNextBatch(
+    consumerName: string,
+    count: number,
+    blockMs: number,
+  ): Promise<readonly StreamAgentSignalEnvelope[]>;
+  acknowledge(messageId: string): Promise<void>;
+}

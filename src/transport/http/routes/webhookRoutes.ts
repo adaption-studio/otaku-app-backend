@@ -2,6 +2,10 @@ import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 import type {
+  AgentApplicationService,
+  AgentWebhookNotice,
+} from "@/application/agents/agentUseCases.ts";
+import type {
   InboundWebhookTransactionNotice,
   PortfolioApplicationService,
 } from "@/application/portfolio/portfolioUseCases.ts";
@@ -21,6 +25,8 @@ const WEBHOOK_MAX_BODY_BYTES = 256 * 1024;
 
 const heliusEnhancedWebhookEventSchema = z.object({
   signature: z.string().min(32).max(128),
+  type: z.string().optional(),
+  description: z.string().optional(),
   feePayer: z.string().optional(),
   accountData: z
     .array(
@@ -51,6 +57,7 @@ const heliusWebhookPayloadSchema = z.array(heliusEnhancedWebhookEventSchema).max
 
 export interface WebhookRoutesDependencies {
   readonly portfolioService: PortfolioApplicationService;
+  readonly agentService?: AgentApplicationService | undefined;
   readonly solanaWebhookSecret: string;
   readonly rateLimiter: RateLimiter;
   readonly logger: Logger;
@@ -175,6 +182,7 @@ export function buildWebhookRoutes(deps: WebhookRoutesDependencies) {
         }
 
         let notices: InboundWebhookTransactionNotice[];
+        let agentNotices: AgentWebhookNotice[];
 
         try {
           const parsed = heliusWebhookPayloadSchema.safeParse(JSON.parse(rawBodyResult.value));
@@ -187,11 +195,20 @@ export function buildWebhookRoutes(deps: WebhookRoutesDependencies) {
           }
 
           notices = [];
+          agentNotices = [];
 
           for (const event of parsed.data) {
+            const touchedAddresses = extractTouchedAddresses(event);
+
             notices.push({
               signature: event.signature,
-              touchedAddresses: extractTouchedAddresses(event),
+              touchedAddresses,
+            });
+            agentNotices.push({
+              signature: event.signature,
+              touchedAddresses,
+              transactionType: event.type,
+              description: event.description,
             });
           }
         } catch {
@@ -203,12 +220,18 @@ export function buildWebhookRoutes(deps: WebhookRoutesDependencies) {
 
         const summary = await deps.portfolioService.handleInboundSolanaWebhook(notices);
 
+        const agentFanout =
+          deps.agentService !== undefined
+            ? await deps.agentService.handleHeliusWebhookNotices(agentNotices)
+            : { matchedAgents: 0, enqueuedSignals: 0 };
+
         return createSecuredJsonResponse({
           status: 200,
           body: {
             success: true,
             processedTransactions: summary.processedTransactions,
             invalidatedWallets: summary.invalidatedWallets,
+            agentSignalsEnqueued: agentFanout.enqueuedSignals,
             requestId: headerPolicy.requestId,
           },
           headerPolicy,

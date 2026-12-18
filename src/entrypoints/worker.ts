@@ -1,16 +1,30 @@
+import { AgentCoroutineRunnerService } from "@/application/agents/agentCoroutineRunner.ts";
 import { AgentMemoryExtractionService } from "@/application/ai/memoryExtractionService.ts";
+import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import { HeliusWebhookSyncService } from "@/application/portfolio/heliusWebhookSyncService.ts";
+import { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
+import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
+import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
+import { CdpAgentWalletGateway } from "@/infrastructure/agents/cdpAgentWalletGateway.ts";
+import { PostgresAgentRepository } from "@/infrastructure/agents/postgresAgentRepository.ts";
+import { RedisStreamAgentSignalQueue } from "@/infrastructure/agents/redisAgentSignalQueue.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
+import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
+import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
+import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
 import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
 import { createSqlClient } from "@/infrastructure/postgres/createSqlClient.ts";
 import { PostgresPushTokenRepository } from "@/infrastructure/postgres/postgresDappAndPushRepositories.ts";
-import { PostgresWebhookAddressRegistryRepository } from "@/infrastructure/postgres/postgresPortfolioAndWebhookRepositories.ts";
+import {
+  PostgresBalanceSnapshotRepository,
+  PostgresWebhookAddressRegistryRepository,
+} from "@/infrastructure/postgres/postgresPortfolioAndWebhookRepositories.ts";
 import { PostgresUserProfileRepository } from "@/infrastructure/postgres/postgresProfileRepository.ts";
 import { HttpExpoPushDeliveryGateway } from "@/infrastructure/push/expoPushClient.ts";
 import { createRedisClient } from "@/infrastructure/redis/createRedisClient.ts";
@@ -18,6 +32,10 @@ import { RedisKeyValueCache } from "@/infrastructure/redis/redisKeyValueCache.ts
 import { RedisStreamMemoryExtractionQueue } from "@/infrastructure/redis/redisMemoryQueue.ts";
 import { RedisStreamPushNotificationQueue } from "@/infrastructure/redis/redisPushQueue.ts";
 import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndWebhookClient.ts";
+import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
+import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
+import { SolanaRpcTransferBuilder } from "@/infrastructure/solana/solanaTransferBuilder.ts";
+import { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
 
 function bootWorker(): void {
   const logger = new StructuredJsonLogger();
@@ -72,13 +90,93 @@ function bootWorker(): void {
 
   const heliusClient = new HeliusDasAndWebhookClient(config.solanaRpc, config.heliusWebhook, logger);
   const webhookRegistry = new PostgresWebhookAddressRegistryRepository(sql);
+  const agentRepository = new PostgresAgentRepository(sql);
 
   const heliusWebhookSync = new HeliusWebhookSyncService({
     enabled: config.heliusWebhook.enabled,
     targetWebhookUrl: config.heliusWebhook.targetWebhookUrl,
     webhookSecret: config.solanaWebhookSecret,
     registry: webhookRegistry,
+    getExtraAddresses: () => agentRepository.listAllActiveMonitoredAddresses(),
     gateway: heliusClient,
+    logger,
+  });
+
+  const solanaRpcUpstream = new HttpSolanaRpcUpstream(config.solanaRpc, logger);
+
+  const rpcTokenService = new ScopedRpcTokenService(
+    { secret: config.rpcTokenSecret, ttlSeconds: 300 },
+    clock,
+  );
+
+  const rpcProxyService = new SolanaRpcProxyService({
+    publicBaseUrl: config.publicBaseUrl,
+    upstream: solanaRpcUpstream,
+    tokenService: rpcTokenService,
+    clock,
+  });
+
+  const coingeckoMarketClient = new CoinGeckoAndJupiterMarketClient(
+    config.coingecko,
+    config.jupiter,
+    logger,
+  );
+
+  const profileRepository = new PostgresUserProfileRepository(sql);
+
+  const portfolioService = new PortfolioApplicationService({
+    holdingsGateway: heliusClient,
+    priceGateway: coingeckoMarketClient,
+    nftCollectionGateway: coingeckoMarketClient,
+    historyGateway: heliusClient,
+    domainResolver: new OnChainSnsDomainResolver(solanaRpcUpstream, logger),
+    snapshotRepository: new PostgresBalanceSnapshotRepository(sql),
+    webhookRegistry,
+    cache,
+    clock,
+    logger,
+    profileRepository,
+    pushQueue,
+  });
+
+  const tokenIntelligence = new CoinGeckoHeliusTokenIntelligenceClient(
+    config.coingecko,
+    config.jupiter,
+    solanaRpcUpstream,
+    logger,
+  );
+
+  const marketService = new MarketDiscoveryApplicationService({
+    gateway: coingeckoMarketClient,
+    tokenDetailsGateway: tokenIntelligence,
+    cache,
+    logger,
+    fxRateResolver: portfolioService,
+  });
+
+  const swapService = new SwapApplicationService({
+    jupiterGateway: new HttpJupiterSwapGateway(config.jupiter),
+    transactionBroadcaster: rpcProxyService,
+    cache,
+  });
+
+  const agentSignalQueue = new RedisStreamAgentSignalQueue(redisQueue, logger);
+
+  const agentRunner = new AgentCoroutineRunnerService({
+    agentRepository,
+    walletGateway: new CdpAgentWalletGateway(config.cdp, logger),
+    signalQueue: agentSignalQueue,
+    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+    portfolioService,
+    marketService,
+    tokenIntelligence,
+    swapService,
+    transactionBroadcaster: rpcProxyService,
+    pushQueue,
+    transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
+    newsSocialGateway: socialFeedClient,
+    cache,
+    clock,
     logger,
   });
 
@@ -176,6 +274,58 @@ function bootWorker(): void {
       });
     });
   }
+
+  const runAgentSignalLoop = async (): Promise<void> => {
+    await agentSignalQueue.ensureConsumerGroup();
+
+    while (running) {
+      const batch = await agentSignalQueue.readNextBatch(consumerName, 10, 2_000);
+
+      for (const envelope of batch) {
+        const outcome = await agentRunner.processSignal(envelope.job);
+
+        await agentSignalQueue.acknowledge(envelope.messageId);
+
+        logger.info({
+          event: "worker.agent_signal_processed",
+          detail: `agentId=${envelope.job.agentId} type=${envelope.job.type} processed=${String(outcome.processed)} reason=${outcome.reason}`,
+        });
+      }
+    }
+  };
+
+  void runAgentSignalLoop().catch((error) => {
+    logger.error({
+      event: "worker.agent_signal_consumer_crashed",
+      detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    });
+  });
+
+  const agentTwitterCron = Bun.cron(
+    "*/5 * * * *",
+    async () => {
+      if (config.socialFeed.twitterProxyUrl.length === 0) {
+        return;
+      }
+
+      try {
+        const summary = await agentRunner.pollWatchedTwitterAccounts();
+
+        if (summary.enqueuedSignals > 0) {
+          logger.info({
+            event: "worker.agent_twitter_polled",
+            detail: `agents=${String(summary.polledAgents)} handles=${String(summary.polledHandles)} signals=${String(summary.enqueuedSignals)}`,
+          });
+        }
+      } catch (error) {
+        logger.warn({
+          event: "worker.agent_twitter_poll_failed",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    { tz: "UTC" },
+  );
 
   const heartbeatCron = Bun.cron(
     "*/5 * * * *",
@@ -296,6 +446,7 @@ function bootWorker(): void {
     newsRefreshCron.stop();
     kolRefreshCron.stop();
     memoryPruneCron.stop();
+    agentTwitterCron.stop();
     heliusWebhookSync.stop();
     redisCache.close();
     redisQueue.close();

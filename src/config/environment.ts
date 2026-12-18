@@ -65,6 +65,9 @@ export interface EnvironmentVariablesInput {
   readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
   readonly TWITTER_PROXY_URL?: string | undefined;
   readonly TWITTER_PROXY_PATH_PREFIX?: string | undefined;
+  readonly CDP_API_KEY_ID?: string | undefined;
+  readonly CDP_API_KEY_SECRET?: string | undefined;
+  readonly CDP_WALLET_SECRET?: string | undefined;
 }
 
 export function loadEnvironment(): Result<AppConfig, AppError> {
@@ -124,6 +127,9 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
     TWITTER_PROXY_URL: Bun.env["TWITTER_PROXY_URL"],
     TWITTER_PROXY_PATH_PREFIX: Bun.env["TWITTER_PROXY_PATH_PREFIX"],
+    CDP_API_KEY_ID: Bun.env["CDP_API_KEY_ID"],
+    CDP_API_KEY_SECRET: Bun.env["CDP_API_KEY_SECRET"],
+    CDP_WALLET_SECRET: Bun.env["CDP_WALLET_SECRET"],
   });
 }
 
@@ -205,6 +211,13 @@ export interface SocialFeedConfig {
   readonly twitterProxyPathPrefix: string;
 }
 
+export interface CdpConfig {
+  readonly enabled: boolean;
+  readonly apiKeyId: string;
+  readonly apiKeySecret: string;
+  readonly walletSecret: string;
+}
+
 export interface AppConfig {
   readonly appEnv: RuntimeEnvironment;
   readonly port: number;
@@ -230,6 +243,7 @@ export interface AppConfig {
   readonly relate: RelateMemoryConfig;
   readonly voice: ZoomVoiceConfig;
   readonly socialFeed: SocialFeedConfig;
+  readonly cdp: CdpConfig;
   readonly jwtAccessSecret: string;
   readonly jwtIssuer: string;
   readonly jwtAudience: string;
@@ -313,6 +327,9 @@ const rawEnvSchema = z.object({
     })
     .default(""),
   TWITTER_PROXY_PATH_PREFIX: z.string().trim().default("/twitter-x-api8"),
+  CDP_API_KEY_ID: z.string().trim().default(""),
+  CDP_API_KEY_SECRET: z.string().trim().default(""),
+  CDP_WALLET_SECRET: z.string().trim().default(""),
   JWT_ACCESS_SECRET: z.string().min(MIN_SECRET_LENGTH),
   JWT_ISSUER: z.string().min(1).default("https://api.otakufinance.trade"),
   JWT_AUDIENCE: z.string().min(1).default("io.hellootaku.app"),
@@ -506,6 +523,20 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
       twitterProxyPathPrefix: data.TWITTER_PROXY_PATH_PREFIX.startsWith("/")
         ? data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")
         : `/${data.TWITTER_PROXY_PATH_PREFIX.replace(/\/+$/u, "")}`,
+    },
+    cdp: {
+      enabled:
+        data.CDP_API_KEY_ID.length > 0 &&
+        data.CDP_API_KEY_SECRET.length > 0 &&
+        data.CDP_WALLET_SECRET.length > 0 &&
+        !hasPlaceholderSecret([
+          data.CDP_API_KEY_ID,
+          data.CDP_API_KEY_SECRET,
+          data.CDP_WALLET_SECRET,
+        ]),
+      apiKeyId: data.CDP_API_KEY_ID,
+      apiKeySecret: data.CDP_API_KEY_SECRET,
+      walletSecret: data.CDP_WALLET_SECRET,
     },
     jwtAccessSecret: data.JWT_ACCESS_SECRET,
     jwtIssuer: data.JWT_ISSUER,

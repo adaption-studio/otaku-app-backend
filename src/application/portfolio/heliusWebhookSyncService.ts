@@ -14,6 +14,7 @@ export interface HeliusWebhookSyncDependencies {
   readonly targetWebhookUrl: string;
   readonly webhookSecret: string;
   readonly registry: WebhookAddressRegistryRepository;
+  readonly getExtraAddresses?: (() => Promise<readonly string[]>) | undefined;
   readonly gateway: HeliusWebhookGateway;
   readonly logger: Logger;
   readonly debounceMs?: number | undefined;
@@ -24,6 +25,7 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
   readonly #targetWebhookUrl: string;
   readonly #authHeaderValue: string;
   readonly #registry: WebhookAddressRegistryRepository;
+  readonly #getExtraAddresses: (() => Promise<readonly string[]>) | undefined;
   readonly #gateway: HeliusWebhookGateway;
   readonly #logger: Logger;
   readonly #debounceMs: number;
@@ -36,6 +38,7 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
     this.#targetWebhookUrl = deps.targetWebhookUrl;
     this.#authHeaderValue = `Bearer ${deps.webhookSecret}`;
     this.#registry = deps.registry;
+    this.#getExtraAddresses = deps.getExtraAddresses;
     this.#gateway = deps.gateway;
     this.#logger = deps.logger;
     this.#debounceMs = deps.debounceMs ?? DEFAULT_SYNC_DEBOUNCE_MS;
@@ -99,7 +102,12 @@ export class HeliusWebhookSyncService implements WalletLifecycleHook {
 
   async #runSingleSyncPass(): Promise<void> {
     try {
-      const allAddresses = await this.#registry.listAllWalletPublicKeys();
+      const walletAddresses = await this.#registry.listAllWalletPublicKeys();
+
+      const extraAddresses =
+        this.#getExtraAddresses !== undefined ? await this.#getExtraAddresses() : [];
+
+      const allAddresses = [...new Set([...walletAddresses, ...extraAddresses])];
       const existingShards = await this.#registry.listWebhookShards();
       const shardByIndex = new Map(existingShards.map((shard) => [shard.shardIndex, shard]));
 
