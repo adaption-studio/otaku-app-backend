@@ -142,7 +142,7 @@ export interface CryptoNewsArticleRecord {
   readonly summary: string;
   readonly author: string;
   readonly source: string;
-  readonly category?: "crypto" | "business" | undefined;
+  readonly category?: "crypto" | "business" | "world" | undefined;
   readonly url: string | null;
   readonly publishedAt: string;
   readonly imageUrl: string | null;

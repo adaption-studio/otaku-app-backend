@@ -267,7 +267,7 @@ const cachedNewsArticleSchema = z.object({
   summary: z.string(),
   author: z.string(),
   source: z.string(),
-  category: z.enum(["crypto", "business"]).optional(),
+  category: z.enum(["crypto", "business", "world"]).optional(),
   url: z.string().nullable(),
   publishedAt: z.string(),
   imageUrl: z.string().nullable(),
@@ -788,12 +788,19 @@ export class HttpCryptoNewsAndSocialClient implements CryptoNewsAndSocialGateway
           for (const post of res.value) {
             const sourceLabel = `@${post.authorHandle}`;
 
+            const categoryLabel =
+              account.category === "crypto"
+                ? "Crypto"
+                : account.category === "business"
+                  ? "Business"
+                  : "World";
+
             mapped.push({
               id: post.id,
               title: buildHeadlineFromPostText(sourceLabel, post.text),
               summary: post.text,
               author: post.authorName,
-              source: `${account.category === "crypto" ? "Crypto" : "Business"} • @${account.handle}`,
+              source: `${categoryLabel} • @${account.handle}`,
               category: account.category,
               url: post.tweetUrl,
               publishedAt: post.createdAt,

@@ -1,4 +1,4 @@
-export type NewsCategory = "all" | "crypto" | "business";
+export type NewsCategory = "all" | "crypto" | "business" | "world";
 
 export type KolTier = "tier1" | "tier2" | "tier3";
 
@@ -6,7 +6,7 @@ export type KolTierFilter = "all" | KolTier;
 
 export interface CuratedNewsAccount {
   readonly handle: string;
-  readonly category: "crypto" | "business";
+  readonly category: "crypto" | "business" | "world";
 }
 
 export interface CuratedKolAccount {
@@ -35,9 +35,16 @@ export const BUSINESS_NEWS_ACCOUNTS: readonly CuratedNewsAccount[] = [
   { handle: "barronsonline", category: "business" },
 ];
 
+export const WORLD_NEWS_ACCOUNTS: readonly CuratedNewsAccount[] = [
+  { handle: "FoxNews", category: "world" },
+  { handle: "CNN", category: "world" },
+  { handle: "BBCBreaking", category: "world" },
+];
+
 export const ALL_CURATED_NEWS_ACCOUNTS: readonly CuratedNewsAccount[] = [
   ...CRYPTO_NEWS_ACCOUNTS,
   ...BUSINESS_NEWS_ACCOUNTS,
+  ...WORLD_NEWS_ACCOUNTS,
 ];
 
 export const SOLANA_KOL_ACCOUNTS: readonly CuratedKolAccount[] = [

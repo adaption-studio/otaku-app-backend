@@ -2480,10 +2480,12 @@ function buildSharedResearchToolSet(executors: OtakuToolExecutors) {
 
     getLatestCryptoNews: tool({
       description:
-        "Fetch latest curated Solana, crypto, and business/macro headlines from Redis-cached X news feeds (or CryptoCompare fallback).",
+        "Fetch latest curated Solana, crypto, business/macro, and world breaking news headlines (including FoxNews, CNN, BBCBreaking) from Redis-cached X news feeds.",
       strict: true,
       inputSchema: z.object({
-        category: z.enum(["all", "crypto", "business"]).describe("News vertical filter: 'all', 'crypto', or 'business'."),
+        category: z
+          .enum(["all", "crypto", "business", "world"])
+          .describe("News vertical filter: 'all', 'crypto', 'business', or 'world'."),
         query: z.string().max(80).nullable().describe("Optional keyword filter (e.g. 'Solana', 'Fed'), or null."),
         limit: z.number().int().min(1).max(8).describe("Number of articles to return (e.g. 5)."),
       }),

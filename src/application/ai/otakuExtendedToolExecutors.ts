@@ -574,7 +574,9 @@ export function createOtakuExtendedToolExecutors(deps: ExtendedToolExecutorDeps)
           ? "Crypto News"
           : category === "business"
             ? "Business & Macro News"
-            : "Live Crypto & Macro News";
+            : category === "world"
+              ? "World & Breaking News"
+              : "Live Crypto, Macro & World News";
 
       const card: SocialFeedCardContract = {
         type: "social_feed",

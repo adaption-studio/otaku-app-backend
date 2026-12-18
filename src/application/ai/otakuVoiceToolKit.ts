@@ -191,7 +191,7 @@ const searchTokensByDexArgsSchema = z.object({
 });
 
 const getLatestCryptoNewsArgsSchema = z.object({
-  category: z.enum(["all", "crypto", "business"]).default("all"),
+  category: z.enum(["all", "crypto", "business", "world"]).default("all"),
   query: z.string().max(80).nullable().default(null),
   limit: z.coerce.number().int().min(1).max(8).default(5),
 });
@@ -696,11 +696,11 @@ const VOICE_TOOL_DEFINITIONS: readonly ZoomToolDefinition[] = [
   {
     type: "function",
     name: "getLatestCryptoNews",
-    description: "Fetch latest curated crypto & business/macro news headlines.",
+    description: "Fetch latest curated crypto, business/macro, and world breaking news headlines.",
     parameters: {
       type: "object",
       properties: {
-        category: { type: "string", enum: ["all", "crypto", "business"] },
+        category: { type: "string", enum: ["all", "crypto", "business", "world"] },
         query: { type: ["string", "null"] },
         limit: { type: "integer", minimum: 1, maximum: 8 },
       },

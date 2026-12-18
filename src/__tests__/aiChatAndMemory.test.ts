@@ -1869,11 +1869,11 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
     }
   });
 
-  test("curated News (13 accounts) and tiered Solana KOLs (30 accounts) cache in Redis, coalesce requests, and reuse cached user_ids", async () => {
+  test("curated News (16 accounts) and tiered Solana KOLs (30 accounts) cache in Redis, coalesce requests, and reuse cached user_ids", async () => {
     const harness = createAiHarness();
 
     try {
-      expect(ALL_CURATED_NEWS_ACCOUNTS.length).toBe(13);
+      expect(ALL_CURATED_NEWS_ACCOUNTS.length).toBe(16);
       expect(SOLANA_KOL_ACCOUNTS.length).toBe(30);
 
       const client = new HttpCryptoNewsAndSocialClient(
@@ -1890,13 +1890,15 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       );
 
       // 1. Concurrent callers coalesce via single-flight during cold cache warm
-      const [cryptoRes, bizRes] = await Promise.all([
+      const [cryptoRes, bizRes, worldRes] = await Promise.all([
         client.fetchLatestCryptoNews({ category: "crypto", limit: 6 }),
         client.fetchLatestCryptoNews({ category: "business", limit: 6 }),
+        client.fetchLatestCryptoNews({ category: "world", limit: 6 }),
       ]);
 
       expect(cryptoRes.ok).toBe(true);
       expect(bizRes.ok).toBe(true);
+      expect(worldRes.ok).toBe(true);
 
       if (cryptoRes.ok) {
         expect(cryptoRes.value.length).toBeGreaterThan(0);
@@ -1906,6 +1908,12 @@ describe("AI Assistant Streaming Chat, Tool Calling, Chat History & Persistent M
       if (bizRes.ok) {
         expect(bizRes.value.length).toBeGreaterThan(0);
         expect(bizRes.value.every((a) => a.category === "business")).toBe(true);
+      }
+
+      if (worldRes.ok) {
+        expect(worldRes.value.length).toBeGreaterThan(0);
+        expect(worldRes.value.every((a) => a.category === "world")).toBe(true);
+        expect(worldRes.value.some((a) => a.source.includes("@FoxNews"))).toBe(true);
       }
 
       // 2. Refresh KOLs and filter tier1 via legacy GraphQL timeline parser
