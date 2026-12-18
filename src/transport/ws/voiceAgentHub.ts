@@ -26,81 +26,20 @@ import {
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
 import { AppError } from "@/shared/errors.ts";
 import { jsonValueSchema, type JsonValue } from "@/shared/json.ts";
-import { err, ok, type Result } from "@/shared/result.ts";
+import { err, type Result } from "@/shared/result.ts";
+import {
+  authenticateVoiceUpgrade,
+  MAX_ATTACHMENT_TEXT_CHARS,
+  parseClientVoiceCommand,
+  sendClientEvent,
+  SOLANA_VOICE_VOCABULARY,
+  type AuthenticatedVoiceUpgrade,
+  type ClientVoiceSocket,
+  type VoiceSessionHub,
+  type VoiceSocketData,
+} from "@/transport/ws/voiceSocketShared.ts";
 
-const AUTH_PROTOCOL_PREFIX = "otaku.";
-
-const MAX_CLIENT_VOICE_FRAME_BYTES = 2 * 1024 * 1024;
-
-const MAX_ATTACHMENT_TEXT_CHARS = 4_000;
-
-const SOLANA_VOICE_VOCABULARY: readonly string[] = [
-  "Otaku",
-  "Otaku Sensei",
-  "Solana",
-  "Seeker",
-  "Seed Vault",
-  "SOL",
-  "USDC",
-  "USDT",
-  "Jupiter",
-  "Phoenix",
-  "Helius",
-  "CoinGecko",
-  "BONK",
-  "WIF",
-  "JUP",
-  "Raydium",
-  "Meteora",
-  "Orca",
-  "Pump.fun",
-  "Perps",
-  "Prediction market",
-];
-
-const clientVoiceCommandSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("audio.append"),
-    audioBase64: z.string().min(4).max(120_000),
-  }),
-  z.object({
-    type: z.literal("text.send"),
-    text: z.string().trim().min(1).max(4_000),
-  }),
-  z.object({
-    type: z.literal("attachment.add"),
-    name: z.string().trim().max(120).optional(),
-    mediaType: z.string().trim().min(3).max(80),
-    dataUrl: z.string().max(1_500_000).optional(),
-    textContent: z.string().max(MAX_ATTACHMENT_TEXT_CHARS).optional(),
-  }),
-  z.object({
-    type: z.literal("interrupt"),
-    audioEndMs: z.number().finite().min(0).max(3_600_000).default(0),
-  }),
-  z.object({
-    type: z.literal("ping"),
-  }),
-]);
-
-export interface VoiceSocketData {
-  readonly kind: "voice";
-  readonly sessionId: string;
-  readonly walletId: string;
-  readonly walletPublicKey: string;
-  readonly requestedChatId: string | undefined;
-  readonly voice: string;
-}
-
-export interface AuthenticatedVoiceUpgrade {
-  readonly data: VoiceSocketData;
-  readonly negotiatedProtocol: string | undefined;
-}
-
-export interface ClientVoiceSocket {
-  send(data: string): number;
-  close(code?: number, reason?: string): void;
-}
+export type { ClientVoiceSocket, VoiceSocketData } from "@/transport/ws/voiceSocketShared.ts";
 
 export interface UpstreamZoomSocket {
   readonly readyState: number;
@@ -149,40 +88,6 @@ interface LiveVoiceProxySession {
   closed: boolean;
 }
 
-interface ExtractedUpgradeToken {
-  readonly token: string | undefined;
-  readonly negotiatedProtocol: string | undefined;
-}
-
-function extractUpgradeToken(request: Request): ExtractedUpgradeToken {
-  const protocolHeader = request.headers.get("sec-websocket-protocol");
-
-  if (protocolHeader !== null) {
-    for (const candidate of protocolHeader.split(",")) {
-      const trimmed = candidate.trim();
-
-      if (trimmed.startsWith(AUTH_PROTOCOL_PREFIX) && trimmed.length > AUTH_PROTOCOL_PREFIX.length) {
-        return {
-          token: trimmed.slice(AUTH_PROTOCOL_PREFIX.length),
-          negotiatedProtocol: trimmed,
-        };
-      }
-    }
-  }
-
-  const authHeader = request.headers.get("authorization");
-
-  if (authHeader !== null && authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice("Bearer ".length).trim();
-
-    if (token.length > 0) {
-      return { token, negotiatedProtocol: undefined };
-    }
-  }
-
-  return { token: undefined, negotiatedProtocol: undefined };
-}
-
 function defaultUpstreamSocketFactory(input: {
   readonly url: string;
   readonly protocols: readonly string[];
@@ -225,14 +130,6 @@ function defaultUpstreamSocketFactory(input: {
   };
 }
 
-function sendClientEvent(ws: ClientVoiceSocket, payload: JsonValue): void {
-  try {
-    ws.send(JSON.stringify(payload));
-  } catch {
-    // Client socket already closing/closed
-  }
-}
-
 function sendZoomFrame(session: LiveVoiceProxySession, frame: ZoomClientFrame): boolean {
   if (session.closed || session.upstream.readyState !== WebSocket.OPEN) {
     return false;
@@ -263,7 +160,7 @@ function flushQueuedResponseCreate(session: LiveVoiceProxySession): void {
 
 const rawTextSchema = z.string();
 
-export class VoiceAgentHub {
+export class VoiceAgentHub implements VoiceSessionHub {
   readonly #voiceConfig: ZoomVoiceConfig;
   readonly #aiChatService: AiChatApplicationService;
   readonly #accessTokenService: AccessTokenService;
@@ -295,82 +192,17 @@ export class VoiceAgentHub {
       );
     }
 
-    const extracted = extractUpgradeToken(request);
-
-    if (extracted.token === undefined) {
-      this.#logger.warn({
-        event: "security.access_denied",
-        requestId,
-        statusCode: 401,
-        detail: "voice_ws_missing_token",
-      });
-
-      return err(AppError.unauthorized("Missing voice WebSocket access token."));
-    }
-
-    const verified = this.#accessTokenService.verifyAccessToken(extracted.token);
-
-    if (!verified.ok) {
-      this.#logger.warn({
-        event: "security.access_denied",
-        requestId,
-        statusCode: 401,
-        detail: "voice_ws_invalid_token",
-      });
-
-      return err(AppError.unauthorized("Invalid or expired voice WebSocket access token."));
-    }
-
-    const revoked = await this.#revocationStore.isTokenRevoked(verified.value.tokenId);
-
-    if (revoked) {
-      this.#logger.warn({
-        event: "security.access_denied",
-        requestId,
-        statusCode: 401,
-        detail: "voice_ws_revoked_token",
-      });
-
-      return err(AppError.unauthorized("Voice WebSocket access token has been revoked."));
-    }
-
-    const rateDecision = await this.#rateLimiter.consume({
-      scopeKey: `ai:voice:${verified.value.walletId}`,
-      maxRequests: 15,
-      windowSeconds: 60,
-    });
-
-    if (!rateDecision.allowed) {
-      this.#logger.warn({
-        event: "security.rate_limited",
-        requestId,
-        statusCode: 429,
-        detail: `voice_ws_rate_limited walletId=${verified.value.walletId}`,
-      });
-
-      return err(AppError.rateLimited("Too many voice sessions started. Please wait a moment."));
-    }
-
-    const url = new URL(request.url);
-    const requestedChatId = url.searchParams.get("chatId") ?? undefined;
-    const requestedVoice = url.searchParams.get("voice")?.trim().toLowerCase();
-
-    const voice =
-      requestedVoice !== undefined && requestedVoice.length > 0 && requestedVoice.length <= 32
-        ? requestedVoice
-        : this.#voiceConfig.defaultVoice;
-
-    return ok({
-      negotiatedProtocol: extracted.negotiatedProtocol,
-      data: {
-        kind: "voice",
-        sessionId: Bun.randomUUIDv7(),
-        walletId: verified.value.walletId,
-        walletPublicKey: verified.value.publicKey,
-        requestedChatId,
-        voice,
+    return authenticateVoiceUpgrade(
+      {
+        accessTokenService: this.#accessTokenService,
+        revocationStore: this.#revocationStore,
+        rateLimiter: this.#rateLimiter,
+        logger: this.#logger,
+        defaultVoice: this.#voiceConfig.defaultVoice,
       },
-    });
+      request,
+      requestId,
+    );
   }
 
   handleOpen(ws: ClientVoiceSocket, data: VoiceSocketData): void {
@@ -382,48 +214,17 @@ export class VoiceAgentHub {
     data: VoiceSocketData,
     rawMessage: string | Buffer,
   ): void {
-    const text =
-      rawMessage instanceof Uint8Array
-        ? new TextDecoder("utf-8").decode(rawMessage)
-        : rawMessage;
+    const parsed = parseClientVoiceCommand(rawMessage);
 
-    if (Buffer.byteLength(text, "utf8") > MAX_CLIENT_VOICE_FRAME_BYTES) {
-      sendClientEvent(ws, {
-        type: "error",
-        message: "Voice payload exceeds maximum allowed size.",
-        fatal: false,
-      });
+    if (!parsed.ok) {
+      sendClientEvent(ws, { type: "error", message: parsed.error, fatal: false });
 
       return;
     }
 
-    let decoded: JsonValue;
+    const command = parsed.value;
 
-    try {
-      const parsedJson = jsonValueSchema.safeParse(JSON.parse(text));
-
-      if (!parsedJson.success) {
-        return;
-      }
-
-      decoded = parsedJson.data;
-    } catch {
-      return;
-    }
-
-    const command = clientVoiceCommandSchema.safeParse(decoded);
-
-    if (!command.success) {
-      sendClientEvent(ws, {
-        type: "error",
-        message: "Invalid voice command frame.",
-        fatal: false,
-      });
-
-      return;
-    }
-
-    if (command.data.type === "ping") {
+    if (command.type === "ping") {
       sendClientEvent(ws, { type: "pong", ts: this.#clock.nowMs() });
 
       return;
@@ -435,38 +236,38 @@ export class VoiceAgentHub {
       return;
     }
 
-    if (command.data.type === "audio.append") {
+    if (command.type === "audio.append") {
       if (session.ready) {
-        sendZoomFrame(session, buildAudioAppendFrame(command.data.audioBase64));
+        sendZoomFrame(session, buildAudioAppendFrame(command.audioBase64));
       }
 
       return;
     }
 
-    if (command.data.type === "interrupt") {
+    if (command.type === "interrupt") {
       if (session.responseActive && session.activeResponseId.length > 0) {
         sendZoomFrame(session, buildResponseCancelFrame(session.activeResponseId));
       }
 
-      if (session.activeAudioItemId.length > 0 && command.data.audioEndMs > 0) {
+      if (session.activeAudioItemId.length > 0 && command.audioEndMs > 0) {
         sendZoomFrame(
           session,
-          buildItemTruncateFrame(session.activeAudioItemId, command.data.audioEndMs),
+          buildItemTruncateFrame(session.activeAudioItemId, command.audioEndMs),
         );
       }
 
       return;
     }
 
-    if (command.data.type === "text.send") {
+    if (command.type === "text.send") {
       if (!session.ready) {
         return;
       }
 
-      const sent = sendZoomFrame(session, buildTextTurnItemFrame(command.data.text));
+      const sent = sendZoomFrame(session, buildTextTurnItemFrame(command.text));
 
       if (sent) {
-        void this.#persistTurn(session, "user", command.data.text);
+        void this.#persistTurn(session, "user", command.text);
 
         if (session.responseActive || session.pendingCallIds.size > 0) {
           session.queuedResponseCreate = true;
@@ -478,8 +279,8 @@ export class VoiceAgentHub {
       return;
     }
 
-    if (command.data.type === "attachment.add") {
-      void this.#handleAttachment(session, command.data);
+    if (command.type === "attachment.add") {
+      void this.#handleAttachment(session, command);
     }
   }
 

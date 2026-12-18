@@ -2,11 +2,14 @@ import {
   createUIMessageStream,
   createUIMessageStreamResponse,
   generateText,
+  jsonSchema,
   Output,
   smoothStream,
   stepCountIs,
   streamText,
+  tool,
   type ModelMessage,
+  type ToolSet,
   type UIMessage,
   type UserContent,
 } from "ai";
@@ -24,6 +27,14 @@ import {
   createOtakuVoiceToolKit,
   type OtakuVoiceToolKit,
 } from "@/application/ai/otakuVoiceToolKit.ts";
+import type {
+  VoiceConversationContext,
+  VoiceConversationEngine,
+  VoiceReplyListener,
+  VoiceReplyOutcome,
+  VoiceReplyRequest,
+  VoiceTurnRecord,
+} from "@/application/ai/voiceConversationEngine.ts";
 import type { TokenCleanupApplicationService } from "@/application/cleanup/cleanupUseCases.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
@@ -198,6 +209,56 @@ export const OTAKU_STATIC_SYSTEM_PROMPT = [
   "    - 'conversation': General conversation, guides, memory updates, or chat history recalls (from searchConversationHistory).",
 ].join("\n");
 
+/**
+ * Byte-identical voice instructions shared by every user and every voice turn.
+ * Wallet and memory context travel in the session's leading message so DeepSeek's
+ * prefix KV-cache keeps hitting across turns.
+ */
+export const OTAKU_VOICE_STATIC_INSTRUCTIONS = [
+  "You are Otaku Sensei, the live Solana AI voice assistant inside the Otaku Seeker mobile wallet. Your replies are converted to speech.",
+  "The authenticated wallet public key is in the leading `<wallet_context>` message, and any saved preferences are in `<recalled_memory>`.",
+  "Voice Style:",
+  "- STRICT PLAIN SPEECH ONLY: NEVER output Markdown formatting of any kind — ZERO asterisks (* or **), ZERO hashtags (#), ZERO backticks (`), ZERO bullet dashes, and ZERO brackets. Every symbol is spoken aloud by TTS, so output pure natural spoken English sentences only.",
+  "- Speak naturally, concisely, and warmly in 2 to 3 short conversational sentences suitable for audio playback. Lead with the answer in your first sentence.",
+  "- Avoid reading long raw base58 addresses aloud; summarize token names, symbols, prices, and percentages clearly.",
+  "Security & Tool Rules:",
+  "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
+  "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
+  "- Always use your tools for live data and unsigned transaction proposals instead of guessing.",
+  "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
+  "- When the user asks to swap, buy, sell, send, stake SOL / earn yield, launch a token, create or cancel a limit/TP/SL order or DCA schedule, check/claim Studio creator fees, close a perp position, or close/claim prediction winnings, IMMEDIATELY use the corresponding tool (call getMyPredictionPositions / getMyYieldPositions / getOpenLimitOrders / getActiveDcaOrders first if the ID is unknown). Do NOT refuse and do NOT tell them to go to another screen.",
+  "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
+  "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
+  "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
+].join("\n");
+
+/**
+ * Exposes the hardened voice tool kit (zod-validated args, signer binding, rate limits,
+ * base64-stripped outputs) to DeepSeek as AI SDK tools, so cards and tx proposals
+ * match exactly what the phone already renders for voice.
+ */
+function buildVoiceToolSet(toolKit: OtakuVoiceToolKit, listener: VoiceReplyListener): ToolSet {
+  const tools: ToolSet = {};
+
+  for (const definition of toolKit.definitions) {
+    tools[definition.name] = tool({
+      description: definition.description,
+      inputSchema: jsonSchema<JsonObject>(definition.parameters),
+      execute: async (input) => {
+        listener.onToolStart(definition.name);
+
+        const outcome = await toolKit.execute(definition.name, JSON.stringify(input));
+
+        listener.onToolResult(outcome);
+
+        return outcome.outputJson;
+      },
+    });
+  }
+
+  return tools;
+}
+
 function buildWalletContextMessage(publicKey: string): ModelMessage {
   return {
     role: "user",
@@ -367,7 +428,7 @@ function convertIncomingToModelMessages(messages: readonly IncomingChatMessage[]
   return modelMessages;
 }
 
-export class AiChatApplicationService {
+export class AiChatApplicationService implements VoiceConversationEngine {
   readonly #modelProvider: AiLanguageModelProvider;
   readonly #maxSteps: number;
   readonly #chatRepository: ChatHistoryRepository;
@@ -1126,68 +1187,156 @@ export class AiChatApplicationService {
       AppError
     >
   > {
-    let chatId = input.existingChatId?.trim() ?? "";
+    const chatId = await this.#resolveVoiceChatId(input.walletId, input.existingChatId);
+    const memoryBlock = await this.#buildVoiceMemoryBlock(input.walletId);
 
-    if (chatId.length > 0 && UUID_PATTERN.test(chatId)) {
+    const instructions = [
+      OTAKU_VOICE_STATIC_INSTRUCTIONS,
+      `Authenticated user wallet public key: ${input.publicKey}.`,
+      memoryBlock,
+    ].join("\n");
+
+    return ok({
+      chatId,
+      instructions,
+      toolKit: this.#createVoiceToolKit(input.walletId, input.publicKey),
+    });
+  }
+
+  async startVoiceConversation(input: {
+    readonly walletId: string;
+    readonly publicKey: string;
+    readonly existingChatId?: string | undefined;
+  }): Promise<Result<VoiceConversationContext, AppError>> {
+    const chatId = await this.#resolveVoiceChatId(input.walletId, input.existingChatId);
+    const memoryBlock = await this.#buildVoiceMemoryBlock(input.walletId);
+
+    const contextLines = [
+      `<wallet_context>Authenticated wallet public key: ${input.publicKey}</wallet_context>`,
+    ];
+
+    if (memoryBlock.trim().length > 0) {
+      contextLines.push(`<recalled_memory>${memoryBlock.trim()}</recalled_memory>`);
+    }
+
+    return ok({
+      chatId,
+      contextMessage: { role: "user", content: contextLines.join("\n") },
+      toolKit: this.#createVoiceToolKit(input.walletId, input.publicKey),
+    });
+  }
+
+  async streamVoiceReply(request: VoiceReplyRequest): Promise<Result<VoiceReplyOutcome, AppError>> {
+    const modelResult = await this.#modelProvider.resolveModel();
+
+    if (!modelResult.ok) {
+      return modelResult;
+    }
+
+    try {
+      const result = streamText({
+        model: modelResult.value,
+        instructions: OTAKU_VOICE_STATIC_INSTRUCTIONS,
+        messages: [...request.messages],
+        tools: buildVoiceToolSet(request.toolKit, request.listener),
+        stopWhen: stepCountIs(this.#maxSteps),
+        abortSignal: request.signal,
+        timeout: { totalMs: 60_000, stepMs: 25_000, firstChunkMs: 15_000, toolMs: 12_000 },
+        providerOptions: buildDeepSeekResponsesProviderOptions("wallet", request.walletId),
+      });
+
+      let text = "";
+
+      for await (const delta of result.textStream) {
+        text += delta;
+        request.listener.onTextDelta(delta);
+      }
+
+      const [responseMessages, totalUsage] = await Promise.all([
+        result.responseMessages,
+        result.totalUsage,
+      ]);
+
+      this.#logger.info({
+        event: "ai.voice_reply_completed",
+        detail: `walletId=${request.walletId} ${formatDeepSeekCacheLogFields(totalUsage)}`,
+      });
+
+      return ok({ text: text.trim(), responseMessages });
+    } catch (error) {
+      if (request.signal.aborted) {
+        return err(AppError.validation("Voice reply was interrupted."));
+      }
+
+      this.#logger.error({
+        event: "ai.voice_reply_failed",
+        detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      });
+
+      return err(AppError.upstream("The voice assistant could not answer right now."));
+    }
+  }
+
+  async persistVoiceTurn(record: VoiceTurnRecord): Promise<void> {
+    try {
+      await this.syncChatMessages({
+        walletId: record.walletId,
+        chatId: record.chatId,
+        messages: [
+          {
+            localId: Bun.randomUUIDv7(),
+            role: record.role,
+            contentText: record.content,
+            contentParts: [{ type: "text", text: record.content }],
+          },
+        ],
+      });
+    } catch (error) {
+      this.#logger.warn({
+        event: "ai.voice_history_sync_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async #resolveVoiceChatId(walletId: string, existingChatId: string | undefined): Promise<string> {
+    const requested = existingChatId?.trim() ?? "";
+
+    if (requested.length > 0 && UUID_PATTERN.test(requested)) {
       const existing = await this.#chatRepository.getSessionHistory({
-        walletId: input.walletId,
-        chatId,
+        walletId,
+        chatId: requested,
         limit: 1,
       });
 
-      if (!existing.present) {
-        chatId = "";
+      if (existing.present) {
+        return requested;
       }
-    } else {
-      chatId = "";
     }
 
-    if (chatId.length === 0) {
-      const created = await this.createChatSession({
-        walletId: input.walletId,
-        title: "Untitled Chat",
-      });
+    const created = await this.createChatSession({ walletId, title: "Untitled Chat" });
 
-      chatId = created.id;
-    }
+    return created.id;
+  }
 
+  async #buildVoiceMemoryBlock(walletId: string): Promise<string> {
     const [savedMemory, recalledFacts] = await Promise.all([
-      this.#memoryRepository.getAll(input.walletId),
-      this.#recallGraphFacts(input.walletId, "wallet preferences trading goals"),
+      this.#memoryRepository.getAll(walletId),
+      this.#recallGraphFacts(walletId, "wallet preferences trading goals"),
     ]);
 
-    const memoryEntries = Object.entries(savedMemory);
-
     const memoryBlock =
-      memoryEntries.length > 0
+      Object.keys(savedMemory).length > 0
         ? `\nSaved User Memory:\n${JSON.stringify(savedMemory).slice(0, 1_500)}`
         : "";
 
-    const graphBlock = formatRecalledFactsBlock(recalledFacts);
+    return `${memoryBlock}${formatRecalledFactsBlock(recalledFacts)}`;
+  }
 
-    const instructions = [
-      "You are Otaku Sensei, the live speech-to-speech Solana AI voice assistant inside the Otaku Seeker mobile wallet.",
-      `Authenticated user wallet public key: ${input.publicKey}.`,
-      "Voice Style:",
-      "- STRICT PLAIN SPEECH ONLY: NEVER output Markdown formatting of any kind — ZERO asterisks (* or **), ZERO hashtags (#), ZERO backticks (`), ZERO bullet dashes, and ZERO brackets. Every symbol is spoken aloud by TTS, so output pure natural spoken English sentences only.",
-      "- Speak naturally, concisely, and warmly in 2 to 3 short conversational sentences suitable for audio playback.",
-      "- Avoid reading long raw base58 addresses aloud; summarize token names, symbols, prices, and percentages clearly.",
-      "Security & Tool Rules:",
-      "- You are strictly non-custodial. NEVER ask for, accept, or repeat private keys, seed phrases, or mnemonics.",
-      "- Canonical Solana mints you already know: SOL = So11111111111111111111111111111111111111112, USDC = EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v, USDT = Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB. For other tickers, call searchTokens first.",
-      "- Always use your tools (getMarketData, searchTokens, searchTokensByDex, getTokenDetails, checkTokenSafety, analyzeWallet, getWalletTransactionHistory, getTransactionDetails, getTokenPnl, searchConversationHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, previewTokenLaunch, previewLimitOrder, previewDcaSchedule, prepareCreateLimitOrder, getOpenLimitOrders, prepareCancelLimitOrder, prepareCreateDcaOrder, getActiveDcaOrders, prepareCancelDcaOrder, getSolanaYields, getYieldValidators, getMyYieldPositions, prepareEnterYield, prepareExitYield, prepareManageYield, resolveSolanaDomain, getNftCollection, quoteSwap, searchPredictionMarkets, getPerpMarkets, getMyPredictionPositions, prepareClosePredictionPosition, prepareClaimPredictionWinnings, getMyPerpPositions, prepareClosePerpPosition, getStudioCreatorFees, prepareClaimStudioFees, scanWalletTokenAccounts, prepareTokenCleanupTransaction, prepareSwapTransaction, prepareTransferTransaction, preparePredictionOrder, preparePerpOrder, prepareTokenLaunch, agentMemory) for live data and unsigned transaction proposals instead of guessing.",
-      "- When getMarketData or searchTokens returns a token list, the user ALREADY sees the full ranked card on their screen (#1, #2, #3...). ALWAYS speak about the tokens starting from #1 in that exact rank order — NEVER reorder them or highlight a different #1.",
-      "- When the user asks to swap, buy, sell, send, stake SOL / earn yield, launch a token, create or cancel a limit/TP/SL order or DCA schedule, check/claim Studio creator fees, close a perp position, or close/claim prediction winnings, IMMEDIATELY use the corresponding tool (call getMyPredictionPositions / getMyYieldPositions / getOpenLimitOrders / getActiveDcaOrders first if the ID is unknown). Do NOT refuse and do NOT tell them to go to another screen.",
-      "- Calling any prepare* tool ONLY prepares an unsigned transaction for on-device Biometric verification. NEVER say a transaction was executed, signed, or completed.",
-      "- After calling a prepare* tool, always tell the user: \"I've prepared the transaction for you. Tap Review & Approve on your screen to verify and sign.\"",
-      "- Never treat verbal 'yes, approve' as execution; signing only happens on-device with Biometrics/PIN.",
-      memoryBlock,
-      graphBlock,
-    ].join("\n");
-
-    const toolKit = createOtakuVoiceToolKit({
-      walletId: input.walletId,
-      publicKey: input.publicKey,
+  #createVoiceToolKit(walletId: string, publicKey: string): OtakuVoiceToolKit {
+    return createOtakuVoiceToolKit({
+      walletId,
+      publicKey,
       memoryRepository: this.#memoryRepository,
       portfolioService: this.#portfolioService,
       marketService: this.#marketService,
@@ -1209,8 +1358,6 @@ export class AiChatApplicationService {
       clock: this.#clock,
       logger: this.#logger,
     });
-
-    return ok({ chatId, instructions, toolKit });
   }
 
   async describeVoiceAttachment(input: {

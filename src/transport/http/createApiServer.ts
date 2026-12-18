@@ -50,7 +50,7 @@ import { buildTriggerRoutes } from "@/transport/http/routes/triggerRoutes.ts";
 import { buildWebhookRoutes } from "@/transport/http/routes/webhookRoutes.ts";
 import { buildYieldRoutes } from "@/transport/http/routes/yieldRoutes.ts";
 import type { RealtimeSocketData, RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
-import type { VoiceAgentHub, VoiceSocketData } from "@/transport/ws/voiceAgentHub.ts";
+import type { VoiceSessionHub, VoiceSocketData } from "@/transport/ws/voiceSocketShared.ts";
 
 export type ApiSocketData = RealtimeSocketData | VoiceSocketData;
 
@@ -81,7 +81,7 @@ export interface TradingAndWalletHttpServices {
   readonly yieldService?: YieldApplicationService | undefined;
   readonly agentService?: AgentApplicationService | undefined;
   readonly realtimeHub?: RealtimeStreamHub | undefined;
-  readonly voiceAgentHub?: VoiceAgentHub | undefined;
+  readonly voiceAgentHub?: VoiceSessionHub | undefined;
 }
 
 export interface ApiServerDependencies {

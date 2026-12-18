@@ -26,6 +26,8 @@ import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbed
 import { DeepSeekModelProvider } from "@/infrastructure/ai/deepSeekModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
+import { ZoomScribeLiveRecognizer } from "@/infrastructure/ai/zoomScribeLiveRecognizer.ts";
+import { ZoomTtsSynthesizer } from "@/infrastructure/ai/zoomTtsSynthesizer.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterStudioGateway } from "@/infrastructure/jupiter/jupiterStudioClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
@@ -76,7 +78,9 @@ import { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
 import { CryptoTokenMaterialGenerator } from "@/security/tokenGenerator.ts";
 import { createApiServer } from "@/transport/http/createApiServer.ts";
 import { RealtimeStreamHub } from "@/transport/ws/realtimeHub.ts";
+import { CascadeVoiceHub } from "@/transport/ws/cascadeVoiceHub.ts";
 import { VoiceAgentHub } from "@/transport/ws/voiceAgentHub.ts";
+import type { VoiceSessionHub } from "@/transport/ws/voiceSocketShared.ts";
 
 function bootApi(): void {
   const logger = new StructuredJsonLogger();
@@ -403,15 +407,28 @@ function bootApi(): void {
     logger,
   });
 
-  const voiceAgentHub = new VoiceAgentHub({
-    voiceConfig: config.voice,
-    aiChatService,
-    accessTokenService,
-    revocationStore,
-    rateLimiter,
-    clock,
-    logger,
-  });
+  const voiceAgentHub: VoiceSessionHub =
+    config.voice.pipeline === "cascade"
+      ? new CascadeVoiceHub({
+          voiceConfig: config.voice,
+          engine: aiChatService,
+          recognizer: new ZoomScribeLiveRecognizer(config.voice),
+          synthesizer: new ZoomTtsSynthesizer(config.voice),
+          accessTokenService,
+          revocationStore,
+          rateLimiter,
+          clock,
+          logger,
+        })
+      : new VoiceAgentHub({
+          voiceConfig: config.voice,
+          aiChatService,
+          accessTokenService,
+          revocationStore,
+          rateLimiter,
+          clock,
+          logger,
+        });
 
   const server = createApiServer({
     config,

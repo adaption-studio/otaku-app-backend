@@ -63,6 +63,9 @@ export interface EnvironmentVariablesInput {
   readonly ZOOM_API_KEY?: string | undefined;
   readonly ZOOM_VOICE_WS_URL?: string | undefined;
   readonly ZOOM_VOICE_AGENT_VOICE?: string | undefined;
+  readonly ZOOM_SCRIBE_WS_URL?: string | undefined;
+  readonly ZOOM_TTS_URL?: string | undefined;
+  readonly VOICE_PIPELINE?: string | undefined;
   readonly TWITTER_PROXY_URL?: string | undefined;
   readonly TWITTER_PROXY_PATH_PREFIX?: string | undefined;
   readonly DEEPSEEK_API_BASE_URL?: string | undefined;
@@ -127,6 +130,9 @@ export function loadEnvironment(): Result<AppConfig, AppError> {
     ZOOM_API_KEY: Bun.env["ZOOM_API_KEY"],
     ZOOM_VOICE_WS_URL: Bun.env["ZOOM_VOICE_WS_URL"],
     ZOOM_VOICE_AGENT_VOICE: Bun.env["ZOOM_VOICE_AGENT_VOICE"],
+    ZOOM_SCRIBE_WS_URL: Bun.env["ZOOM_SCRIBE_WS_URL"],
+    ZOOM_TTS_URL: Bun.env["ZOOM_TTS_URL"],
+    VOICE_PIPELINE: Bun.env["VOICE_PIPELINE"],
     TWITTER_PROXY_URL: Bun.env["TWITTER_PROXY_URL"],
     TWITTER_PROXY_PATH_PREFIX: Bun.env["TWITTER_PROXY_PATH_PREFIX"],
     DEEPSEEK_API_BASE_URL: Bun.env["DEEPSEEK_API_BASE_URL"],
@@ -204,10 +210,15 @@ export interface RelateMemoryConfig {
   readonly embeddingDimensions: number;
 }
 
+export type VoicePipelineMode = "cascade" | "zoom_s2s";
+
 export interface ZoomVoiceConfig {
   readonly apiKey: string;
   readonly wsUrl: string;
+  readonly scribeWsUrl: string;
+  readonly ttsUrl: string;
   readonly defaultVoice: string;
+  readonly pipeline: VoicePipelineMode;
 }
 
 export interface SocialFeedConfig {
@@ -330,6 +341,15 @@ const rawEnvSchema = z.object({
   ZOOM_API_KEY: z.string().default(""),
   ZOOM_VOICE_WS_URL: z.url().default("wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"),
   ZOOM_VOICE_AGENT_VOICE: z.string().trim().min(1).default("jenna"),
+  ZOOM_SCRIBE_WS_URL: z
+    .url()
+    .refine((value) => value.startsWith("wss://"), { message: "ZOOM_SCRIBE_WS_URL must use wss://" })
+    .default("wss://api.zoom.us/v2/aiservices/scribe/live"),
+  ZOOM_TTS_URL: z
+    .url()
+    .refine((value) => value.startsWith("https://"), { message: "ZOOM_TTS_URL must use https://" })
+    .default("https://api.zoom.us/v2/aiservices/tts/synthesize"),
+  VOICE_PIPELINE: z.enum(["cascade", "zoom_s2s"]).default("cascade"),
   TWITTER_PROXY_URL: z
     .string()
     .trim()
@@ -529,7 +549,10 @@ export function parseEnvironment(source: EnvironmentVariablesInput): Result<AppC
     voice: {
       apiKey: data.ZOOM_API_KEY.trim(),
       wsUrl: data.ZOOM_VOICE_WS_URL,
+      scribeWsUrl: data.ZOOM_SCRIBE_WS_URL,
+      ttsUrl: data.ZOOM_TTS_URL,
       defaultVoice: data.ZOOM_VOICE_AGENT_VOICE.toLowerCase(),
+      pipeline: data.VOICE_PIPELINE,
     },
     socialFeed: {
       twitterProxyUrl: data.TWITTER_PROXY_URL.replace(/\/+$/u, ""),
