@@ -65,6 +65,9 @@ export interface AgentSignalJob {
   readonly summary: string;
   readonly payload: JsonObject;
   readonly createdAtMs: number;
+  readonly attempt?: number | undefined;
+  readonly maxAttempts?: number | undefined;
+  readonly lastError?: string | undefined;
 }
 
 export interface StreamAgentSignalEnvelope {
@@ -150,5 +153,12 @@ export interface AgentSignalQueue {
     count: number,
     blockMs: number,
   ): Promise<readonly StreamAgentSignalEnvelope[]>;
+  claimStalePending(
+    consumerName: string,
+    minIdleMs: number,
+    count: number,
+  ): Promise<readonly StreamAgentSignalEnvelope[]>;
   acknowledge(messageId: string): Promise<void>;
+  requeueForRetry(job: AgentSignalJob, errorReason: string): Promise<void>;
+  moveToDeadLetter(job: AgentSignalJob, errorReason: string): Promise<void>;
 }

@@ -272,10 +272,16 @@ export class FakeAgentWalletGateway implements AgentWalletGateway {
 export class InMemoryAgentSignalQueue implements AgentSignalQueue {
   readonly enqueued: AgentSignalJob[] = [];
   readonly ackedMessageIds: string[] = [];
+  readonly pendingEnvelopes = new Map<string, StreamAgentSignalEnvelope>();
+  readonly deadLettered: Array<{ readonly job: AgentSignalJob; readonly reason: string }> = [];
   #cursor = 0;
 
   async enqueue(job: AgentSignalJob): Promise<void> {
-    this.enqueued.push(job);
+    this.enqueued.push({
+      ...job,
+      attempt: job.attempt ?? 1,
+      maxAttempts: job.maxAttempts ?? 3,
+    });
   }
 
   async ensureConsumerGroup(): Promise<void> {}
@@ -291,10 +297,13 @@ export class InMemoryAgentSignalQueue implements AgentSignalQueue {
       const job = this.enqueued[this.#cursor];
 
       if (job !== undefined) {
-        batch.push({
+        const envelope: StreamAgentSignalEnvelope = {
           messageId: `mem-${this.#cursor}`,
           job,
-        });
+        };
+
+        this.pendingEnvelopes.set(envelope.messageId, envelope);
+        batch.push(envelope);
       }
 
       this.#cursor += 1;
@@ -303,7 +312,38 @@ export class InMemoryAgentSignalQueue implements AgentSignalQueue {
     return batch;
   }
 
+  async claimStalePending(
+    _consumerName: string,
+    _minIdleMs: number,
+    count: number,
+  ): Promise<readonly StreamAgentSignalEnvelope[]> {
+    const claimed: StreamAgentSignalEnvelope[] = [];
+
+    for (const envelope of this.pendingEnvelopes.values()) {
+      claimed.push(envelope);
+
+      if (claimed.length >= count) {
+        break;
+      }
+    }
+
+    return claimed;
+  }
+
   async acknowledge(messageId: string): Promise<void> {
+    this.pendingEnvelopes.delete(messageId);
     this.ackedMessageIds.push(messageId);
+  }
+
+  async requeueForRetry(job: AgentSignalJob, errorReason: string): Promise<void> {
+    await this.enqueue({
+      ...job,
+      attempt: (job.attempt ?? 1) + 1,
+      lastError: errorReason,
+    });
+  }
+
+  async moveToDeadLetter(job: AgentSignalJob, errorReason: string): Promise<void> {
+    this.deadLettered.push({ job, reason: errorReason });
   }
 }

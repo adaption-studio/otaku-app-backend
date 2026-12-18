@@ -1,9 +1,16 @@
-import { generateText, stepCountIs, tool } from "ai";
-import { z } from "zod";
+import { generateText, NoObjectGeneratedError, Output, stepCountIs } from "ai";
 
+import type {
+  AgentSignalProcessor,
+  SignalProcessingResult,
+} from "@/application/agents/agentSignalDispatcher.ts";
+import { createAutonomousAgentTools } from "@/application/agents/createAutonomousAgentTools.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import type { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import type { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import type { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import type { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import type {
   AgentRepository,
   AgentSignalJob,
@@ -17,23 +24,17 @@ import type {
   SolanaTransferBuilder,
   TokenIntelligenceGateway,
 } from "@/domain/ai/ports.ts";
+import {
+  otakuAgentResponseSchema,
+  type OtakuAgentResponseContract,
+  type OtakuCardContract,
+} from "@/domain/ai/schemas.ts";
+import type { TransactionHistoryGateway } from "@/domain/portfolio/ports.ts";
 import type { PushNotificationQueue } from "@/domain/push/ports.ts";
 import type { Clock, KeyValueCache } from "@/domain/shared/ports.ts";
 import type { SignedTransactionBroadcaster } from "@/domain/swap/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
-import {
-  parseDecimalToBaseUnits,
-  SOL_MINT_ADDRESS,
-} from "@/infrastructure/solana/solanaTransferBuilder.ts";
-import { decodeSolanaPublicKey } from "@/security/base58.ts";
-import { AppError } from "@/shared/errors.ts";
-import { err, ok, type Result } from "@/shared/result.ts";
-
-const USDC_MINT_ADDRESS = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-
-const MAX_AGENT_SLIPPAGE_BPS = 500;
-
-const MIN_AGENT_SLIPPAGE_BPS = 10;
+import { jsonValueSchema, type JsonValue } from "@/shared/json.ts";
 
 const MAX_TOOL_STEPS = 5;
 
@@ -51,7 +52,11 @@ export interface AgentCoroutineRunnerDependencies {
   readonly transactionBroadcaster: SignedTransactionBroadcaster;
   readonly pushQueue: PushNotificationQueue;
   readonly transferBuilder?: SolanaTransferBuilder | undefined;
+  readonly transactionGateway?: TransactionHistoryGateway | undefined;
   readonly newsSocialGateway?: CryptoNewsAndSocialGateway | undefined;
+  readonly predictionService?: PredictionMarketApplicationService | undefined;
+  readonly perpsService?: PerpsApplicationService | undefined;
+  readonly yieldService?: YieldApplicationService | undefined;
   readonly cache: KeyValueCache;
   readonly clock: Clock;
   readonly logger: Logger;
@@ -63,43 +68,9 @@ export interface TwitterPollSummary {
   readonly enqueuedSignals: number;
 }
 
-export interface ProcessSignalOutcome {
-  readonly processed: boolean;
-  readonly reason: string;
+function toStoredCardJson(card: OtakuCardContract): JsonValue {
+  return jsonValueSchema.parse(JSON.parse(JSON.stringify(card)));
 }
-
-const getAgentPortfolioInputSchema = z.object({});
-
-const getTokenDetailsInputSchema = z.object({
-  mintAddress: z.string().trim().min(32).max(48),
-});
-
-const getTrendingTokensInputSchema = z.object({
-  category: z.enum(["trending", "gainers", "volume", "market_cap", "new"]).default("trending"),
-  limit: z.number().int().min(1).max(15).default(8),
-});
-
-const searchTokensInputSchema = z.object({
-  query: z.string().trim().min(1).max(80),
-  limit: z.number().int().min(1).max(10).default(5),
-});
-
-const getWatchedWalletActivityInputSchema = z.object({
-  walletAddress: z.string().trim().min(32).max(48),
-  limit: z.number().int().min(1).max(15).default(5),
-});
-
-const swapParamsInputSchema = z.object({
-  inputMint: z.string().trim().min(32).max(48),
-  outputMint: z.string().trim().min(32).max(48),
-  amountDecimal: z.string().trim().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/u),
-  slippageBps: z.number().int().min(MIN_AGENT_SLIPPAGE_BPS).max(MAX_AGENT_SLIPPAGE_BPS).default(100),
-});
-
-const notifyOwnerInputSchema = z.object({
-  title: z.string().trim().min(1).max(80),
-  body: z.string().trim().min(1).max(240),
-});
 
 function buildAgentSystemPrompt(agent: AutonomousAgent): string {
   const watchedWalletsLine =
@@ -107,373 +78,76 @@ function buildAgentSystemPrompt(agent: AutonomousAgent): string {
 
   const watchedTwitterLine =
     agent.watchTwitter.length > 0
-      ? agent.watchTwitter.map((h) => `@${h}`).join(", ")
+      ? agent.watchTwitter.map((handle) => `@${handle}`).join(", ")
       : "none configured";
 
   return [
     `You are "${agent.name}", an autonomous Solana trading & intelligence agent running in Otaku Worker.`,
-    `Your dedicated Coinbase CDP Solana Server Wallet address is: ${agent.cdpWalletAddress}`,
-    `Your owner's Solana address is: ${agent.ownerPublicKey}`,
+    `Dedicated Coinbase CDP Solana Server Wallet address: ${agent.cdpWalletAddress}`,
+    `Owner Solana wallet address (exclusive transfer recipient): ${agent.ownerPublicKey}`,
     `Watched Solana wallets: ${watchedWalletsLine}`,
     `Watched X (Twitter) handles: ${watchedTwitterLine}`,
     "",
     "OWNER STRATEGY / INSTRUCTIONS:",
     agent.systemInstruction,
     "",
-    "STRICT OPERATING RULES:",
-    "1. Use your tools carefully to inspect portfolio balances, live token prices, liquidity, rug safety, watched wallet transactions, and Jupiter quotes.",
-    "2. Never invent prices, balances, or transaction signatures — rely strictly on tool results.",
-    "3. Before swapping into any unfamiliar meme token, inspect token safety/liquidity first and verify the agent wallet holds enough SOL/token balance.",
-    "4. Keep slippage <= 500 bps (5%).",
-    "5. After an important signal or trade execution, call notifyOwner with a concise alert.",
-    "6. Keep your final response concise (1-4 plain sentences, no markdown tables or fluff).",
+    "TOOL & STRUCTURED OUTPUT CONTRACT:",
+    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) alongside your CDP tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, executeAgentSwap, executeAgentTransfer, notifyOwner).",
+    "2. Never fabricate prices, holdings, or transaction signatures — rely strictly on verified tool results.",
+    "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps.",
+    "4. Call notifyOwner after executing trades or detecting critical wallet/KOL signals.",
+    "5. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
+    "   - Use `tx_executed` card when you executed an on-chain swap or transfer.",
+    "   - Use `agent_research` card when summarizing token/market/KOL research or multi-signal analysis.",
+    "   - Use `agent_wallet_info` card when reporting wallet holdings/status.",
+    "   - Use `agent_alert` card for actionable owner alerts.",
+    "   - Use `conversation` only when no structured card applies.",
   ].join("\n");
 }
 
 function buildSignalPrompt(job: AgentSignalJob): string {
-  const serializedPayload = JSON.stringify(job.payload);
-
   return [
     `Signal Type: ${job.type}`,
     `Signal ID: ${job.signalId}`,
+    `Attempt: ${String(job.attempt ?? 1)} of ${String(job.maxAttempts ?? 3)}`,
     `Timestamp (ms): ${String(job.createdAtMs)}`,
     `Summary: ${job.summary}`,
-    `Payload JSON: ${serializedPayload}`,
+    `Payload JSON: ${JSON.stringify(job.payload)}`,
     "",
-    "Evaluate this signal against your strategy and decide whether to inspect market/wallet state, execute a trade with your CDP wallet, alert your owner, or stand by.",
+    "Inspect relevant state via tools, act only if warranted by the owner's strategy, and respond with { content, card }.",
   ].join("\n");
 }
 
-export class AgentCoroutineRunnerService {
+export class AgentCoroutineRunnerService implements AgentSignalProcessor {
   readonly #deps: AgentCoroutineRunnerDependencies;
 
   constructor(deps: AgentCoroutineRunnerDependencies) {
     this.#deps = deps;
   }
 
-  async #resolveAmountBaseUnits(
-    inputMint: string,
-    amountDecimal: string,
-  ): Promise<Result<string, AppError>> {
-    if (this.#deps.transferBuilder !== undefined) {
-      const meta = await this.#deps.transferBuilder.getMintMetadata(inputMint);
-
-      if (!meta.ok) {
-        return meta;
-      }
-
-      const units = parseDecimalToBaseUnits(amountDecimal, meta.value.decimals);
-
-      if (!units.ok) {
-        return units;
-      }
-
-      return ok(units.value.toString());
-    }
-
-    if (inputMint === SOL_MINT_ADDRESS) {
-      const units = parseDecimalToBaseUnits(amountDecimal, 9);
-
-      return units.ok ? ok(units.value.toString()) : units;
-    }
-
-    if (inputMint === USDC_MINT_ADDRESS) {
-      const units = parseDecimalToBaseUnits(amountDecimal, 6);
-
-      return units.ok ? ok(units.value.toString()) : units;
-    }
-
-    return err(
-      AppError.validation(
-        "Token decimal conversion unavailable for this mint without RPC mint metadata.",
-      ),
-    );
-  }
-
-  #buildToolsForAgent(agent: AutonomousAgent) {
-    const deps = this.#deps;
-    const allowedWalletSet = new Set<string>([agent.cdpWalletAddress, ...agent.watchWallets]);
-
-    return {
-      getAgentPortfolio: tool({
-        description:
-          "Inspect the autonomous agent's own Coinbase CDP Solana wallet SOL and SPL token balances.",
-        inputSchema: getAgentPortfolioInputSchema,
-        execute: async () => {
-          const portfolio = await deps.portfolioService.getUnifiedPortfolio({
-            walletId: `agent:${agent.id}`,
-            publicKey: agent.cdpWalletAddress,
-            bypassCache: true,
-          });
-
-          if (!portfolio.ok) {
-            return { ok: false, error: portfolio.error.message };
-          }
-
-          return {
-            ok: true,
-            walletAddress: agent.cdpWalletAddress,
-            totalUsd: portfolio.value.totalBalance,
-            items: portfolio.value.items.slice(0, 20),
-          };
-        },
-      }),
-
-      getTokenDetails: tool({
-        description:
-          "Fetch live CoinGecko/Helius token price, market cap, liquidity, 24h change, and on-chain rug safety audit for a Solana mint.",
-        inputSchema: getTokenDetailsInputSchema,
-        execute: async ({ mintAddress }) => {
-          const cleanMint = mintAddress.trim();
-
-          if (!decodeSolanaPublicKey(cleanMint).ok) {
-            return { ok: false, error: "Invalid Solana token mint address." };
-          }
-
-          const [details, safety] = await Promise.all([
-            deps.tokenIntelligence.fetchTokenDetails(cleanMint),
-            deps.tokenIntelligence.checkTokenSafety(cleanMint),
-          ]);
-
-          if (!details.ok) {
-            return { ok: false, error: details.error.message };
-          }
-
-          return {
-            ok: true,
-            token: {
-              ...details.value,
-              chartData: null,
-            },
-            safety: safety.ok ? safety.value : null,
-          };
-        },
-      }),
-
-      getTrendingTokens: tool({
-        description: "List trending, top gainers, volume leaders, or new Solana tokens via CoinGecko.",
-        inputSchema: getTrendingTokensInputSchema,
-        execute: async ({ category, limit }) => {
-          const listed = await deps.marketService.listTokens({
-            tab: category,
-            limit,
-          });
-
-          if (!listed.ok) {
-            return { ok: false, error: listed.error.message };
-          }
-
-          return { ok: true, tokens: listed.value };
-        },
-      }),
-
-      searchTokens: tool({
-        description: "Search Solana tokens by name, ticker symbol, or mint address.",
-        inputSchema: searchTokensInputSchema,
-        execute: async ({ query, limit }) => {
-          const found = await deps.tokenIntelligence.searchTokens(query, limit);
-
-          if (!found.ok) {
-            return { ok: false, error: found.error.message };
-          }
-
-          return { ok: true, tokens: found.value };
-        },
-      }),
-
-      getWatchedWalletActivity: tool({
-        description:
-          "Fetch recent Helius parsed transactions for either the agent's own wallet or one of its configured watched wallets.",
-        inputSchema: getWatchedWalletActivityInputSchema,
-        execute: async ({ walletAddress, limit }) => {
-          const target = walletAddress.trim();
-
-          if (!allowedWalletSet.has(target)) {
-            return {
-              ok: false,
-              error: "Wallet address is not in this agent's allowed watched wallet list.",
-            };
-          }
-
-          const history = await deps.portfolioService.getTransactionHistory({
-            publicKey: target,
-            limit,
-          });
-
-          if (!history.ok) {
-            return { ok: false, error: history.error.message };
-          }
-
-          return {
-            ok: true,
-            walletAddress: target,
-            transactions: history.value.items,
-          };
-        },
-      }),
-
-      getSwapQuote: tool({
-        description: "Get a live Jupiter v2 swap quote before executing a trade.",
-        inputSchema: swapParamsInputSchema,
-        execute: async ({ inputMint, outputMint, amountDecimal, slippageBps }) => {
-          const cleanInput = inputMint.trim();
-          const cleanOutput = outputMint.trim();
-
-          if (!decodeSolanaPublicKey(cleanInput).ok || !decodeSolanaPublicKey(cleanOutput).ok) {
-            return { ok: false, error: "Invalid Solana input or output mint address." };
-          }
-
-          const baseUnitsResult = await this.#resolveAmountBaseUnits(cleanInput, amountDecimal);
-
-          if (!baseUnitsResult.ok) {
-            return { ok: false, error: baseUnitsResult.error.message };
-          }
-
-          const boundedSlippage = Math.max(
-            MIN_AGENT_SLIPPAGE_BPS,
-            Math.min(MAX_AGENT_SLIPPAGE_BPS, Math.trunc(slippageBps)),
-          );
-
-          const quote = await deps.swapService.getQuote({
-            inputMint: cleanInput,
-            outputMint: cleanOutput,
-            amountBaseUnits: baseUnitsResult.value,
-            slippageBps: boundedSlippage,
-          });
-
-          if (!quote.ok) {
-            return { ok: false, error: quote.error.message };
-          }
-
-          return { ok: true, quote: quote.value };
-        },
-      }),
-
-      executeAgentSwap: tool({
-        description:
-          "Execute an autonomous Solana token swap from the agent's Coinbase CDP wallet using Jupiter Swap v2 and broadcast it on-chain.",
-        inputSchema: swapParamsInputSchema,
-        execute: async ({ inputMint, outputMint, amountDecimal, slippageBps }) => {
-          const cleanInput = inputMint.trim();
-          const cleanOutput = outputMint.trim();
-
-          if (!decodeSolanaPublicKey(cleanInput).ok || !decodeSolanaPublicKey(cleanOutput).ok) {
-            return { ok: false, error: "Invalid Solana input or output mint address." };
-          }
-
-          if (cleanInput === cleanOutput) {
-            return { ok: false, error: "Input and output mints must differ." };
-          }
-
-          const baseUnitsResult = await this.#resolveAmountBaseUnits(cleanInput, amountDecimal);
-
-          if (!baseUnitsResult.ok) {
-            return { ok: false, error: baseUnitsResult.error.message };
-          }
-
-          const boundedSlippage = Math.max(
-            MIN_AGENT_SLIPPAGE_BPS,
-            Math.min(MAX_AGENT_SLIPPAGE_BPS, Math.trunc(slippageBps)),
-          );
-
-          const built = await deps.swapService.buildSwapTransaction({
-            takerPublicKey: agent.cdpWalletAddress,
-            inputMint: cleanInput,
-            outputMint: cleanOutput,
-            amountBaseUnits: baseUnitsResult.value,
-            slippageBps: boundedSlippage,
-            gasless: false,
-          });
-
-          if (!built.ok) {
-            return { ok: false, error: built.error.message };
-          }
-
-          const signed = await deps.walletGateway.signTransaction({
-            address: agent.cdpWalletAddress,
-            unsignedTransactionBase64: built.value.swapTransaction,
-            idempotencyKey: Bun.randomUUIDv7(),
-          });
-
-          if (!signed.ok) {
-            return { ok: false, error: signed.error.message };
-          }
-
-          const broadcast = await deps.transactionBroadcaster.broadcastSignedTransaction(
-            signed.value,
-          );
-
-          if (!broadcast.ok) {
-            return { ok: false, error: broadcast.error.message };
-          }
-
-          const txSignature = broadcast.value;
-
-          await deps.agentRepository.recordAction({
-            id: Bun.randomUUIDv7(),
-            agentId: agent.id,
-            ownerWalletId: agent.ownerWalletId,
-            actionType: "swap",
-            message: `Swapped ${amountDecimal} from ${cleanInput} to ${cleanOutput}.`,
-            txSignature,
-            metadata: {
-              inputMint: cleanInput,
-              outputMint: cleanOutput,
-              amountDecimal,
-              amountBaseUnits: baseUnitsResult.value,
-              slippageBps: boundedSlippage,
-              jupiterRequestId: built.value.jupiterRequestId,
-            },
-          });
-
-          return {
-            ok: true,
-            txSignature,
-            inputMint: cleanInput,
-            outputMint: cleanOutput,
-            amountDecimal,
-          };
-        },
-      }),
-
-      notifyOwner: tool({
-        description:
-          "Send a push notification alert to the agent owner's mobile device and log an alert action.",
-        inputSchema: notifyOwnerInputSchema,
-        execute: async ({ title, body }) => {
-          await deps.pushQueue.enqueue({
-            walletId: agent.ownerWalletId,
-            title,
-            body,
-            eventType: "AGENT_ALERT",
-          });
-
-          await deps.agentRepository.recordAction({
-            id: Bun.randomUUIDv7(),
-            agentId: agent.id,
-            ownerWalletId: agent.ownerWalletId,
-            actionType: "alert",
-            message: `${title}: ${body}`,
-            metadata: { title, body },
-          });
-
-          return { ok: true, notified: true };
-        },
-      }),
-    };
-  }
-
-  async processSignal(job: AgentSignalJob): Promise<ProcessSignalOutcome> {
+  async processSignal(job: AgentSignalJob): Promise<SignalProcessingResult> {
     const found = await this.#deps.agentRepository.findById(job.agentId);
 
     if (!found.present) {
-      return { processed: false, reason: "agent_not_found" };
+      return {
+        processed: false,
+        retryable: false,
+        reason: "agent_not_found",
+        cardType: "none",
+        stepsUsed: 0,
+      };
     }
 
     const agent = found.value;
 
     if (agent.status !== "active") {
-      return { processed: false, reason: `agent_status_${agent.status}` };
+      return {
+        processed: false,
+        retryable: false,
+        reason: `agent_status_${agent.status}`,
+        cardType: "none",
+        stepsUsed: 0,
+      };
     }
 
     const modelResult = await this.#deps.modelProvider.resolveModel();
@@ -481,71 +155,128 @@ export class AgentCoroutineRunnerService {
     if (!modelResult.ok) {
       this.#deps.logger.warn({
         event: "agent.model_unavailable",
-        detail: `agentId=${agent.id} code=${modelResult.error.code}`,
+        context: { agentId: agent.id, signalId: job.signalId, code: modelResult.error.code },
       });
 
-      await this.#deps.agentRepository.recordAction({
-        id: Bun.randomUUIDv7(),
-        agentId: agent.id,
-        ownerWalletId: agent.ownerWalletId,
-        actionType: "error",
-        message: "AI model is temporarily unavailable to process signal.",
-        metadata: { signalId: job.signalId, signalType: job.type },
-      });
+      await this.#recordErrorAction(agent, job, "AI model is temporarily unavailable.");
 
-      return { processed: false, reason: "model_unavailable" };
+      return {
+        processed: false,
+        retryable: true,
+        reason: "model_unavailable",
+        cardType: "none",
+        stepsUsed: 0,
+      };
     }
+
+    let latestToolCard: OtakuCardContract | undefined = undefined;
+    let totalStepsUsed = 0;
+
+    const tools = createAutonomousAgentTools({
+      agent,
+      signal: job,
+      agentRepository: this.#deps.agentRepository,
+      walletGateway: this.#deps.walletGateway,
+      portfolioService: this.#deps.portfolioService,
+      marketService: this.#deps.marketService,
+      tokenIntelligence: this.#deps.tokenIntelligence,
+      swapService: this.#deps.swapService,
+      transactionBroadcaster: this.#deps.transactionBroadcaster,
+      pushQueue: this.#deps.pushQueue,
+      transferBuilder: this.#deps.transferBuilder,
+      transactionGateway: this.#deps.transactionGateway,
+      newsSocialGateway: this.#deps.newsSocialGateway,
+      predictionService: this.#deps.predictionService,
+      perpsService: this.#deps.perpsService,
+      yieldService: this.#deps.yieldService,
+      onToolCardProduced: (card) => {
+        latestToolCard = card;
+      },
+      clock: this.#deps.clock,
+      logger: this.#deps.logger,
+    });
 
     try {
       const response = await generateText({
         model: modelResult.value,
         system: buildAgentSystemPrompt(agent),
         prompt: buildSignalPrompt(job),
-        tools: this.#buildToolsForAgent(agent),
+        tools,
         stopWhen: stepCountIs(MAX_TOOL_STEPS),
+        output: Output.object({
+          name: "OtakuAgentResponse",
+          description:
+            "Structured autonomous agent evaluation response containing a narrative summary and typed UI card.",
+          schema: otakuAgentResponseSchema,
+        }),
       });
 
-      const summaryText = response.text.trim();
+      totalStepsUsed = response.steps.length;
 
-      if (summaryText.length > 0) {
-        await this.#deps.agentRepository.recordAction({
-          id: Bun.randomUUIDv7(),
-          agentId: agent.id,
-          ownerWalletId: agent.ownerWalletId,
-          actionType: "thought",
-          message: summaryText,
-          metadata: {
-            signalId: job.signalId,
-            signalType: job.type,
-            stepsUsed: response.steps.length,
-          },
-        });
-      }
-
-      await this.#deps.agentRepository.touchLastActive(
-        agent.id,
-        this.#deps.clock.nowDate().toISOString(),
+      const structured = this.#normalizeStructuredOutput(
+        response.output,
+        response.text,
+        latestToolCard,
       );
 
-      return { processed: true, reason: "completed" };
+      await this.#persistThoughtResult(agent, job, structured, totalStepsUsed);
+
+      return {
+        processed: true,
+        retryable: false,
+        reason: "completed",
+        cardType: structured.card.type,
+        stepsUsed: totalStepsUsed,
+      };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      if (NoObjectGeneratedError.isInstance(error) && error.text !== undefined) {
+        const recoveredText = error.text.trim();
+
+        if (recoveredText.length > 0) {
+          const fallbackStructured = this.#normalizeStructuredOutput(
+            undefined,
+            recoveredText,
+            latestToolCard,
+          );
+
+          await this.#persistThoughtResult(agent, job, fallbackStructured, totalStepsUsed);
+
+          return {
+            processed: true,
+            retryable: false,
+            reason: "completed_text_fallback",
+            cardType: fallbackStructured.card.type,
+            stepsUsed: totalStepsUsed,
+          };
+        }
+      }
+
+      const errorMessage = error instanceof Error ? error.message : String(error);
 
       this.#deps.logger.error({
         event: "agent.signal_execution_failed",
-        detail: `agentId=${agent.id} signalId=${job.signalId} error=${message}`,
+        context: {
+          agentId: agent.id,
+          signalId: job.signalId,
+          signalType: job.type,
+          attempt: job.attempt ?? 1,
+        },
+        detail: errorMessage,
       });
 
-      await this.#deps.agentRepository.recordAction({
-        id: Bun.randomUUIDv7(),
-        agentId: agent.id,
-        ownerWalletId: agent.ownerWalletId,
-        actionType: "error",
-        message: `Signal execution encountered an error (${job.type}).`,
-        metadata: { signalId: job.signalId, signalType: job.type },
-      });
+      await this.#recordErrorAction(
+        agent,
+        job,
+        `Signal execution encountered an error (${job.type}).`,
+      );
 
-      return { processed: false, reason: "execution_error" };
+      return {
+        processed: false,
+        retryable: true,
+        reason: "execution_error",
+        cardType: "none",
+        stepsUsed: totalStepsUsed,
+      };
     }
   }
 
@@ -590,7 +321,7 @@ export class AgentCoroutineRunnerService {
           ttlSeconds: TWITTER_LAST_ID_TTL_SECONDS,
         });
 
-        // Seed cache on initial sight so old posts never trigger backdated trades on deploy.
+        // Seed cache on first sight so historical posts never fire stale actions.
         if (!previousId.present) {
           continue;
         }
@@ -620,5 +351,89 @@ export class AgentCoroutineRunnerService {
       polledHandles,
       enqueuedSignals,
     };
+  }
+
+  #normalizeStructuredOutput(
+    modelOutput: OtakuAgentResponseContract | undefined,
+    rawText: string,
+    fallbackCard: OtakuCardContract | undefined,
+  ): OtakuAgentResponseContract {
+    if (modelOutput !== undefined) {
+      const card =
+        modelOutput.card.type === "conversation" && fallbackCard !== undefined
+          ? fallbackCard
+          : modelOutput.card;
+
+      return {
+        content: modelOutput.content.trim(),
+        card,
+      };
+    }
+
+    const cleanText = rawText.trim();
+
+    if (cleanText.startsWith("{")) {
+      try {
+        const parsed = otakuAgentResponseSchema.safeParse(JSON.parse(cleanText));
+
+        if (parsed.success) {
+          return parsed.data;
+        }
+      } catch {
+        // Fall through to text + latest tool card envelope.
+      }
+    }
+
+    return {
+      content: cleanText.length > 0 ? cleanText : "Signal evaluation completed.",
+      card: fallbackCard ?? { type: "conversation" },
+    };
+  }
+
+  async #persistThoughtResult(
+    agent: AutonomousAgent,
+    job: AgentSignalJob,
+    structured: OtakuAgentResponseContract,
+    stepsUsed: number,
+  ): Promise<void> {
+    if (structured.content.length > 0 || structured.card.type !== "conversation") {
+      await this.#deps.agentRepository.recordAction({
+        id: Bun.randomUUIDv7(),
+        agentId: agent.id,
+        ownerWalletId: agent.ownerWalletId,
+        actionType: "thought",
+        message: structured.content,
+        metadata: {
+          signalId: job.signalId,
+          signalType: job.type,
+          stepsUsed,
+          card: toStoredCardJson(structured.card),
+        },
+      });
+    }
+
+    await this.#deps.agentRepository.touchLastActive(
+      agent.id,
+      this.#deps.clock.nowDate().toISOString(),
+    );
+  }
+
+  async #recordErrorAction(
+    agent: AutonomousAgent,
+    job: AgentSignalJob,
+    message: string,
+  ): Promise<void> {
+    await this.#deps.agentRepository.recordAction({
+      id: Bun.randomUUIDv7(),
+      agentId: agent.id,
+      ownerWalletId: agent.ownerWalletId,
+      actionType: "error",
+      message,
+      metadata: {
+        signalId: job.signalId,
+        signalType: job.type,
+        attempt: job.attempt ?? 1,
+      },
+    });
   }
 }

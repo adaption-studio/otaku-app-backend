@@ -179,6 +179,35 @@ describe("Structured JSON logging & token redaction (OWASP A09)", () => {
     expect(firstLine).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(firstLine).not.toContain("eyJabc");
   });
+
+  test("recursively redacts sensitive keys and Bearer tokens inside structured context objects", () => {
+    const lines: string[] = [];
+
+    const logger = new StructuredJsonLogger((line) => {
+      lines.push(line);
+    });
+
+    logger.info({
+      event: "worker.agent_audit",
+      context: {
+        agentId: "agent-01",
+        apiKey: "cg_secret_live_key_123",
+        nested: {
+          seedPhrase: "abandon abandon abandon",
+          authHeader: "Bearer super_secret_jwt_value",
+        },
+      },
+    });
+
+    expect(lines.length).toBe(1);
+    const parsedLine = lines[0] ?? "";
+
+    expect(parsedLine).toContain('"agentId":"agent-01"');
+    expect(parsedLine).not.toContain("cg_secret_live_key_123");
+    expect(parsedLine).not.toContain("abandon");
+    expect(parsedLine).not.toContain("super_secret_jwt_value");
+    expect(parsedLine).toContain("[REDACTED]");
+  });
 });
 
 describe("AppError factory catalogue", () => {

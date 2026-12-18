@@ -1,3 +1,7 @@
+import { z } from "zod";
+
+import { jsonObjectSchema, type JsonObject, type JsonValue } from "@/shared/json.ts";
+
 export type LogLevel = "info" | "warn" | "error";
 
 export interface LogEntry {
@@ -7,6 +11,7 @@ export interface LogEntry {
   readonly statusCode?: number | undefined;
   readonly durationMs?: number | undefined;
   readonly detail?: string | undefined;
+  readonly context?: JsonObject | undefined;
 }
 
 export interface Logger {
@@ -24,6 +29,7 @@ interface SerializedLogRecord {
   statusCode?: number;
   durationMs?: number;
   detail?: string;
+  context?: JsonObject;
 }
 
 const BEARER_REDACTION_PATTERN = /Bearer\s+[A-Za-z0-9._~+/-]+=*/giu;
@@ -34,12 +40,61 @@ const PROTOCOL_TOKEN_PATTERN = /otaku\.[A-Za-z0-9._~+/-]+=*/giu;
 
 const QUERY_SECRET_PATTERN = /([?&](?:[\w-]*api[-_]?key|token|secret)=)[^&\s]+/giu;
 
+const SENSITIVE_KEY_PATTERN = /(?:secret|token|password|authorization|apikey|privatekey|mnemonic|seed)/iu;
+
+const stringScalarSchema = z.string();
+
 export function redactSensitiveText(text: string): string {
   return text
     .replaceAll(BEARER_REDACTION_PATTERN, "Bearer [REDACTED]")
     .replaceAll(BASIC_REDACTION_PATTERN, "Basic [REDACTED]")
     .replaceAll(PROTOCOL_TOKEN_PATTERN, "otaku.[REDACTED]")
     .replaceAll(QUERY_SECRET_PATTERN, "$1[REDACTED]");
+}
+
+function redactJsonObject(record: JsonObject, depth: number): JsonObject {
+  const sanitized: { [key: string]: JsonValue } = {};
+
+  for (const [key, entryValue] of Object.entries(record)) {
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      sanitized[key] = "[REDACTED]";
+      continue;
+    }
+
+    sanitized[key] = redactJsonValue(entryValue, depth + 1);
+  }
+
+  return sanitized;
+}
+
+function redactJsonValue(value: JsonValue, depth = 0): JsonValue {
+  if (depth > 6) {
+    return "[MAX_DEPTH]";
+  }
+
+  const strCheck = stringScalarSchema.safeParse(value);
+
+  if (strCheck.success) {
+    return redactSensitiveText(strCheck.data);
+  }
+
+  if (Array.isArray(value)) {
+    const items: JsonValue[] = [];
+
+    for (const element of value) {
+      items.push(redactJsonValue(element, depth + 1));
+    }
+
+    return items;
+  }
+
+  const objCheck = jsonObjectSchema.safeParse(value);
+
+  if (objCheck.success) {
+    return redactJsonObject(objCheck.data, depth);
+  }
+
+  return value;
 }
 
 export class StructuredJsonLogger implements Logger {
@@ -85,6 +140,10 @@ export class StructuredJsonLogger implements Logger {
 
     if (redactedDetail !== undefined) {
       record.detail = redactedDetail;
+    }
+
+    if (entry.context !== undefined) {
+      record.context = redactJsonObject(entry.context, 0);
     }
 
     this.#sink(JSON.stringify(record));

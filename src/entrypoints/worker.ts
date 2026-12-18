@@ -1,11 +1,15 @@
 import { AgentCoroutineRunnerService } from "@/application/agents/agentCoroutineRunner.ts";
+import { AgentSignalDispatcher } from "@/application/agents/agentSignalDispatcher.ts";
 import { AgentMemoryExtractionService } from "@/application/ai/memoryExtractionService.ts";
 import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
+import { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
 import { HeliusWebhookSyncService } from "@/application/portfolio/heliusWebhookSyncService.ts";
 import { PortfolioApplicationService } from "@/application/portfolio/portfolioUseCases.ts";
+import { PredictionMarketApplicationService } from "@/application/prediction/predictionUseCases.ts";
 import { PushNotificationApplicationService } from "@/application/push/pushUseCases.ts";
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
+import { YieldApplicationService } from "@/application/yield/yieldUseCases.ts";
 import { loadEnvironment } from "@/config/environment.ts";
 import { SystemClock } from "@/domain/shared/ports.ts";
 import { CdpAgentWalletGateway } from "@/infrastructure/agents/cdpAgentWalletGateway.ts";
@@ -15,10 +19,12 @@ import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbed
 import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
+import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
 import { StructuredJsonLogger } from "@/infrastructure/logging/structuredLogger.ts";
 import { CoinGeckoAndJupiterMarketClient } from "@/infrastructure/market/coingeckoAndJupiterMarketClient.ts";
 import { HttpRelateMemoryRepository } from "@/infrastructure/memory/httpRelateMemoryRepository.ts";
+import { HttpPhoenixPerpsGateway } from "@/infrastructure/phoenix/phoenixPerpsClient.ts";
 import { createSqlClient } from "@/infrastructure/postgres/createSqlClient.ts";
 import { PostgresPushTokenRepository } from "@/infrastructure/postgres/postgresDappAndPushRepositories.ts";
 import {
@@ -35,6 +41,7 @@ import { HeliusDasAndWebhookClient } from "@/infrastructure/solana/heliusDasAndW
 import { HttpSolanaRpcUpstream } from "@/infrastructure/solana/httpSolanaRpcUpstream.ts";
 import { OnChainSnsDomainResolver } from "@/infrastructure/solana/snsDomainResolver.ts";
 import { SolanaRpcTransferBuilder } from "@/infrastructure/solana/solanaTransferBuilder.ts";
+import { HttpYieldXyzGateway } from "@/infrastructure/yield/yieldXyzClient.ts";
 import { ScopedRpcTokenService } from "@/security/rpcTokenService.ts";
 
 function bootWorker(): void {
@@ -160,6 +167,22 @@ function bootWorker(): void {
     cache,
   });
 
+  const predictionService = new PredictionMarketApplicationService({
+    gateway: new HttpJupiterPredictionGateway(config.jupiter),
+    cache,
+  });
+
+  const perpsService = new PerpsApplicationService({
+    gateway: new HttpPhoenixPerpsGateway(config.phoenix),
+    cache,
+  });
+
+  const yieldService = new YieldApplicationService({
+    gateway: new HttpYieldXyzGateway(config.yieldXyz, logger),
+    cache,
+    logger,
+  });
+
   const agentSignalQueue = new RedisStreamAgentSignalQueue(redisQueue, logger);
 
   const agentRunner = new AgentCoroutineRunnerService({
@@ -174,10 +197,24 @@ function bootWorker(): void {
     transactionBroadcaster: rpcProxyService,
     pushQueue,
     transferBuilder: new SolanaRpcTransferBuilder(solanaRpcUpstream),
+    transactionGateway: heliusClient,
     newsSocialGateway: socialFeedClient,
+    predictionService,
+    perpsService,
+    yieldService,
     cache,
     clock,
     logger,
+  });
+
+  const agentDispatcher = new AgentSignalDispatcher({
+    signalQueue: agentSignalQueue,
+    processor: agentRunner,
+    clock,
+    logger,
+    maxConcurrentAgents: 5,
+    defaultMaxAttempts: 3,
+    stalePendingMinIdleMs: 60_000,
   });
 
   let running = true;
@@ -277,19 +314,22 @@ function bootWorker(): void {
 
   const runAgentSignalLoop = async (): Promise<void> => {
     await agentSignalQueue.ensureConsumerGroup();
+    await agentDispatcher.recoverStalePending(consumerName, 10);
+
+    let lastPendingSweepMs = clock.nowMs();
 
     while (running) {
-      const batch = await agentSignalQueue.readNextBatch(consumerName, 10, 2_000);
+      const batch = await agentSignalQueue.readNextBatch(consumerName, 15, 2_000);
 
-      for (const envelope of batch) {
-        const outcome = await agentRunner.processSignal(envelope.job);
+      if (batch.length > 0) {
+        await agentDispatcher.dispatchBatch(batch);
+      }
 
-        await agentSignalQueue.acknowledge(envelope.messageId);
+      const nowMs = clock.nowMs();
 
-        logger.info({
-          event: "worker.agent_signal_processed",
-          detail: `agentId=${envelope.job.agentId} type=${envelope.job.type} processed=${String(outcome.processed)} reason=${outcome.reason}`,
-        });
+      if (nowMs - lastPendingSweepMs >= 30_000) {
+        lastPendingSweepMs = nowMs;
+        await agentDispatcher.recoverStalePending(consumerName, 10);
       }
     }
   };

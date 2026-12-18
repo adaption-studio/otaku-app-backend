@@ -2255,25 +2255,10 @@ export function createOtakuToolExecutors(deps: OtakuAiToolDependencies) {
   };
 }
 
-export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
-  const executors = createOtakuToolExecutors(deps);
+type OtakuToolExecutors = ReturnType<typeof createOtakuToolExecutors>;
 
+function buildSharedResearchToolSet(executors: OtakuToolExecutors) {
   return {
-    agentMemory: tool({
-      description:
-        "Save, load, or clear persistent per-user memory (trading style, watchlists, preferences). Pass valueJson as a JSON-encoded string when saving, or null otherwise.",
-      strict: true,
-      inputSchema: z.object({
-        action: z.enum(["save", "load", "clear"]).describe("Memory operation to perform."),
-        key: z.string().min(1).max(120).describe("Logical memory key, or 'all' when clearing everything."),
-        valueJson: z
-          .string()
-          .nullable()
-          .describe("JSON-encoded value to save when action is 'save'; null for load/clear."),
-      }),
-      execute: executors.agentMemory,
-    }),
-
     getMarketData: tool({
       description:
         "Fetch and filter live Solana market discovery lists (trending, gainers, volume, stocks, market_cap, new_pairs) powered by CoinGecko Pro and Jupiter. Supports advanced numeric filters (price, market cap, 24h volume, 24h % change) and sorting so the returned order matches user intent.",
@@ -2352,7 +2337,7 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
 
     analyzeWallet: tool({
       description:
-        "Summarize token balances, total portfolio value, and NFT count for the authenticated user's wallet (pass address=null) or any specific Solana wallet address.",
+        "Summarize token balances, total portfolio value, and NFT count for the authenticated wallet (pass address=null) or any specific Solana wallet address.",
       strict: true,
       inputSchema: z.object({
         address: z
@@ -2360,14 +2345,14 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .min(32)
           .max(44)
           .nullable()
-          .describe("Base58 Solana wallet address, or null to inspect the authenticated user's own wallet."),
+          .describe("Base58 Solana wallet address, or null to inspect the active wallet."),
       }),
       execute: executors.analyzeWallet,
     }),
 
     getWalletTransactionHistory: tool({
       description:
-        "Fetch recent decoded Solana transactions (swaps, transfers) via Helius Parsed Events. Pass address=null for the authenticated user's own wallet.",
+        "Fetch recent decoded Solana transactions (swaps, transfers) via Helius Parsed Events. Pass address=null for the active wallet.",
       strict: true,
       inputSchema: z.object({
         address: z
@@ -2375,7 +2360,7 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .min(32)
           .max(44)
           .nullable()
-          .describe("Base58 Solana wallet address, or null for the authenticated user's wallet."),
+          .describe("Base58 Solana wallet address, or null for the active wallet."),
         limit: z.number().int().min(1).max(25).describe("Number of recent transactions (e.g. 10)."),
       }),
       execute: executors.getWalletTransactionHistory,
@@ -2453,6 +2438,154 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
           .describe("Specific perp market symbol like 'SOL-PERP', or null for all perp markets."),
       }),
       execute: executors.getPerpMarkets,
+    }),
+
+    getTransactionDetails: tool({
+      description:
+        "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC, returning a transaction_receipt card.",
+      strict: true,
+      inputSchema: z.object({
+        signature: z.string().min(64).max(96).describe("Base58 Solana transaction signature."),
+      }),
+      execute: executors.getTransactionDetails,
+    }),
+
+    getTokenPnl: tool({
+      description:
+        "Compute realized/unrealized profit & loss overview and per-token performance for the active wallet (address=null) or a specified Solana wallet.",
+      strict: true,
+      inputSchema: z.object({
+        address: z.string().min(32).max(44).nullable().describe("Target Solana wallet address, or null for active wallet."),
+        mint: z.string().min(32).max(44).nullable().describe("Optional token mint filter, or null for overall portfolio PnL."),
+      }),
+      execute: executors.getTokenPnl,
+    }),
+
+    searchTokensByDex: tool({
+      description:
+        "Discover active Solana pools and tokens on a specific DEX (raydium, orca, meteora, pump-fun, pumpswap, launchlab) using CoinGecko Onchain API.",
+      strict: true,
+      inputSchema: z.object({
+        dex: z
+          .enum(["raydium", "orca", "meteora", "pump-fun", "pumpswap", "launchlab"])
+          .describe("Solana DEX slug to query."),
+        limit: z.number().int().min(1).max(20).describe("Number of tokens to return (e.g. 6)."),
+        minVolume24hUsd: z.number().min(0).nullable().describe("Minimum 24h volume USD filter, or null."),
+        sortBy: z
+          .enum(["default", "volume_24h_desc", "change_24h_desc"])
+          .describe("Sort ordering."),
+      }),
+      execute: executors.searchTokensByDex,
+    }),
+
+    getLatestCryptoNews: tool({
+      description:
+        "Fetch latest curated Solana, crypto, and business/macro headlines from Redis-cached X news feeds (or CryptoCompare fallback).",
+      strict: true,
+      inputSchema: z.object({
+        category: z.enum(["all", "crypto", "business"]).describe("News vertical filter: 'all', 'crypto', or 'business'."),
+        query: z.string().max(80).nullable().describe("Optional keyword filter (e.g. 'Solana', 'Fed'), or null."),
+        limit: z.number().int().min(1).max(8).describe("Number of articles to return (e.g. 5)."),
+      }),
+      execute: executors.getLatestCryptoNews,
+    }),
+
+    getSolanaKolPosts: tool({
+      description:
+        "Fetch recent X/Twitter posts from curated Solana KOLs (Tier 1/2/3 voices) or a specific handle.",
+      strict: true,
+      inputSchema: z.object({
+        tier: z.enum(["all", "tier1", "tier2", "tier3"]).describe("Curated KOL tier filter ('all', 'tier1', 'tier2', 'tier3')."),
+        handle: z.string().max(40).nullable().describe("Specific X handle (e.g. 'toly', 'mert'), or null for curated KOL feed."),
+        limit: z.number().int().min(1).max(8).describe("Number of posts to return (e.g. 5)."),
+      }),
+      execute: executors.getSolanaKolPosts,
+    }),
+
+    searchTwitter: tool({
+      description: "Search live X/Twitter posts by keyword or ticker when configured.",
+      strict: true,
+      inputSchema: z.object({
+        query: z.string().min(1).max(160).describe("Search query string (e.g. '$BONK', 'Solana Seeker')."),
+        sortType: z.enum(["Top", "Latest"]).describe("Result sorting mode."),
+        limit: z.number().int().min(1).max(10).describe("Number of posts to return (e.g. 5)."),
+      }),
+      execute: executors.searchTwitter,
+    }),
+
+    getSolanaYields: tool({
+      description:
+        "List top live Solana staking, liquid staking (Marinade mSOL / Native), and DeFi lending/vault yield opportunities (Kamino, Drift) via Yield.xyz, returning an interactive yield_opportunities card.",
+      strict: true,
+      inputSchema: z.object({
+        type: z
+          .enum(["staking", "restaking", "lending", "vault", "liquid-staking"])
+          .nullable()
+          .describe("Optional yield category filter, or null for all Solana yields."),
+        token: z
+          .string()
+          .max(44)
+          .nullable()
+          .describe("Optional token symbol or mint filter (e.g. 'SOL', 'USDC'), or null."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(12)
+          .nullable()
+          .describe("Maximum yields to display (default 8, max 12), or null."),
+      }),
+      execute: executors.getSolanaYields,
+    }),
+
+    getYieldValidators: tool({
+      description:
+        "List top Solana validators (APY, commission, TVL, preferred status) for a native SOL staking yield opportunity that requires validator selection.",
+      strict: true,
+      inputSchema: z.object({
+        yieldId: z
+          .string()
+          .min(3)
+          .max(96)
+          .describe("Yield.xyz opportunity ID, e.g. 'solana-sol-native-multivalidator-staking'."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(25)
+          .nullable()
+          .describe("Maximum validators to list (default 8), or null."),
+      }),
+      execute: executors.getYieldValidators,
+    }),
+  };
+}
+
+export function createSharedResearchTools(deps: OtakuAiToolDependencies) {
+  const executors = createOtakuToolExecutors(deps);
+
+  return buildSharedResearchToolSet(executors);
+}
+
+export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
+  const executors = createOtakuToolExecutors(deps);
+
+  return {
+    ...buildSharedResearchToolSet(executors),
+
+    agentMemory: tool({
+      description:
+        "Save, load, or clear persistent per-user memory (trading style, watchlists, preferences). Pass valueJson as a JSON-encoded string when saving, or null otherwise.",
+      strict: true,
+      inputSchema: z.object({
+        action: z.enum(["save", "load", "clear"]).describe("Memory operation to perform."),
+        key: z.string().min(1).max(120).describe("Logical memory key, or 'all' when clearing everything."),
+        valueJson: z
+          .string()
+          .nullable()
+          .describe("JSON-encoded value to save when action is 'save'; null for load/clear."),
+      }),
+      execute: executors.agentMemory,
     }),
 
     prepareSwapTransaction: tool({
@@ -2556,16 +2689,6 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
       execute: executors.prepareTokenLaunch,
     }),
 
-    getTransactionDetails: tool({
-      description:
-        "Parse and inspect a Solana transaction signature via Helius Enhanced Transactions / RPC, returning a transaction_receipt card.",
-      strict: true,
-      inputSchema: z.object({
-        signature: z.string().min(64).max(96).describe("Base58 Solana transaction signature."),
-      }),
-      execute: executors.getTransactionDetails,
-    }),
-
     searchConversationHistory: tool({
       description:
         "Search or recall the authenticated user's own past AI chat sessions and messages in Otaku.",
@@ -2577,69 +2700,6 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         limit: z.number().int().min(1).max(20).describe("Maximum items to return (e.g. 5)."),
       }),
       execute: executors.searchConversationHistory,
-    }),
-
-    getTokenPnl: tool({
-      description:
-        "Compute realized/unrealized profit & loss overview and per-token performance for the authenticated user's wallet (address=null) or a specified Solana wallet.",
-      strict: true,
-      inputSchema: z.object({
-        address: z.string().min(32).max(44).nullable().describe("Target Solana wallet address, or null for authenticated wallet."),
-        mint: z.string().min(32).max(44).nullable().describe("Optional token mint filter, or null for overall portfolio PnL."),
-      }),
-      execute: executors.getTokenPnl,
-    }),
-
-    searchTokensByDex: tool({
-      description:
-        "Discover active Solana pools and tokens on a specific DEX (raydium, orca, meteora, pump-fun, pumpswap, launchlab) using CoinGecko Onchain API.",
-      strict: true,
-      inputSchema: z.object({
-        dex: z
-          .enum(["raydium", "orca", "meteora", "pump-fun", "pumpswap", "launchlab"])
-          .describe("Solana DEX slug to query."),
-        limit: z.number().int().min(1).max(20).describe("Number of tokens to return (e.g. 6)."),
-        minVolume24hUsd: z.number().min(0).nullable().describe("Minimum 24h volume USD filter, or null."),
-        sortBy: z
-          .enum(["default", "volume_24h_desc", "change_24h_desc"])
-          .describe("Sort ordering."),
-      }),
-      execute: executors.searchTokensByDex,
-    }),
-
-    getLatestCryptoNews: tool({
-      description:
-        "Fetch latest curated Solana, crypto, and business/macro headlines from Redis-cached X news feeds (or CryptoCompare fallback).",
-      strict: true,
-      inputSchema: z.object({
-        category: z.enum(["all", "crypto", "business"]).describe("News vertical filter: 'all', 'crypto', or 'business'."),
-        query: z.string().max(80).nullable().describe("Optional keyword filter (e.g. 'Solana', 'Fed'), or null."),
-        limit: z.number().int().min(1).max(8).describe("Number of articles to return (e.g. 5)."),
-      }),
-      execute: executors.getLatestCryptoNews,
-    }),
-
-    getSolanaKolPosts: tool({
-      description:
-        "Fetch recent X/Twitter posts from curated Solana KOLs (Tier 1/2/3 voices) or a specific handle.",
-      strict: true,
-      inputSchema: z.object({
-        tier: z.enum(["all", "tier1", "tier2", "tier3"]).describe("Curated KOL tier filter ('all', 'tier1', 'tier2', 'tier3')."),
-        handle: z.string().max(40).nullable().describe("Specific X handle (e.g. 'toly', 'mert'), or null for curated KOL feed."),
-        limit: z.number().int().min(1).max(8).describe("Number of posts to return (e.g. 5)."),
-      }),
-      execute: executors.getSolanaKolPosts,
-    }),
-
-    searchTwitter: tool({
-      description: "Search live X/Twitter posts by keyword or ticker when configured.",
-      strict: true,
-      inputSchema: z.object({
-        query: z.string().min(1).max(160).describe("Search query string (e.g. '$BONK', 'Solana Seeker')."),
-        sortType: z.enum(["Top", "Latest"]).describe("Result sorting mode."),
-        limit: z.number().int().min(1).max(10).describe("Number of posts to return (e.g. 5)."),
-      }),
-      execute: executors.searchTwitter,
     }),
 
     previewTokenLaunch: tool({
@@ -2909,52 +2969,6 @@ export function createOtakuAiTools(deps: OtakuAiToolDependencies) {
         pairLabel: z.string().max(120).nullable().describe("Optional pair label for approval prompt, or null."),
       }),
       execute: executors.prepareCancelDcaOrder,
-    }),
-
-    getSolanaYields: tool({
-      description:
-        "List top live Solana staking, liquid staking (Marinade mSOL / Native), and DeFi lending/vault yield opportunities (Kamino, Drift) via Yield.xyz, returning an interactive yield_opportunities card.",
-      strict: true,
-      inputSchema: z.object({
-        type: z
-          .enum(["staking", "restaking", "lending", "vault", "liquid-staking"])
-          .nullable()
-          .describe("Optional yield category filter, or null for all Solana yields."),
-        token: z
-          .string()
-          .max(44)
-          .nullable()
-          .describe("Optional token symbol or mint filter (e.g. 'SOL', 'USDC'), or null."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(12)
-          .nullable()
-          .describe("Maximum yields to display (default 8, max 12), or null."),
-      }),
-      execute: executors.getSolanaYields,
-    }),
-
-    getYieldValidators: tool({
-      description:
-        "List top Solana validators (APY, commission, TVL, preferred status) for a native SOL staking yield opportunity that requires validator selection.",
-      strict: true,
-      inputSchema: z.object({
-        yieldId: z
-          .string()
-          .min(3)
-          .max(96)
-          .describe("Yield.xyz opportunity ID, e.g. 'solana-sol-native-multivalidator-staking'."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(25)
-          .nullable()
-          .describe("Maximum validators to list (default 8), or null."),
-      }),
-      execute: executors.getYieldValidators,
     }),
 
     getMyYieldPositions: tool({

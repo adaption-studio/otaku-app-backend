@@ -8,6 +8,11 @@ import type {
   AutonomousAgent,
 } from "@/domain/agents/ports.ts";
 import type { SolanaTransferBuilder } from "@/domain/ai/ports.ts";
+import {
+  otakuCardSchema,
+  type OtakuCardContract,
+  type TxExecutedCardContract,
+} from "@/domain/ai/schemas.ts";
 import type { Clock } from "@/domain/shared/ports.ts";
 import type { SignedTransactionBroadcaster, WalletEventPublisher } from "@/domain/swap/ports.ts";
 import type { Logger } from "@/infrastructure/logging/structuredLogger.ts";
@@ -71,6 +76,7 @@ export interface AgentActionDto {
   readonly timestamp: string;
   readonly txSignature: string | undefined;
   readonly metadata: JsonObject;
+  readonly card: OtakuCardContract | undefined;
 }
 
 export interface CreateAgentCommand {
@@ -148,6 +154,8 @@ function toAgentConfigDto(agent: AutonomousAgent): AgentConfigDto {
 }
 
 function toAgentActionDto(record: AgentActionRecord): AgentActionDto {
+  const parsedCard = otakuCardSchema.safeParse(record.metadata["card"]);
+
   return {
     id: record.id,
     type: record.actionType,
@@ -155,6 +163,7 @@ function toAgentActionDto(record: AgentActionRecord): AgentActionDto {
     timestamp: record.createdAt,
     txSignature: record.txSignature,
     metadata: record.metadata,
+    card: parsedCard.success ? parsedCard.data : undefined,
   };
 }
 
@@ -543,18 +552,38 @@ export class AgentApplicationService {
     }
 
     const resolvedMint = normalizedMint ?? SOL_MINT_ADDRESS;
+    const symbolLabel = resolvedMint === SOL_MINT_ADDRESS ? "SOL" : resolvedMint.slice(0, 6);
+    const txSignature = broadcast.value;
+
+    const withdrawCard: TxExecutedCardContract = {
+      type: "tx_executed",
+      actionKind: "withdraw",
+      title: `Withdrew ${command.amountDecimal.trim()} ${symbolLabel} to Owner`,
+      txSignature,
+      status: "submitted",
+      inputSymbol: symbolLabel,
+      inputAmount: command.amountDecimal.trim(),
+      outputSymbol: null,
+      outputAmount: null,
+      valueUsd: null,
+      slippageBps: null,
+      protocol: normalizedMint === null ? "Solana SystemProgram" : "Solana SPL Token",
+      solscanUrl: `https://solscan.io/tx/${txSignature}`,
+      executedAt: this.#deps.clock.nowDate().toISOString(),
+    };
 
     await this.#deps.agentRepository.recordAction({
       id: Bun.randomUUIDv7(),
       agentId: agent.id,
       ownerWalletId: agent.ownerWalletId,
       actionType: "withdraw",
-      message: `Withdrew ${command.amountDecimal.trim()} (${resolvedMint === SOL_MINT_ADDRESS ? "SOL" : resolvedMint}) to owner wallet ${command.ownerPublicKey}.`,
-      txSignature: broadcast.value,
+      message: `Withdrew ${command.amountDecimal.trim()} (${normalizedMint === null ? "SOL" : resolvedMint}) to owner wallet ${command.ownerPublicKey}.`,
+      txSignature,
       metadata: {
         recipient: command.ownerPublicKey,
         mint: resolvedMint,
         amountDecimal: command.amountDecimal.trim(),
+        card: withdrawCard,
       },
     });
 

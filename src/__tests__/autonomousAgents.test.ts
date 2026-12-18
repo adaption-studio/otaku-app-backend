@@ -3,7 +3,16 @@ import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 
 import { AgentCoroutineRunnerService } from "@/application/agents/agentCoroutineRunner.ts";
+import {
+  AgentSignalDispatcher,
+  type AgentSignalProcessor,
+} from "@/application/agents/agentSignalDispatcher.ts";
+import { createAutonomousAgentTools } from "@/application/agents/createAutonomousAgentTools.ts";
 import { AgentApplicationService } from "@/application/agents/agentUseCases.ts";
+import {
+  createOtakuAiTools,
+  createSharedResearchTools,
+} from "@/application/ai/createOtakuAiTools.ts";
 import { AuthApplicationService } from "@/application/auth/authUseCases.ts";
 import { CheckReadinessUseCase } from "@/application/health/checkReadiness.ts";
 import { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
@@ -12,6 +21,7 @@ import { ReferralApplicationService } from "@/application/referral/referralUseCa
 import { SolanaRpcProxyService } from "@/application/rpc/rpcProxyService.ts";
 import { SwapApplicationService } from "@/application/swap/swapUseCases.ts";
 import { parseEnvironment } from "@/config/environment.ts";
+import { otakuCardSchema } from "@/domain/ai/schemas.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterSwapGateway } from "@/infrastructure/jupiter/jupiterSwapClient.ts";
@@ -22,6 +32,7 @@ import {
   InMemoryAgentRepository,
   InMemoryAgentSignalQueue,
 } from "@/infrastructure/memory/inMemoryAgentStores.ts";
+import { InMemoryAiMemoryRepository } from "@/infrastructure/memory/inMemoryAiStores.ts";
 import {
   InMemoryAccessTokenRevocationStore,
   InMemoryChallengeNonceStore,
@@ -434,6 +445,12 @@ function createAgentTestHarness() {
             content: [
               {
                 type: "tool-call",
+                toolCallId: "tc_agent_wallet",
+                toolName: "getAgentWalletInfo",
+                input: JSON.stringify({}),
+              },
+              {
+                type: "tool-call",
                 toolCallId: "tc_agent_swap",
                 toolName: "executeAgentSwap",
                 input: JSON.stringify({
@@ -448,8 +465,11 @@ function createAgentTestHarness() {
                 toolCallId: "tc_agent_notify",
                 toolName: "notifyOwner",
                 input: JSON.stringify({
+                  severity: "opportunity",
                   title: "BONK Buy Executed",
                   body: "Swapped 0.25 SOL into BONK based on watched whale alert.",
+                  recommendedAction: "Monitor BONK liquidity over next 1h.",
+                  txSignature: null,
                 }),
               },
             ],
@@ -466,7 +486,21 @@ function createAgentTestHarness() {
           content: [
             {
               type: "text",
-              text: "Bought BONK with 0.25 SOL and alerted the owner.",
+              text: JSON.stringify({
+                content: "Bought BONK with 0.25 SOL and alerted the owner.",
+                card: {
+                  type: "agent_research",
+                  title: "BONK Momentum Entry",
+                  topic: "Whale Signal + On-Chain Execution",
+                  sentiment: "bullish",
+                  confidence: "high",
+                  summary: "Executed a 0.25 SOL swap into BONK via Jupiter v2 after signal validation.",
+                  keyFindings: ["CDP wallet funded with 2 SOL", "Slippage bounded at 100 bps"],
+                  risks: ["Short-term meme volatility"],
+                  referencedMints: [BONK_MINT],
+                  sources: [{ label: "Jupiter Swap v2", url: "https://jup.ag" }],
+                },
+              }),
             },
           ],
           finishReason: { unified: "stop", raw: "stop" },
@@ -845,9 +879,10 @@ describe("Autonomous Agents E2E", () => {
       const outcome = await runner.processSignal(firstEnvelope.job);
 
       expect(outcome.processed).toBe(true);
+      expect(outcome.cardType).toBe("agent_research");
       await harness.signalQueue.acknowledge(firstEnvelope.messageId);
 
-      // Verify CDP signed the Jupiter swap tx, push alert was queued, and actions were persisted.
+      // Verify CDP signed the Jupiter swap tx, push alert was queued, and structured cards persisted.
       expect(harness.walletGateway.signedRequests).toHaveLength(1);
       expect(harness.pushQueue.jobs.some((j) => j.eventType === "AGENT_ALERT")).toBe(true);
 
@@ -860,6 +895,31 @@ describe("Autonomous Agents E2E", () => {
       expect(actions.some((a) => a.actionType === "swap" && a.txSignature !== undefined)).toBe(true);
       expect(actions.some((a) => a.actionType === "alert")).toBe(true);
       expect(actions.some((a) => a.actionType === "thought")).toBe(true);
+
+      // Verify HTTP GET /actions exposes validated structured cards on each action.
+      const actionsRes = await fetch(
+        new URL(`/api/v1/agents/${created.id}/actions`, harness.server.url),
+        { headers: { Authorization: `Bearer ${owner.accessToken}` } },
+      );
+
+      expect(actionsRes.status).toBe(200);
+
+      const actionsPayload = z
+        .object({
+          success: z.literal(true),
+          actions: z.array(
+            z.object({
+              id: z.string(),
+              type: z.string(),
+              card: otakuCardSchema.optional(),
+            }),
+          ),
+        })
+        .parse(await actionsRes.json());
+
+      expect(actionsPayload.actions.some((a) => a.card?.type === "tx_executed")).toBe(true);
+      expect(actionsPayload.actions.some((a) => a.card?.type === "agent_alert")).toBe(true);
+      expect(actionsPayload.actions.some((a) => a.card?.type === "agent_research")).toBe(true);
 
       // First Twitter poll seeds cache without enqueuing historical tweets.
       const firstPoll = await runner.pollWatchedTwitterAccounts();
@@ -877,5 +937,330 @@ describe("Autonomous Agents E2E", () => {
     } finally {
       harness.cleanup();
     }
+  });
+
+  test("validates all 4 new agent structured cards and keeps shared tools consistent across Chat and Autonomous Agents", () => {
+    const sampleSig = encodeBase58(new Uint8Array(64).fill(55));
+    const samplePubkey = encodeBase58(new Uint8Array(32).fill(8));
+    const harness = createAgentTestHarness();
+
+    try {
+      const fakeClock = new ManualClock();
+      const fakeCache = new InMemoryKeyValueCache(fakeClock);
+      const noopLogger = new StructuredJsonLogger(() => {});
+      const upstream = new HttpSolanaRpcUpstream(harness.config.solanaRpc, noopLogger);
+
+      const market = new CoinGeckoAndJupiterMarketClient(
+        harness.config.coingecko,
+        harness.config.jupiter,
+        noopLogger,
+      );
+
+      const helius = new HeliusDasAndWebhookClient(
+        harness.config.solanaRpc,
+        harness.config.heliusWebhook,
+        noopLogger,
+      );
+
+      const store = new InMemoryWalletAndReferralStore();
+
+      const portfolio = new PortfolioApplicationService({
+        holdingsGateway: helius,
+        priceGateway: market,
+        nftCollectionGateway: market,
+        historyGateway: helius,
+        domainResolver: new OnChainSnsDomainResolver(upstream, noopLogger),
+        snapshotRepository: store,
+        webhookRegistry: store,
+        cache: fakeCache,
+        clock: fakeClock,
+        logger: noopLogger,
+        profileRepository: store,
+      });
+
+      const tokenIntel = new CoinGeckoHeliusTokenIntelligenceClient(
+        harness.config.coingecko,
+        harness.config.jupiter,
+        upstream,
+        noopLogger,
+      );
+
+      const mktService = new MarketDiscoveryApplicationService({
+        gateway: market,
+        tokenDetailsGateway: tokenIntel,
+        cache: fakeCache,
+        logger: noopLogger,
+        fxRateResolver: portfolio,
+      });
+
+      const sharedKeys = Object.keys(
+        createSharedResearchTools({
+          walletId: "w1",
+          publicKey: samplePubkey,
+          memoryRepository: new InMemoryAiMemoryRepository(),
+          portfolioService: portfolio,
+          marketService: mktService,
+          tokenIntelligence: tokenIntel,
+          clock: fakeClock,
+          logger: noopLogger,
+        }),
+      );
+
+      const chatToolKeys = new Set(
+        Object.keys(
+          createOtakuAiTools({
+            walletId: "w1",
+            publicKey: samplePubkey,
+            memoryRepository: new InMemoryAiMemoryRepository(),
+            portfolioService: portfolio,
+            marketService: mktService,
+            tokenIntelligence: tokenIntel,
+            clock: fakeClock,
+            logger: noopLogger,
+          }),
+        ),
+      );
+
+      const autonomousToolKeys = new Set(
+        Object.keys(
+          createAutonomousAgentTools({
+            agent: {
+              id: "ag-1",
+              ownerWalletId: "w1",
+              ownerPublicKey: samplePubkey,
+              name: "Scout",
+              systemInstruction: "Watch SOL.",
+              cdpWalletId: "cdp:ag-1",
+              cdpWalletAddress: encodeBase58(new Uint8Array(32).fill(9)),
+              status: "active",
+              deploymentUiLabel: "Online",
+              watchWallets: [],
+              watchTwitter: [],
+              taskConfig: {},
+              aiModel: "gpt-5.2",
+              createdAt: "2026-12-18T00:00:00.000Z",
+              updatedAt: "2026-12-18T00:00:00.000Z",
+              lastActiveAt: undefined,
+            },
+            signal: {
+              signalId: "sig-1",
+              agentId: "ag-1",
+              ownerWalletId: "w1",
+              type: "AGENT_BOOT",
+              summary: "Boot",
+              payload: {},
+              createdAtMs: 1,
+            },
+            agentRepository: new InMemoryAgentRepository(),
+            walletGateway: new FakeAgentWalletGateway(),
+            portfolioService: portfolio,
+            marketService: mktService,
+            tokenIntelligence: tokenIntel,
+            swapService: new SwapApplicationService({
+              jupiterGateway: new HttpJupiterSwapGateway(harness.config.jupiter),
+              transactionBroadcaster: new SolanaRpcProxyService({
+                publicBaseUrl: harness.config.publicBaseUrl,
+                upstream,
+                tokenService: new ScopedRpcTokenService(
+                  { secret: harness.config.rpcTokenSecret, ttlSeconds: 300 },
+                  fakeClock,
+                ),
+                clock: fakeClock,
+              }),
+              cache: fakeCache,
+            }),
+            transactionBroadcaster: new SolanaRpcProxyService({
+              publicBaseUrl: harness.config.publicBaseUrl,
+              upstream,
+              tokenService: new ScopedRpcTokenService(
+                { secret: harness.config.rpcTokenSecret, ttlSeconds: 300 },
+                fakeClock,
+              ),
+              clock: fakeClock,
+            }),
+            pushQueue: new InMemoryPushNotificationQueue(),
+            clock: fakeClock,
+            logger: noopLogger,
+          }),
+        ),
+      );
+
+      for (const sharedToolKey of sharedKeys) {
+        expect(chatToolKeys.has(sharedToolKey)).toBe(true);
+        expect(autonomousToolKeys.has(sharedToolKey)).toBe(true);
+      }
+
+      expect(autonomousToolKeys.has("executeAgentSwap")).toBe(true);
+      expect(autonomousToolKeys.has("executeAgentTransfer")).toBe(true);
+      expect(autonomousToolKeys.has("getAgentWalletInfo")).toBe(true);
+      expect(autonomousToolKeys.has("notifyOwner")).toBe(true);
+    } finally {
+      harness.cleanup();
+    }
+
+    expect(
+      otakuCardSchema.safeParse({
+        type: "tx_executed",
+        actionKind: "swap",
+        title: "Executed Swap",
+        txSignature: sampleSig,
+        status: "confirmed",
+        inputSymbol: "SOL",
+        inputAmount: "0.5",
+        outputSymbol: "BONK",
+        outputAmount: "2000000",
+        valueUsd: 90,
+        slippageBps: 100,
+        protocol: "Jupiter Swap v2",
+        solscanUrl: `https://solscan.io/tx/${sampleSig}`,
+        executedAt: "2026-12-18T12:00:00.000Z",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      otakuCardSchema.safeParse({
+        type: "agent_wallet_info",
+        agentName: "Scout",
+        walletAddress: samplePubkey,
+        status: "active",
+        totalValueUsd: 250,
+        solBalance: 1.25,
+        holdings: [],
+        watchedWallets: [samplePubkey],
+        watchedTwitter: ["otaku_finance"],
+        lastActiveAt: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      otakuCardSchema.safeParse({
+        type: "agent_alert",
+        severity: "critical",
+        title: "Stop-Loss Triggered",
+        summary: "Whale exited position",
+        triggerSource: "wallet_activity",
+        recommendedAction: "Review agent swap receipt",
+        txSignature: sampleSig,
+      }).success,
+    ).toBe(true);
+  });
+
+  test("AgentSignalDispatcher retries transient errors, routes poison pills to DLQ, recovers stale pending entries, and serializes per-agent signals", async () => {
+    const queue = new InMemoryAgentSignalQueue();
+    const clock = new ManualClock(1_700_000_000_000);
+    const logs: string[] = [];
+
+    const logger = new StructuredJsonLogger((line) => {
+      logs.push(line);
+    });
+
+    const executionOrder: string[] = [];
+
+    const processor: AgentSignalProcessor = {
+      async processSignal(job) {
+        executionOrder.push(`${job.agentId}:${job.signalId}:attempt-${String(job.attempt ?? 1)}`);
+
+        if (job.agentId === "agent-flaky") {
+          return {
+            processed: false,
+            retryable: true,
+            reason: "upstream_timeout",
+            cardType: "none",
+            stepsUsed: 0,
+          };
+        }
+
+        // Simulate async delay so concurrency between agent-a and agent-b stays deterministic.
+        await Bun.sleep(5);
+
+        return {
+          processed: true,
+          retryable: false,
+          reason: "completed",
+          cardType: "agent_research",
+          stepsUsed: 2,
+        };
+      },
+    };
+
+    const dispatcher = new AgentSignalDispatcher({
+      signalQueue: queue,
+      processor,
+      clock,
+      logger,
+      maxConcurrentAgents: 3,
+      defaultMaxAttempts: 2,
+    });
+
+    await queue.enqueue({
+      signalId: "sig-a1",
+      agentId: "agent-a",
+      ownerWalletId: "w1",
+      type: "USER_MESSAGE",
+      summary: "First",
+      payload: {},
+      createdAtMs: clock.nowMs() - 250,
+    });
+    await queue.enqueue({
+      signalId: "sig-a2",
+      agentId: "agent-a",
+      ownerWalletId: "w1",
+      type: "USER_MESSAGE",
+      summary: "Second",
+      payload: {},
+      createdAtMs: clock.nowMs() - 100,
+    });
+    await queue.enqueue({
+      signalId: "sig-flaky",
+      agentId: "agent-flaky",
+      ownerWalletId: "w1",
+      type: "WALLET_ACTIVITY",
+      summary: "Transient",
+      payload: {},
+      createdAtMs: clock.nowMs() - 50,
+      maxAttempts: 2,
+    });
+
+    const firstBatch = await queue.readNextBatch("c1", 10, 0);
+    const firstSummary = await dispatcher.dispatchBatch(firstBatch);
+
+    expect(firstSummary.received).toBe(3);
+    expect(firstSummary.retried).toBe(1);
+    expect(firstSummary.deadLettered).toBe(0);
+    // Strict per-agent serialization ensures sig-a1 completes before sig-a2 for agent-a.
+    const a1Index = executionOrder.indexOf("agent-a:sig-a1:attempt-1");
+    const a2Index = executionOrder.indexOf("agent-a:sig-a2:attempt-1");
+
+    expect(a1Index).toBeGreaterThanOrEqual(0);
+    expect(a2Index).toBeGreaterThan(a1Index);
+
+    // Second dispatch consumes the retried attempt=2 job and moves it to DLQ once maxAttempts is hit.
+    const retryBatch = await queue.readNextBatch("c1", 10, 0);
+
+    expect(retryBatch).toHaveLength(1);
+    const retrySummary = await dispatcher.dispatchBatch(retryBatch);
+
+    expect(retrySummary.deadLettered).toBe(1);
+    expect(queue.deadLettered).toHaveLength(1);
+    expect(queue.deadLettered[0]?.reason).toBe("upstream_timeout");
+
+    // Stale pending recovery claims un-acked message and dispatches it cleanly.
+    await queue.enqueue({
+      signalId: "sig-stale",
+      agentId: "agent-a",
+      ownerWalletId: "w1",
+      type: "RESUME",
+      summary: "Recover",
+      payload: {},
+      createdAtMs: clock.nowMs(),
+    });
+    await queue.readNextBatch("crashed-worker", 10, 0);
+
+    const recovered = await dispatcher.recoverStalePending("recovery-worker", 5);
+
+    expect(recovered.received).toBe(1);
+    expect(recovered.acked).toBe(1);
+    expect(executionOrder.some((entry) => entry.includes("sig-stale"))).toBe(true);
+    expect(logs.some((line) => line.includes("worker.agent_signal_dead_lettered"))).toBe(true);
   });
 });

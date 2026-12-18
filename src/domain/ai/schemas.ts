@@ -349,6 +349,10 @@ export const cardLoadingSchema = z.object({
     "dca_orders_list",
     "yield_opportunities",
     "yield_positions",
+    "tx_executed",
+    "agent_research",
+    "agent_wallet_info",
+    "agent_alert",
   ]),
   toolName: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
@@ -637,6 +641,68 @@ export const yieldPositionsCardSchema = z.object({
   positions: z.array(yieldPositionCardItemSchema).max(25).describe("User staking and DeFi yield positions"),
 });
 
+export const txExecutedCardSchema = z.object({
+  type: z.literal("tx_executed"),
+  actionKind: z
+    .enum(["swap", "transfer", "withdraw", "stake", "order"])
+    .describe("Category of on-chain execution performed by the autonomous agent or user"),
+  title: z.string().describe("Concise headline, e.g. 'Agent Swap Executed'"),
+  txSignature: z.string().describe("Solana Base58 transaction signature"),
+  status: z.enum(["confirmed", "submitted", "failed"]).describe("Transaction broadcast status"),
+  inputSymbol: z.string().nullable().describe("Input token ticker, or null"),
+  inputAmount: z.string().nullable().describe("Input human-readable amount, or null"),
+  outputSymbol: z.string().nullable().describe("Output token ticker, or null"),
+  outputAmount: z.string().nullable().describe("Output human-readable amount, or null"),
+  valueUsd: z.number().nullable().describe("Approximate USD value transacted, or null"),
+  slippageBps: z.number().int().nullable().describe("Applied slippage tolerance in bps, or null"),
+  protocol: z.string().nullable().describe("Execution venue, e.g. 'Jupiter Swap v2' or 'Solana SPL'"),
+  solscanUrl: z.string().nullable().describe("HTTPS Solscan link for this signature, or null"),
+  executedAt: z.string().describe("ISO 8601 execution timestamp"),
+});
+
+export const agentResearchSourceSchema = z.object({
+  label: z.string().describe("Source label, e.g. 'CoinGecko Onchain' or '@otaku_finance'"),
+  url: z.string().nullable().describe("HTTPS reference URL, or null"),
+});
+
+export const agentResearchCardSchema = z.object({
+  type: z.literal("agent_research"),
+  title: z.string().describe("Research brief heading"),
+  topic: z.string().describe("Subject analyzed, e.g. 'SOL Momentum & Whale Flows'"),
+  sentiment: z.enum(["bullish", "bearish", "neutral", "caution"]).describe("Overall signal posture"),
+  confidence: z.enum(["high", "medium", "low"]).describe("Evidence confidence level"),
+  summary: z.string().describe("2-4 sentence executive thesis grounded in tool data"),
+  keyFindings: z.array(z.string()).max(6).describe("Concrete data-backed observations"),
+  risks: z.array(z.string()).max(5).describe("Key risks or invalidation conditions"),
+  referencedMints: z.array(z.string()).max(6).describe("Referenced Solana token mints"),
+  sources: z.array(agentResearchSourceSchema).max(5).describe("Data sources consulted"),
+});
+
+export const agentWalletInfoCardSchema = z.object({
+  type: z.literal("agent_wallet_info"),
+  agentName: z.string().describe("Deployed autonomous agent name"),
+  walletAddress: z.string().describe("Agent's Coinbase CDP Solana public key"),
+  status: z.enum(["deploying", "active", "stopped", "failed"]).describe("Agent lifecycle status"),
+  totalValueUsd: z.number().nonnegative().describe("Total USD value held in the agent CDP wallet"),
+  solBalance: z.number().nonnegative().describe("Native SOL balance in the agent CDP wallet"),
+  holdings: z.array(walletHoldingSchema).max(12).describe("Top token balances held by this agent"),
+  watchedWallets: z.array(z.string()).max(10).describe("Monitored Solana wallet addresses"),
+  watchedTwitter: z.array(z.string()).max(10).describe("Monitored X handles"),
+  lastActiveAt: z.string().nullable().describe("ISO timestamp of last agent evaluation, or null"),
+});
+
+export const agentAlertCardSchema = z.object({
+  type: z.literal("agent_alert"),
+  severity: z.enum(["info", "opportunity", "warning", "critical"]).describe("Alert urgency level"),
+  title: z.string().describe("Alert headline"),
+  summary: z.string().describe("Concise explanation of why the alert fired"),
+  triggerSource: z
+    .enum(["wallet_activity", "twitter_post", "market_move", "user_prompt", "boot"])
+    .describe("Signal source that triggered this alert"),
+  recommendedAction: z.string().nullable().describe("Suggested follow-up action, or null"),
+  txSignature: z.string().nullable().describe("Related Solana transaction signature, or null"),
+});
+
 export const otakuCardSchema = z.union([
   conversationCardSchema,
   tokenOverviewCardSchema,
@@ -665,6 +731,10 @@ export const otakuCardSchema = z.union([
   dcaOrdersListCardSchema,
   yieldOpportunitiesCardSchema,
   yieldPositionsCardSchema,
+  txExecutedCardSchema,
+  agentResearchCardSchema,
+  agentWalletInfoCardSchema,
+  agentAlertCardSchema,
 ]);
 
 export const otakuAgentResponseSchema = z.object({
@@ -758,6 +828,14 @@ export type YieldPositionPendingActionContract = z.infer<typeof yieldPositionPen
 export type YieldPositionCardItemContract = z.infer<typeof yieldPositionCardItemSchema>;
 
 export type YieldPositionsCardContract = z.infer<typeof yieldPositionsCardSchema>;
+
+export type TxExecutedCardContract = z.infer<typeof txExecutedCardSchema>;
+
+export type AgentResearchCardContract = z.infer<typeof agentResearchCardSchema>;
+
+export type AgentWalletInfoCardContract = z.infer<typeof agentWalletInfoCardSchema>;
+
+export type AgentAlertCardContract = z.infer<typeof agentAlertCardSchema>;
 
 export const incomingChatPartSchema = z.discriminatedUnion("type", [
   z.object({
