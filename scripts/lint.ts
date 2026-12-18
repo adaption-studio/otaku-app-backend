@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 const EXTRA_NODE_FLAGS = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
 
 function buildNodeOptions(existingOptions: string | undefined): string {
@@ -24,9 +26,11 @@ function resolveOxlintExecutable(): string {
     return executable;
   }
 
-  return process.platform === "win32"
-    ? ".\\node_modules\\.bin\\oxlint.cmd"
-    : "./node_modules/.bin/oxlint";
+  if (process.platform === "win32") {
+    return resolve(process.cwd(), "node_modules", ".bin", "oxlint.exe");
+  }
+
+  return resolve(process.cwd(), "node_modules", ".bin", "oxlint");
 }
 
 function runOxlint(): number {

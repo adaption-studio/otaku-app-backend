@@ -23,7 +23,7 @@ import { CdpAgentWalletGateway } from "@/infrastructure/agents/cdpAgentWalletGat
 import { PostgresAgentRepository } from "@/infrastructure/agents/postgresAgentRepository.ts";
 import { RedisStreamAgentSignalQueue } from "@/infrastructure/agents/redisAgentSignalQueue.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
-import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
+import { DeepSeekModelProvider } from "@/infrastructure/ai/deepSeekModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpJupiterPredictionGateway } from "@/infrastructure/jupiter/jupiterPredictionClient.ts";
@@ -367,7 +367,15 @@ function bootApi(): void {
   });
 
   const aiChatService = new AiChatApplicationService({
-    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+    modelProvider: new DeepSeekModelProvider(
+      {
+        apiBaseUrl: config.deepSeek.apiBaseUrl,
+        apiKey: config.deepSeek.apiKey,
+        modelId: config.ai.modelId,
+        titleModelId: config.ai.titleModelId,
+      },
+      logger,
+    ),
     maxSteps: config.ai.maxSteps,
     chatRepository: new PostgresChatHistoryRepository(sql),
     memoryRepository: new PostgresAiMemoryRepository(sql),

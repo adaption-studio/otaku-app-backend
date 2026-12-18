@@ -1,6 +1,8 @@
 import { generateText, Output } from "ai";
 import { z } from "zod";
 
+import { buildDeepSeekResponsesProviderOptions } from "@/application/ai/deepSeekCacheOptions.ts";
+
 import type {
   AgentMemoryGraphRepository,
   AiLanguageModelProvider,
@@ -235,6 +237,7 @@ export class AgentMemoryExtractionService {
         schema: memoryExtractionOutputSchema,
       }),
       maxOutputTokens: 450,
+      providerOptions: buildDeepSeekResponsesProviderOptions("memory", job.walletId),
     });
 
     const parsed = memoryExtractionOutputSchema.safeParse(generated.output);

@@ -17,7 +17,7 @@ import { CdpAgentWalletGateway } from "@/infrastructure/agents/cdpAgentWalletGat
 import { PostgresAgentRepository } from "@/infrastructure/agents/postgresAgentRepository.ts";
 import { RedisStreamAgentSignalQueue } from "@/infrastructure/agents/redisAgentSignalQueue.ts";
 import { AzureOpenAiEmbeddingClient } from "@/infrastructure/ai/azureOpenAiEmbeddingClient.ts";
-import { AzureOpenAiModelProvider } from "@/infrastructure/ai/azureOpenAiModelProvider.ts";
+import { DeepSeekModelProvider } from "@/infrastructure/ai/deepSeekModelProvider.ts";
 import { CoinGeckoHeliusTokenIntelligenceClient } from "@/infrastructure/ai/coingeckoHeliusTokenIntelligenceClient.ts";
 import { HttpCryptoNewsAndSocialClient } from "@/infrastructure/ai/cryptoNewsAndSocialClient.ts";
 import { HttpDeepSeekWebResearchClient } from "@/infrastructure/ai/deepSeekWebResearchClient.ts";
@@ -223,11 +223,21 @@ function bootWorker(): void {
 
   const agentSignalQueue = new RedisStreamAgentSignalQueue(redisQueue, logger);
 
+  const aiModelProvider = new DeepSeekModelProvider(
+    {
+      apiBaseUrl: config.deepSeek.apiBaseUrl,
+      apiKey: config.deepSeek.apiKey,
+      modelId: config.ai.modelId,
+      titleModelId: config.ai.titleModelId,
+    },
+    logger,
+  );
+
   const agentRunner = new AgentCoroutineRunnerService({
     agentRepository,
     walletGateway: new CdpAgentWalletGateway(config.cdp, logger),
     signalQueue: agentSignalQueue,
-    modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+    modelProvider: aiModelProvider,
     portfolioService,
     marketService,
     tokenIntelligence,
@@ -302,7 +312,7 @@ function bootWorker(): void {
 
   if (relateMemoryGraph !== undefined && memoryQueue !== undefined) {
     const memoryExtractionService = new AgentMemoryExtractionService({
-      modelProvider: new AzureOpenAiModelProvider(config.ai, logger),
+      modelProvider: aiModelProvider,
       memoryGraph: relateMemoryGraph,
       embeddingGenerator:
         embeddingClient !== undefined && embeddingClient.enabled ? embeddingClient : undefined,
@@ -469,7 +479,7 @@ function bootWorker(): void {
     async () => {
       try {
         await sql`
-          delete from refresh_sessions
+          delete from auth_sessions
           where expires_at < now() - interval '7 days'
         `;
         await sql`

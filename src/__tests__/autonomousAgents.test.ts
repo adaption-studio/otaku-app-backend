@@ -1689,8 +1689,12 @@ describe("Autonomous Agents E2E", () => {
           callIdx += 1;
 
           for (const part of options.prompt) {
-            if (part.role === "system") {
-              capturedPrompts.push(part.content);
+            if (part.role === "user") {
+              const userText = part.content
+                .map((item) => (item.type === "text" ? item.text : ""))
+                .join("\n");
+
+              capturedPrompts.push(userText);
             }
           }
 

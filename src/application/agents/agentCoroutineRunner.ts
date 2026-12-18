@@ -7,6 +7,10 @@ import type {
 } from "@/application/agents/agentSignalDispatcher.ts";
 import { checkDailyLossCircuitBreaker } from "@/application/agents/agentRiskGuard.ts";
 import { createAutonomousAgentTools } from "@/application/agents/createAutonomousAgentTools.ts";
+import {
+  buildDeepSeekResponsesProviderOptions,
+  formatDeepSeekCacheLogFields,
+} from "@/application/ai/deepSeekCacheOptions.ts";
 import { containsPotentialSecret } from "@/application/ai/memoryExtractionService.ts";
 import type { MarketDiscoveryApplicationService } from "@/application/market/marketUseCases.ts";
 import type { PerpsApplicationService } from "@/application/perps/perpsUseCases.ts";
@@ -126,9 +130,37 @@ function toStoredCardJson(card: OtakuCardContract): JsonValue {
   return jsonValueSchema.parse(JSON.parse(JSON.stringify(card)));
 }
 
-function buildAgentSystemPrompt(
+/**
+ * 100% static, byte-identical system prompt shared across every autonomous agent and signal.
+ *
+ * Agent-specific identity, owner instructions, Relate memory, and signal payload are placed
+ * in the user `prompt` so DeepSeek's prefix KV-cache reuses the entire `[system + 35 tools + schema]`
+ * prefix across all agents, heartbeats, webhook signals, and multi-step tool roundtrips.
+ */
+export const AUTONOMOUS_AGENT_STATIC_SYSTEM_PROMPT = [
+  "You are an autonomous Solana trading & intelligence agent running in Otaku Worker.",
+  "Your agent identity, dedicated Coinbase CDP Server Wallet address, owner wallet address, watchlists, owner strategy, and recalled RelateDB memory are provided in the user prompt.",
+  "",
+  "TOOL & STRUCTURED OUTPUT CONTRACT:",
+  "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getWalletTransactionHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) plus live web research (searchWeb, fetchWebPage) and your CDP & execution tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, agentLongTermMemory, executeAgentSwap, executeAgentTransfer, createAgentLimitOrder, listAgentLimitOrders, cancelAgentLimitOrder, createAgentDcaOrder, getAgentPredictionPositions, executeAgentPredictionOrder, closeAgentPredictionPosition, claimAgentPredictionWinnings, getAgentPerpPositions, getPerpMarketContext, executeAgentPerpOrder, closeAgentPerpPosition, cancelAgentPerpOrder, setPriceAlert, listPriceAlerts, cancelPriceAlert, manageAgentWatchlist, updateAgentHeartbeat, notifyOwner).",
+  "2. Never fabricate prices, holdings, or transaction signatures — rely strictly on verified tool results.",
+  "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps. Deterministic pre-trade risk limits enforce maxTradeSol, maxTradePctOfPortfolio, minLiquidityUsd, blockUnsafeTokens, maxPredictionBetUsdc, maxPerpLeverage, maxPerpNotionalUsd, and cooldowns.",
+  "4. For Phoenix perpetual futures (e.g. BTC-PERP, SOL-PERP, ETH-PERP): research live macro/news via searchWeb/fetchWebPage + getPerpMarketContext before opening a LONG or SHORT, ALWAYS supply valid stopLossPrice and takeProfitPrice (hitting either closes the trade), and clean up stale conditional orders via cancelAgentPerpOrder once a position closes.",
+  "5. After entering or sizing spot positions, protect downside or automate exits with on-chain Jupiter Trigger V2 limit/stop orders (createAgentLimitOrder), recurring buys (createAgentDcaOrder), or lightweight price alerts (setPriceAlert). Tune pacing via updateAgentHeartbeat and curate watchlists via manageAgentWatchlist.",
+  "6. Use agentLongTermMemory to save durable trading lessons (whale behavior, macro/news catalysts, prediction resolutions, entry outcomes, tokens to avoid). Never store keys or secrets.",
+  "7. Call notifyOwner after executing trades, detecting critical wallet/KOL signals, or completing a profitable trade post-mortem.",
+  "8. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
+  "   - Use `tx_executed` card when you executed an on-chain swap, transfer, Trigger V2 order, perp order, or prediction bet.",
+  "   - Use `agent_research` card when summarizing token/market/macro/KOL research, profitable trade post-mortems, or multi-signal analysis.",
+  "   - Use `agent_wallet_info` card when reporting wallet holdings/status.",
+  "   - Use `agent_alert` card for actionable owner alerts.",
+  "   - Use `conversation` only when no structured card applies.",
+].join("\n");
+
+function buildAgentSignalPrompt(
   agent: AutonomousAgent,
   recalledFacts: readonly RecalledMemoryFact[],
+  job: AgentSignalJob,
 ): string {
   const watchedWalletsLine =
     agent.watchWallets.length > 0 ? agent.watchWallets.join(", ") : "none configured";
@@ -138,37 +170,6 @@ function buildAgentSystemPrompt(
       ? agent.watchTwitter.map((handle) => `@${handle}`).join(", ")
       : "none configured";
 
-  return [
-    `You are "${agent.name}", an autonomous Solana trading & intelligence agent running in Otaku Worker.`,
-    `Dedicated Coinbase CDP Solana Server Wallet address: ${agent.cdpWalletAddress}`,
-    `Owner Solana wallet address (exclusive transfer recipient): ${agent.ownerPublicKey}`,
-    `Watched Solana wallets: ${watchedWalletsLine}`,
-    `Watched X (Twitter) handles: ${watchedTwitterLine}`,
-    "",
-    "OWNER STRATEGY / INSTRUCTIONS:",
-    agent.systemInstruction,
-    "",
-    "LONG-TERM AGENT MEMORY (Relate by Neo4j):",
-    formatRecalledFactsBlock(recalledFacts),
-    "",
-    "TOOL & STRUCTURED OUTPUT CONTRACT:",
-    "1. Use shared research tools (getMarketData, searchTokens, getTokenDetails, checkTokenSafety, searchTokensByDex, getTokenPnl, getWalletTransactionHistory, getLatestCryptoNews, getSolanaKolPosts, searchTwitter, searchPredictionMarkets, getPerpMarkets, getSolanaYields) plus live web research (searchWeb, fetchWebPage) and your CDP & execution tools (getAgentWalletInfo, getWatchedWalletActivity, getAgentRecentActions, agentLongTermMemory, executeAgentSwap, executeAgentTransfer, createAgentLimitOrder, listAgentLimitOrders, cancelAgentLimitOrder, createAgentDcaOrder, getAgentPredictionPositions, executeAgentPredictionOrder, closeAgentPredictionPosition, claimAgentPredictionWinnings, getAgentPerpPositions, getPerpMarketContext, executeAgentPerpOrder, closeAgentPerpPosition, cancelAgentPerpOrder, setPriceAlert, listPriceAlerts, cancelPriceAlert, manageAgentWatchlist, updateAgentHeartbeat, notifyOwner).",
-    "2. Never fabricate prices, holdings, or transaction signatures — rely strictly on verified tool results.",
-    "3. Audit token safety/liquidity and verify CDP wallet balance before executing swaps. Keep slippage <= 500 bps. Deterministic pre-trade risk limits enforce maxTradeSol, maxTradePctOfPortfolio, minLiquidityUsd, blockUnsafeTokens, maxPredictionBetUsdc, maxPerpLeverage, maxPerpNotionalUsd, and cooldowns.",
-    "4. For Phoenix perpetual futures (e.g. BTC-PERP, SOL-PERP, ETH-PERP): research live macro/news via searchWeb/fetchWebPage + getPerpMarketContext before opening a LONG or SHORT, ALWAYS supply valid stopLossPrice and takeProfitPrice (hitting either closes the trade), and clean up stale conditional orders via cancelAgentPerpOrder once a position closes.",
-    "5. After entering or sizing spot positions, protect downside or automate exits with on-chain Jupiter Trigger V2 limit/stop orders (createAgentLimitOrder), recurring buys (createAgentDcaOrder), or lightweight price alerts (setPriceAlert). Tune pacing via updateAgentHeartbeat and curate watchlists via manageAgentWatchlist.",
-    "6. Use agentLongTermMemory to save durable trading lessons (whale behavior, macro/news catalysts, prediction resolutions, entry outcomes, tokens to avoid). Never store keys or secrets.",
-    "7. Call notifyOwner after executing trades, detecting critical wallet/KOL signals, or completing a profitable trade post-mortem.",
-    "8. Always return structured JSON matching OtakuAgentResponse (`content` + `card`):",
-    "   - Use `tx_executed` card when you executed an on-chain swap, transfer, Trigger V2 order, perp order, or prediction bet.",
-    "   - Use `agent_research` card when summarizing token/market/macro/KOL research, profitable trade post-mortems, or multi-signal analysis.",
-    "   - Use `agent_wallet_info` card when reporting wallet holdings/status.",
-    "   - Use `agent_alert` card for actionable owner alerts.",
-    "   - Use `conversation` only when no structured card applies.",
-  ].join("\n");
-}
-
-function buildSignalPrompt(job: AgentSignalJob): string {
   const signalGuidance =
     job.type === "TRADE_POSTMORTEM"
       ? [
@@ -192,6 +193,20 @@ function buildSignalPrompt(job: AgentSignalJob): string {
         : [];
 
   return [
+    "AGENT IDENTITY & STRATEGY:",
+    `Agent Name: "${agent.name}"`,
+    `Dedicated Coinbase CDP Solana Server Wallet address: ${agent.cdpWalletAddress}`,
+    `Owner Solana wallet address (exclusive transfer recipient): ${agent.ownerPublicKey}`,
+    `Watched Solana wallets: ${watchedWalletsLine}`,
+    `Watched X (Twitter) handles: ${watchedTwitterLine}`,
+    "",
+    "OWNER STRATEGY / INSTRUCTIONS:",
+    agent.systemInstruction,
+    "",
+    "LONG-TERM AGENT MEMORY (Relate by Neo4j):",
+    formatRecalledFactsBlock(recalledFacts),
+    "",
+    "INCOMING SIGNAL:",
     `Signal Type: ${job.type}`,
     `Signal ID: ${job.signalId}`,
     `Attempt: ${String(job.attempt ?? 1)} of ${String(job.maxAttempts ?? 3)}`,
@@ -315,10 +330,11 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
     try {
       const response = await generateText({
         model: modelResult.value,
-        system: buildAgentSystemPrompt(agent, recalledFacts),
-        prompt: buildSignalPrompt(job),
+        system: AUTONOMOUS_AGENT_STATIC_SYSTEM_PROMPT,
+        prompt: buildAgentSignalPrompt(agent, recalledFacts, job),
         tools,
         stopWhen: stepCountIs(MAX_TOOL_STEPS),
+        providerOptions: buildDeepSeekResponsesProviderOptions("agent", agent.id),
         output: Output.object({
           name: "OtakuAgentResponse",
           description:
@@ -328,6 +344,11 @@ export class AgentCoroutineRunnerService implements AgentSignalProcessor {
       });
 
       totalStepsUsed = response.steps.length;
+
+      this.#deps.logger.info({
+        event: "agent.signal_llm_completed",
+        detail: `agentId=${agent.id} signalId=${job.signalId} steps=${totalStepsUsed} ${formatDeepSeekCacheLogFields(response.totalUsage)}`,
+      });
 
       const structured = this.#normalizeStructuredOutput(
         response.output,

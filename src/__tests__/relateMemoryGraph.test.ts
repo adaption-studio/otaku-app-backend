@@ -651,12 +651,21 @@ describe("RelateDB Bi-Temporal Graph + Vector Memory", () => {
     });
 
     const capturedSystemPrompts: string[] = [];
+    const capturedUserPrompts: string[] = [];
 
     const mockModel = new MockLanguageModelV3({
       doStream: async (options) => {
         for (const msg of options.prompt) {
           if (msg.role === "system") {
             capturedSystemPrompts.push(msg.content);
+          }
+
+          if (msg.role === "user") {
+            const text = msg.content
+              .map((part) => (part.type === "text" ? part.text : ""))
+              .join("\n");
+
+            capturedUserPrompts.push(text);
           }
         }
 
@@ -734,8 +743,9 @@ describe("RelateDB Bi-Temporal Graph + Vector Memory", () => {
       expect(reassembledDelta).toContain("Using your 20 bps preference.");
     }
 
-    expect(capturedSystemPrompts[0]).toContain("Recalled Long-Term User Context (RelateDB):");
-    expect(capturedSystemPrompts[0]).toContain("Prefers 20 bps max slippage on Jupiter routes");
+    expect(capturedSystemPrompts[0]).not.toContain("Recalled Long-Term User Context (RelateDB):");
+    expect(capturedUserPrompts[0]).toContain("Recalled Long-Term User Context (RelateDB):");
+    expect(capturedUserPrompts[0]).toContain("Prefers 20 bps max slippage on Jupiter routes");
     expect(enqueuedJobs.length).toBe(1);
 
     // Syncing the exact same user message right after streamChat must deduplicate

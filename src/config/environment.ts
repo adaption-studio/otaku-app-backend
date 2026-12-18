@@ -308,8 +308,8 @@ const rawEnvSchema = z.object({
   EXPO_ACCESS_TOKEN: z.string().default(""),
   AZURE_AI_ENDPOINT: z.url().default("https://change-me.services.ai.azure.com/openai/v1"),
   AZURE_AI_API_KEY: z.string().default(""),
-  AI_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-mini"),
-  AI_TITLE_MODEL_ID: z.string().trim().min(1).default("gpt-4.1-nano"),
+  AI_MODEL_ID: z.string().trim().min(1).default("deepseek-flash"),
+  AI_TITLE_MODEL_ID: z.string().trim().min(1).default("deepseek-flash"),
   AI_EMBEDDING_MODEL_ID: z.string().trim().default(""),
   AI_CHAT_MAX_STEPS: z.coerce.number().int().min(1).max(10).default(6),
   RELATE_HTTP_URL: z
